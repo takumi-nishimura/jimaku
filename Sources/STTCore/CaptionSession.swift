@@ -1,0 +1,652 @@
+import Foundation
+
+public protocol SpeechRecognizer: Sendable {
+    func recognize(_ window: AudioWindow) async throws -> String
+}
+
+public enum CaptionLanguage: String, Codable, Sendable {
+    case english = "en"
+    case japanese = "ja"
+}
+
+public struct DetectedSpeech: Sendable {
+    public let text: String
+    public let language: CaptionLanguage?
+
+    public init(text: String, language: CaptionLanguage?) {
+        self.text = text
+        self.language = language
+    }
+}
+
+public protocol LanguageDetectingSpeechRecognizer: SpeechRecognizer {
+    func recognizeWithLanguage(_ window: AudioWindow) async throws -> DetectedSpeech
+}
+
+public protocol ContextualSpeechRecognizer: SpeechRecognizer {
+    func recognize(_ window: AudioWindow, prompt: String) async throws -> String
+}
+
+public protocol StreamingSpeechRecognizer: SpeechRecognizer {
+    func recognizeStreaming(
+        _ window: AudioWindow,
+        onPartial: @escaping @Sendable (String) async -> Void
+    ) async throws -> String
+}
+
+public protocol StreamingContextualSpeechRecognizer: ContextualSpeechRecognizer, StreamingSpeechRecognizer {
+    func recognizeStreaming(
+        _ window: AudioWindow,
+        prompt: String,
+        onPartial: @escaping @Sendable (String) async -> Void
+    ) async throws -> String
+}
+
+public enum CaptionTextFilter {
+    private static let markerPattern = try? NSRegularExpression(
+        pattern: #"(?:\[[^\]]*(?:music|applause|laughter|silence|blank_audio|inaudible|音楽|拍手|笑|無音)[^\]]*\]|\([^)]*(?:music|applause|laughter|silence|音楽|拍手|笑|無音)[^)]*\)|（[^）]*(?:音楽|拍手|笑|無音)[^）]*）|[♪♫♬]+)"#,
+        options: [.caseInsensitive]
+    )
+
+    public static func clean(_ raw: String) -> String {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let regex = markerPattern, !text.isEmpty {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: " ")
+        }
+        let collapsed = collapseRepetitionLoops(text.split(whereSeparator: \.isWhitespace).joined(separator: " "))
+        guard collapsed.contains(where: { $0.isLetter || $0.isNumber }) else {
+            return ""
+        }
+        return collapsed
+    }
+
+    /// Collapses pathological Whisper repetition loops (e.g. "the United States, " x 10 or CJK phrase repeats)
+    /// when a phrase/word sequence repeats 3 or more consecutive times.
+    public static func collapseRepetitionLoops(_ text: String) -> String {
+        var result = collapseWordLoops(text)
+        result = collapseCharacterLoops(result)
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func collapseWordLoops(_ text: String) -> String {
+        let words = text.split(separator: " ").map(String.init)
+        guard words.count >= 6 else { return text }
+        var out: [String] = []
+        var i = 0
+        while i < words.count {
+            var matched = false
+            let maxUnit = min(12, (words.count - i) / 3)
+            if maxUnit >= 1 {
+                for unit in 1...maxUnit {
+                    var repeats = 1
+                    while i + (repeats + 1) * unit <= words.count {
+                        var equal = true
+                        for k in 0..<unit {
+                            if normalizeLoopWord(words[i + k]) != normalizeLoopWord(words[i + repeats * unit + k]) {
+                                equal = false
+                                break
+                            }
+                        }
+                        if !equal { break }
+                        repeats += 1
+                    }
+                    if repeats >= 3 {
+                        out.append(contentsOf: words[i..<(i + unit)])
+                        i += repeats * unit
+                        matched = true
+                        break
+                    }
+                }
+            }
+            if !matched {
+                out.append(words[i])
+                i += 1
+            }
+        }
+        return out.joined(separator: " ")
+    }
+
+    private static func normalizeLoopWord(_ word: String) -> String {
+        word.lowercased().trimmingCharacters(in: CharacterSet.punctuationCharacters)
+    }
+
+    private static func collapseCharacterLoops(_ text: String) -> String {
+        let chars = Array(text)
+        guard chars.count >= 12 else { return text }
+        var out: [Character] = []
+        var i = 0
+        while i < chars.count {
+            var matched = false
+            let maxUnit = min(24, (chars.count - i) / 3)
+            if maxUnit >= 3 {
+                for unit in 3...maxUnit {
+                    var repeats = 1
+                    while i + (repeats + 1) * unit <= chars.count {
+                        var equal = true
+                        for k in 0..<unit {
+                            if chars[i + k] != chars[i + repeats * unit + k] {
+                                equal = false
+                                break
+                            }
+                        }
+                        if !equal { break }
+                        repeats += 1
+                    }
+                    if repeats >= 3 {
+                        out.append(contentsOf: chars[i..<(i + unit)])
+                        i += repeats * unit
+                        matched = true
+                        break
+                    }
+                }
+            }
+            if !matched {
+                out.append(chars[i])
+                i += 1
+            }
+        }
+        return String(out)
+    }
+}
+
+public protocol CaptionTranslator: Sendable {
+    func translate(_ text: String, context: String) async throws -> String
+}
+
+public protocol StreamingCaptionTranslator: CaptionTranslator {
+    func translateStreaming(
+        _ text: String,
+        context: String,
+        onPartial: @escaping @Sendable (String) async -> Void
+    ) async throws -> String
+}
+
+public struct CaptionTiming: Sendable, Equatable {
+    public enum Kind: String, Sendable, Equatable {
+        case recognition
+        case translation
+    }
+
+    public let stage: CaptionStage
+    public let block: Int
+    public let kind: Kind
+    public let audioSeconds: Double
+    public let elapsedSeconds: Double
+
+    public init(
+        stage: CaptionStage,
+        block: Int,
+        kind: Kind,
+        audioSeconds: Double,
+        elapsedSeconds: Double
+    ) {
+        self.stage = stage
+        self.block = block
+        self.kind = kind
+        self.audioSeconds = audioSeconds
+        self.elapsedSeconds = elapsedSeconds
+    }
+}
+
+public struct Caption: Codable, Sendable, Equatable {
+    public let block: Int
+    public let revision: Int
+    public let stage: CaptionStage
+    public let start: Double
+    public let end: Double
+    public let source: String
+    public let sourceLanguage: CaptionLanguage?
+    public var translation: String?
+
+    fileprivate init(window: AudioWindow, revision: Int, source: String, sourceLanguage: CaptionLanguage? = nil) {
+        let rate = Double(AudioWindows.sampleRate)
+        self.block = window.block
+        self.revision = revision
+        self.stage = window.stage
+        self.start = Double(window.span.lowerBound) / rate
+        self.end = Double(window.span.upperBound) / rate
+        self.source = source
+        self.sourceLanguage = sourceLanguage
+    }
+
+    fileprivate init(
+        block: Int,
+        revision: Int,
+        stage: CaptionStage,
+        start: Double,
+        end: Double,
+        source: String,
+        sourceLanguage: CaptionLanguage?,
+        translation: String?
+    ) {
+        self.block = block
+        self.revision = revision
+        self.stage = stage
+        self.start = start
+        self.end = end
+        self.source = source
+        self.sourceLanguage = sourceLanguage
+        self.translation = translation
+    }
+
+    fileprivate func updating(revision: Int? = nil, translation: String?) -> Caption {
+        Caption(
+            block: block,
+            revision: revision ?? self.revision,
+            stage: stage,
+            start: start,
+            end: end,
+            source: source,
+            sourceLanguage: sourceLanguage,
+            translation: translation
+        )
+    }
+}
+
+public enum CaptionEvent: Sendable {
+    case caption(Caption)
+    case failure(String)
+}
+
+public actor CaptionSession {
+    public nonisolated let events: AsyncStream<CaptionEvent>
+
+    private static let maximumPendingFinals = 6
+
+    private struct Translation: Sendable {
+        var caption: Caption
+        let context: String
+        let translator: any CaptionTranslator
+    }
+
+    private struct TranslationContext {
+        private static let maximumBlocks = 3
+        private static let maximumCharacters = 420
+        private static let resetGap: Double = 12
+
+        private var sources: [String] = []
+        private var lastEnd: Double?
+
+        mutating func reference(startingAt start: Double) -> String {
+            if let lastEnd, start - lastEnd >= Self.resetGap {
+                sources.removeAll(keepingCapacity: true)
+                self.lastEnd = nil
+            }
+            return sources.joined(separator: "\n")
+        }
+
+        mutating func remember(_ caption: Caption) {
+            sources.append(String(caption.source.suffix(Self.maximumCharacters)))
+            while sources.count > Self.maximumBlocks ||
+                sources.joined(separator: "\n").count > Self.maximumCharacters {
+                sources.removeFirst()
+            }
+            lastEnd = caption.end
+        }
+    }
+
+    private struct RecognitionCache {
+        let window: AudioWindow
+        let text: String
+        let language: CaptionLanguage?
+    }
+
+    private let eventSink: AsyncStream<CaptionEvent>.Continuation
+    private let recognizer: any SpeechRecognizer
+    private let translator: (any CaptionTranslator)?
+    private let languageRecognizer: (any LanguageDetectingSpeechRecognizer)?
+    private let translators: [CaptionLanguage: any CaptionTranslator]
+    private let emitTranslationPartials: Bool
+    private let onTiming: (@Sendable (CaptionTiming) -> Void)?
+    private var windows = AudioWindows()
+    private var draft: AudioWindow?
+    private var finals: [AudioWindow] = []
+    private var translationDraft: Translation?
+    private var translationFinals: [Translation] = []
+    private var recognizing = false
+    private var translating = false
+    private var inputEnded = false
+    private var failed = false
+    private var closedThrough = 0
+    private var revision = 0
+    private var latestDraftRevision: Int?
+    private var lastDraftTranslationBlock = 0
+    private var lastDraftTranslationSourceRevision = 0
+    private var activeRecognitionID = 0
+    private var activeRecognitionLastPartial: String?
+    private var lastDraftSourceBlock = 0
+    private var lastDraftSourceText = ""
+    private var lastDraftSourceLanguage: CaptionLanguage?
+    private var activeTranslationID = 0
+    private var activeTranslationEmittedPartial = false
+    private var activeTranslationLastPartial: String?
+    private var lastRecognition: RecognitionCache?
+    private var lastTranslation: Translation?
+    private var asrContext = ""
+    private var translationContexts: [CaptionLanguage?: TranslationContext] = [:]
+
+    public init(
+        recognizer: any SpeechRecognizer,
+        translator: (any CaptionTranslator)?,
+        emitTranslationPartials: Bool = true,
+        onTiming: (@Sendable (CaptionTiming) -> Void)? = nil
+    ) {
+        self.recognizer = recognizer
+        self.translator = translator
+        self.languageRecognizer = nil
+        self.translators = [:]
+        self.emitTranslationPartials = emitTranslationPartials
+        self.onTiming = onTiming
+        (events, eventSink) = AsyncStream.makeStream(of: CaptionEvent.self)
+    }
+
+    public init(
+        detecting recognizer: any LanguageDetectingSpeechRecognizer,
+        translators: [CaptionLanguage: any CaptionTranslator],
+        emitTranslationPartials: Bool = true,
+        onTiming: (@Sendable (CaptionTiming) -> Void)? = nil
+    ) {
+        self.recognizer = recognizer
+        self.translator = nil
+        self.languageRecognizer = recognizer
+        self.translators = translators
+        self.emitTranslationPartials = emitTranslationPartials
+        self.onTiming = onTiming
+        (events, eventSink) = AsyncStream.makeStream(of: CaptionEvent.self)
+    }
+
+    public func append(_ samples: [Float]) {
+        guard !inputEnded, !failed else { return }
+        enqueue(windows.append(samples))
+    }
+
+    public func finish() {
+        guard !inputEnded, !failed else { return }
+        inputEnded = true
+        enqueue(windows.finish())
+        finishEventsIfReady()
+    }
+
+    private func enqueue(_ jobs: [AudioWindow]) {
+        for job in jobs {
+            switch job.stage {
+            case .draft:
+                draft = job
+            case .final:
+                closedThrough = job.block
+                if let pending = draft, pending.block <= job.block { draft = nil }
+                if let pending = translationDraft, pending.caption.block <= job.block { translationDraft = nil }
+                finals.append(job)
+            }
+        }
+        guard finals.count <= Self.maximumPendingFinals else {
+            fail("音声認識が追いつかず，確定処理が滞留したため停止した．")
+            return
+        }
+        recognizeNext()
+    }
+
+    private func recognizeNext() {
+        guard !recognizing, !failed else { return }
+        let job: AudioWindow
+        if !finals.isEmpty {
+            job = finals.removeFirst()
+        } else if let pending = draft {
+            job = pending
+            draft = nil
+        } else {
+            finishEventsIfReady()
+            return
+        }
+        recognizing = true
+        activeRecognitionID += 1
+        let recognitionID = activeRecognitionID
+        activeRecognitionLastPartial = nil
+        if job.stage == .final, let cached = lastRecognition,
+           cached.window.block == job.block, cached.window.span == job.span,
+           cached.window.audioStart == job.audioStart, cached.window.audioEnd == job.audioEnd {
+            recognized(job, text: cached.text, language: cached.language, elapsedSeconds: nil)
+            return
+        }
+        let currentPrompt = asrContext
+        Task {
+            let started = ContinuousClock.now
+            do {
+                if let languageRecognizer {
+                    let result = try await languageRecognizer.recognizeWithLanguage(job)
+                    recognized(job, text: result.text, language: result.language, elapsedSeconds: Self.seconds(since: started))
+                    return
+                }
+                let text: String
+                if job.stage == .draft, let streaming = recognizer as? any StreamingContextualSpeechRecognizer {
+                    text = try await streaming.recognizeStreaming(job, prompt: currentPrompt) { partial in
+                        await self.recognizedPartial(job, id: recognitionID, text: partial)
+                    }
+                } else if job.stage == .draft, let streaming = recognizer as? any StreamingSpeechRecognizer {
+                    text = try await streaming.recognizeStreaming(job) { partial in
+                        await self.recognizedPartial(job, id: recognitionID, text: partial)
+                    }
+                } else if let contextual = recognizer as? any ContextualSpeechRecognizer {
+                    text = try await contextual.recognize(job, prompt: currentPrompt)
+                } else {
+                    text = try await recognizer.recognize(job)
+                }
+                recognized(job, text: text, elapsedSeconds: Self.seconds(since: started))
+            } catch {
+                fail("音声認識に失敗した．\(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func recognizedPartial(_ job: AudioWindow, id: Int, text: String) {
+        guard !failed, id == activeRecognitionID, job.stage == .draft, job.block > closedThrough else {
+            return
+        }
+        let partial = CaptionTextFilter.clean(text)
+        guard !partial.isEmpty, partial != activeRecognitionLastPartial else { return }
+        if lastDraftSourceBlock == job.block,
+           partial.count < lastDraftSourceText.count,
+           lastDraftSourceText.lowercased().hasPrefix(partial.lowercased()) {
+            return
+        }
+        activeRecognitionLastPartial = partial
+        lastDraftSourceBlock = job.block
+        lastDraftSourceText = partial
+        revision += 1
+        latestDraftRevision = revision
+        let caption = Caption(window: job, revision: revision, source: partial)
+        eventSink.yield(.caption(caption))
+    }
+
+    private func recognized(
+        _ job: AudioWindow, text: String, language: CaptionLanguage? = nil, elapsedSeconds: Double?
+    ) {
+        recognizing = false
+        guard !failed else { return }
+        if let elapsedSeconds {
+            onTiming?(CaptionTiming(
+                stage: job.stage,
+                block: job.block,
+                kind: .recognition,
+                audioSeconds: Double(job.samples.count) / Double(AudioWindows.sampleRate),
+                elapsedSeconds: elapsedSeconds
+            ))
+        }
+        let source = CaptionTextFilter.clean(text)
+        lastRecognition = RecognitionCache(window: job, text: source, language: language)
+        if job.stage == .final || (job.block > closedThrough && !source.isEmpty) {
+            revision += 1
+            let caption = Caption(window: job, revision: revision, source: source, sourceLanguage: language)
+            if job.stage == .draft {
+                latestDraftRevision = revision
+                lastDraftSourceBlock = job.block
+                lastDraftSourceText = source
+                lastDraftSourceLanguage = language
+                if translationDraft?.caption.sourceLanguage != language { translationDraft = nil }
+            } else if languageRecognizer == nil, !source.isEmpty {
+                let joined = asrContext.isEmpty ? source : "\(asrContext) \(source)"
+                asrContext = String(joined.suffix(180))
+            }
+            eventSink.yield(.caption(caption))
+            let hasWords = source.contains(where: { $0.isLetter || $0.isNumber })
+            let endsPhrase = source.last.map { ".!?。！？、,".contains($0) } ?? false
+            let readyToTranslate = job.stage == .final || source.count >= 6 || endsPhrase
+            let selectedTranslator = language.flatMap { translators[$0] } ?? translator
+            if let selectedTranslator, hasWords, readyToTranslate {
+                let context = translationContexts[language, default: TranslationContext()].reference(startingAt: caption.start)
+                let request = Translation(caption: caption, context: context, translator: selectedTranslator)
+                if job.stage == .final {
+                    translationFinals.append(request)
+                    translationContexts[language, default: TranslationContext()].remember(caption)
+                } else {
+                    translationDraft = request
+                }
+            }
+        }
+        guard translationFinals.count <= Self.maximumPendingFinals else {
+            fail("確定訳の処理が追いつかないため停止した．")
+            return
+        }
+        translateNext()
+        recognizeNext()
+    }
+
+    private func translateNext() {
+        guard !translating, !failed else { return }
+        let request: Translation
+        if !translationFinals.isEmpty {
+            request = translationFinals.removeFirst()
+        } else if let pending = translationDraft {
+            request = pending
+            translationDraft = nil
+        } else {
+            finishEventsIfReady()
+            return
+        }
+        translating = true
+        activeTranslationID += 1
+        let translationID = activeTranslationID
+        activeTranslationEmittedPartial = false
+        activeTranslationLastPartial = nil
+
+        if let cached = lastTranslation, cached.caption.source == request.caption.source,
+           cached.caption.sourceLanguage == request.caption.sourceLanguage,
+           cached.context == request.context, let translation = cached.caption.translation {
+            translated(request, id: translationID, text: translation, elapsedSeconds: nil)
+            return
+        }
+        Task {
+            let started = ContinuousClock.now
+            do {
+                let text: String
+                if let streaming = request.translator as? any StreamingCaptionTranslator {
+                    text = try await streaming.translateStreaming(
+                        request.caption.source,
+                        context: request.context
+                    ) { partial in
+                        await self.translatedPartial(request, id: translationID, text: partial)
+                    }
+                } else {
+                    text = try await request.translator.translate(request.caption.source, context: request.context)
+                }
+                translated(request, id: translationID, text: text, elapsedSeconds: Self.seconds(since: started))
+            } catch {
+                fail("翻訳に失敗した．\(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func canDeliverDraftTranslation(_ caption: Caption) -> Bool {
+        guard caption.block > closedThrough else { return false }
+        if caption.block == lastDraftSourceBlock && caption.sourceLanguage != lastDraftSourceLanguage {
+            return false
+        }
+        if lastDraftTranslationBlock > caption.block { return false }
+        if lastDraftTranslationBlock == caption.block &&
+            lastDraftTranslationSourceRevision > caption.revision {
+            return false
+        }
+        return true
+    }
+
+    private func translatedPartial(_ request: Translation, id: Int, text: String) {
+        guard emitTranslationPartials, !failed, id == activeTranslationID else { return }
+        let partial = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !partial.isEmpty, partial != activeTranslationLastPartial else { return }
+        let caption = request.caption
+        if caption.stage == .draft {
+            guard canDeliverDraftTranslation(caption) else { return }
+        }
+        activeTranslationLastPartial = partial
+        activeTranslationEmittedPartial = true
+        revision += 1
+        if caption.stage == .draft {
+            latestDraftRevision = revision
+            lastDraftTranslationBlock = caption.block
+            lastDraftTranslationSourceRevision = caption.revision
+        }
+        eventSink.yield(.caption(caption.updating(revision: revision, translation: partial)))
+    }
+
+    private func translated(_ request: Translation, id: Int, text: String, elapsedSeconds: Double?) {
+        translating = false
+        guard !failed else { return }
+        if let elapsedSeconds {
+            onTiming?(CaptionTiming(
+                stage: request.caption.stage,
+                block: request.caption.block,
+                kind: .translation,
+                audioSeconds: max(0, request.caption.end - request.caption.start),
+                elapsedSeconds: elapsedSeconds
+            ))
+        }
+        let hadPartial = (id == activeTranslationID) && activeTranslationEmittedPartial
+        activeTranslationEmittedPartial = false
+        activeTranslationLastPartial = nil
+
+        var response = request
+        response.caption.translation = text
+        lastTranslation = response
+        let caption = response.caption
+        if caption.stage == .final {
+            if hadPartial {
+                revision += 1
+                eventSink.yield(.caption(caption.updating(revision: revision, translation: text)))
+            } else {
+                eventSink.yield(.caption(caption))
+            }
+        } else if canDeliverDraftTranslation(caption) {
+            if caption.revision < (latestDraftRevision ?? 0) {
+                revision += 1
+                latestDraftRevision = revision
+                eventSink.yield(.caption(caption.updating(revision: revision, translation: text)))
+            } else {
+                eventSink.yield(.caption(caption))
+            }
+            lastDraftTranslationBlock = caption.block
+            lastDraftTranslationSourceRevision = caption.revision
+        }
+        translateNext()
+        finishEventsIfReady()
+    }
+
+    private func finishEventsIfReady() {
+        if inputEnded, !recognizing, !translating, draft == nil, finals.isEmpty,
+           translationDraft == nil, translationFinals.isEmpty {
+            eventSink.finish()
+        }
+    }
+
+    private func fail(_ message: String) {
+        guard !failed else { return }
+        failed = true
+        eventSink.yield(.failure(message))
+        eventSink.finish()
+    }
+
+    private static func seconds(since start: ContinuousClock.Instant) -> Double {
+        let duration = start.duration(to: .now)
+        return Double(duration.components.seconds) + Double(duration.components.attoseconds) * 1e-18
+    }
+}

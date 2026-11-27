@@ -1,0 +1,380 @@
+#!/bin/sh
+set -eu
+
+script_dir=$(dirname "$(realpath "$0")")
+is_source_repo=0
+if [ -f "$script_dir/Package.swift" ]; then
+    is_source_repo=1
+fi
+
+default_home="$HOME/Library/Application Support/jimaku"
+export JIMAKU_STATE="${JIMAKU_STATE:-$default_home}"
+cache_dir="${JIMAKU_CACHE:-$HOME/Library/Caches/jimaku}"
+
+app="$JIMAKU_STATE/jimaku.app"
+app_bin="$app/Contents/MacOS/jimaku"
+whisper_revision=a8d002cfd879315632a579e73f0148d06959de36
+whisper_source_path="src/whisper-$(printf '%.12s' "$whisper_revision")"
+plamo_required_files='config.json
+model.safetensors
+modeling_plamo_mlx.py
+tokenizer.jsonl
+tokenizer_config.json
+tokenization_plamo.py
+special_tokens_map.json
+chat_template.jinja
+generation_config.json
+LICENSE/ja'
+
+usage() {
+    cat <<'USAGE'
+Live captions and two-way English–Japanese translation for macOS
+
+jimaku [--mic] [--from auto|en|ja] [--to en|ja|off] [--no-vad]
+       [--file PATH] [--headless] [--json] [--timing] [--check-audio]
+
+jimaku setup    Download models and build jimaku.app on this Mac
+jimaku install  Build and install the commands into ~/.local/bin
+jimaku build    Rebuild using the prepared dependencies
+jimaku worker   Run the ASR worker (binary input, JSONL output)
+jimaku doctor   Show installation and model status as JSON
+jimaku check    Run tests without downloading models
+
+jimaku worker [--language ja|en|auto] [--model GGML_MODEL]
+Stop with Ctrl+C or the menu bar's Quit (終了) action.
+USAGE
+}
+
+require_source_repo() {
+    if [ "$is_source_repo" -ne 1 ]; then
+        printf 'jimaku: Run ./jimaku %s from the source directory.\n' "$1" >&2
+        exit 1
+    fi
+}
+
+require_command() {
+    if ! command -v "$1" >/dev/null 2>&1; then
+        printf 'jimaku: %s is required. See the setup requirements in README.md.\n' "$1" >&2
+        exit 1
+    fi
+}
+
+whisper_source_ready() {
+    [ -f "$1/CMakeLists.txt" ] && [ -r "$1/LICENSE" ] &&
+        [ "$(git -C "$1" rev-parse HEAD 2>/dev/null)" = "$whisper_revision" ]
+}
+
+fetch_whisper_cpp() (
+    source_dir="$1/$whisper_source_path"
+    if [ -e "$source_dir" ]; then
+        if whisper_source_ready "$source_dir"; then return 0; fi
+        printf '%s\n' "jimaku: Unexpected whisper.cpp source at $source_dir. Set a new JIMAKU_CACHE and run ./jimaku setup." >&2
+        exit 1
+    fi
+    source_parent=$(dirname "$source_dir")
+    mkdir -p "$source_parent"
+    checkout=$(mktemp -d "$source_parent/.whisper.XXXXXX")
+    trap 'rm -rf "$checkout"' EXIT
+    trap 'exit 1' HUP INT TERM
+    git -C "$checkout" init -q
+    git -C "$checkout" fetch --no-tags --depth 1 https://github.com/ggml-org/whisper.cpp.git "$whisper_revision"
+    git -C "$checkout" checkout --quiet --detach "$whisper_revision"
+    python3 - "$checkout" "$source_dir" <<'PY'
+import errno
+import os
+import sys
+
+try:
+    os.rename(sys.argv[1], sys.argv[2])
+except OSError as exc:
+    if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY) or not os.path.isdir(sys.argv[2]):
+        raise
+PY
+)
+
+missing_plamo_files() (
+    plamo_dir="$1/models/plamo"
+    printf '%s\n' "$plamo_required_files" | while IFS= read -r filename; do
+        if [ ! -f "$plamo_dir/$filename" ] || [ ! -s "$plamo_dir/$filename" ]; then
+            printf '%s\n' "$filename"
+        fi
+    done
+)
+
+write_receipt() (
+    python3 - "$1" "$(missing_plamo_files "$1")" <<'PY'
+import hashlib
+import json
+import os
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+state = Path(sys.argv[1])
+app_bin = state / "jimaku.app" / "Contents" / "MacOS" / "jimaku"
+helper_bin = state / "jimaku.app" / "Contents" / "Helpers" / "jimaku-whisper-worker"
+worker_cmd = state / "jimaku-asr-worker"
+models = state / "models"
+ggml_model = models / "ggml-large-v3-turbo-q5_0.bin"
+vad_models = ("ggml-silero-v6.2.0.bin", "ggml-silero-v5.1.2.bin", "silero-vad.bin")
+vad_model = next((models / name for name in vad_models if (models / name).is_file()), models / vad_models[0])
+plamo_dir = (models / "plamo").resolve()
+
+def sha256(path: Path) -> str:
+    with path.open("rb") as f:
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+        return digest.hexdigest()
+
+receipt = {
+    "schema_version": 2,
+    "installed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    "state_dir": str(state),
+    "default_engine": "whispercpp",
+    "app_binary": str(app_bin),
+    "app_binary_sha256": sha256(app_bin),
+    "whisper_worker_binary": str(helper_bin),
+    "whisper_worker_binary_sha256": sha256(helper_bin),
+    "worker_binary": str(worker_cmd),
+    "worker_binary_sha256": sha256(worker_cmd),
+    "worker_command": [str(worker_cmd)],
+    "models": {
+        "ggml_whisper": str(ggml_model),
+        "ggml_whisper_ready": ggml_model.is_file(),
+        "ggml_whisper_sha256": sha256(ggml_model) if ggml_model.is_file() else None,
+        "silero_vad": str(vad_model),
+        "silero_vad_ready": vad_model.is_file(),
+        "plamo": str(plamo_dir),
+        "plamo_ready": not sys.argv[2],
+    },
+    "python_ready": (state / "python" / "bin" / "python").is_file(),
+}
+with NamedTemporaryFile("w", encoding="utf-8", dir=state, delete=False) as tmp:
+    json.dump(receipt, tmp, ensure_ascii=False, indent=2)
+    tmp.write("\n")
+os.replace(tmp.name, state / "receipt.json")
+PY
+)
+
+write_worker_wrapper() (
+    state_dir=$1
+    quoted_state=$(python3 -c 'import shlex, sys; print(shlex.quote(sys.argv[1]))' "$state_dir")
+    wrapper="$state_dir/jimaku-asr-worker"
+    {
+        printf '#!/bin/sh\nset -eu\ninstall_home=%s\n' "$quoted_state"
+        cat <<'WRAPPER'
+state=${JIMAKU_STATE:-$install_home}
+helper="$state/jimaku.app/Contents/Helpers/jimaku-whisper-worker"
+model="$state/models/ggml-large-v3-turbo-q5_0.bin"
+if [ ! -x "$helper" ]; then
+    printf '%s\n' 'jimaku: The whisper.cpp worker is missing. Run ./jimaku setup from the source directory.' >&2
+    exit 1
+fi
+for arg in "$@"; do
+    if [ "$arg" = '--model' ]; then
+        exec "$helper" "$@"
+    fi
+done
+if [ ! -r "$model" ]; then
+    printf '%s\n' 'jimaku: The GGML model is missing. Run ./jimaku setup from the source directory.' >&2
+    exit 1
+fi
+exec "$helper" --model "$model" "$@"
+WRAPPER
+    } > "$wrapper"
+    chmod +x "$wrapper"
+)
+
+checkout_key() {
+    printf '%s' "$script_dir" | shasum -a 256 | cut -c1-16
+}
+
+prepare_runtime() (
+    require_command uv
+    require_command git
+    require_command cmake
+    state_dir=$1
+    target_cache=$2
+    fetch_whisper_cpp "$target_cache"
+    export UV_CACHE_DIR="$target_cache/uv-cache"
+    export UV_PYTHON_INSTALL_DIR="$target_cache/python"
+    export HF_HOME="$target_cache/huggingface"
+    # Direct HTTPS also works on networks that cannot reach the Xet CDN.
+    export HF_HUB_DISABLE_XET="${HF_HUB_DISABLE_XET:-1}"
+    mkdir -p "$state_dir/models"
+    if [ "$state_dir" = "$default_home" ]; then
+        reuse_local_models "$HOME/Library/Application Support/stt" "$state_dir"
+        reuse_local_models "$script_dir/.stt" "$state_dir"
+    fi
+    uv venv --allow-existing --python 3.12 "$state_dir/python"
+    uv pip install --python "$state_dir/python/bin/python" -r "$script_dir/runtime/requirements.txt"
+    "$state_dir/python/bin/python" "$script_dir/runtime/models.py" "$state_dir/models" "$plamo_required_files"
+)
+
+build_app() (
+    require_command cmake
+    require_command git
+    target_state=$1
+    target_cache=$2
+    whisper_src="$target_cache/$whisper_source_path"
+    if ! whisper_source_ready "$whisper_src"; then
+        printf '%s\n' "jimaku: The pinned whisper.cpp source is missing at $whisper_src. Run ./jimaku setup." >&2
+        exit 1
+    fi
+    whisper_src=$(realpath "$whisper_src")
+    build_root="$target_cache/builds/$(checkout_key)"
+    mkdir -p "$target_state" "$build_root/modules"
+    build_root=$(realpath "$build_root")
+    export CLANG_MODULE_CACHE_PATH="$build_root/modules"
+    export SWIFT_MODULECACHE_PATH="$build_root/modules"
+    swift build --disable-sandbox --package-path "$script_dir" --scratch-path "$build_root/swift" -c release --product jimaku
+    binary_dir=$(swift build --disable-sandbox --package-path "$script_dir" --scratch-path "$build_root/swift" -c release --show-bin-path)
+
+    worker_build="$build_root/whisper"
+    cmake -S "$script_dir/native/whisper_worker" -B "$worker_build" \
+        -DCMAKE_BUILD_TYPE=Release -DWHISPER_SOURCE_DIR="$whisper_src"
+    cmake --build "$worker_build" --config Release --parallel 4
+    ctest --test-dir "$worker_build" --output-on-failure
+    "$script_dir/runtime/bundle" "$binary_dir/jimaku" "$target_state/jimaku.app" \
+        "$worker_build/jimaku-whisper-worker" "$whisper_src/LICENSE"
+    write_worker_wrapper "$(realpath "$target_state")"
+    write_receipt "$(realpath "$target_state")"
+)
+
+reuse_local_models() (
+    from_state=$1
+    to_state=$2
+    [ "$from_state" != "$to_state" ] && [ -d "$from_state/models" ] || return 0
+    mkdir -p "$to_state/models"
+    for model in ggml-large-v3-turbo-q5_0.bin ggml-silero-v6.2.0.bin plamo; do
+        src="$from_state/models/$model"
+        dst="$to_state/models/$model"
+        if [ -e "$src" ] && [ ! -e "$dst" ]; then
+            cp -Rc "$src" "$dst" 2>/dev/null || cp -R "$src" "$dst"
+        fi
+    done
+)
+
+runtime_prepared() (
+    whisper_source_ready "$2/$whisper_source_path" &&
+        [ -x "$1/python/bin/python" ] &&
+        [ -f "$1/models/ggml-large-v3-turbo-q5_0.bin" ] &&
+        [ -f "$1/models/ggml-silero-v6.2.0.bin" ] &&
+        [ -z "$(missing_plamo_files "$1")" ]
+)
+
+launch() {
+    if [ ! -x "$app_bin" ]; then
+        printf '%s\n' 'jimaku: Run ./jimaku setup from the source directory first.' >&2
+        exit 1
+    fi
+    exec "$app_bin" "$@"
+}
+
+case "${1:-}" in
+    --help|-h)
+        usage
+        ;;
+    check)
+        require_source_repo check
+        require_command cmake
+        sh "$script_dir/Tests/cli.sh"
+        check_cache="${JIMAKU_CHECK_CACHE:-$cache_dir/check/$(checkout_key)}"
+        mkdir -p "$check_cache/module-cache"
+        CLANG_MODULE_CACHE_PATH="$check_cache/module-cache" \
+        SWIFT_MODULECACHE_PATH="$check_cache/module-cache" \
+            swift test --disable-sandbox --package-path "$script_dir" --scratch-path "$check_cache/swift"
+        cmake -S "$script_dir/native/whisper_worker" -B "$check_cache/protocol" -DSTT_PROTOCOL_TESTS_ONLY=ON
+        cmake --build "$check_cache/protocol" --parallel 4
+        ctest --test-dir "$check_cache/protocol" --output-on-failure
+        ;;
+    build)
+        require_source_repo build
+        build_app "$JIMAKU_STATE" "$cache_dir"
+        printf 'Built %s\n' "$app"
+        ;;
+    install)
+        require_source_repo install
+        install_bin="${JIMAKU_BIN_DIR:-$HOME/.local/bin}"
+        if ! runtime_prepared "$JIMAKU_STATE" "$cache_dir"; then
+            prepare_runtime "$JIMAKU_STATE" "$cache_dir"
+        fi
+        build_app "$JIMAKU_STATE" "$cache_dir"
+        mkdir -p "$install_bin"
+        cp "$script_dir/jimaku" "$install_bin/jimaku"
+        cp "$JIMAKU_STATE/jimaku-asr-worker" "$install_bin/jimaku-asr-worker"
+        chmod +x "$install_bin/jimaku" "$install_bin/jimaku-asr-worker"
+        printf 'Installed %s\n' "$app" "$install_bin/jimaku" "$install_bin/jimaku-asr-worker"
+        ;;
+    setup)
+        require_source_repo setup
+        prepare_runtime "$JIMAKU_STATE" "$cache_dir"
+        build_app "$JIMAKU_STATE" "$cache_dir"
+        printf 'Ready. Run ./jimaku to start captions.\n'
+        ;;
+    doctor)
+        python3 - "$JIMAKU_STATE" "$app_bin" "$(missing_plamo_files "$JIMAKU_STATE")" <<'PY'
+import json
+import os
+import sys
+from pathlib import Path
+
+state = Path(sys.argv[1])
+app_bin = Path(sys.argv[2])
+helper_bin = app_bin.parent.parent / "Helpers" / "jimaku-whisper-worker"
+models = state / "models"
+ggml_ready = (models / "ggml-large-v3-turbo-q5_0.bin").is_file()
+vad_ready = any((models / name).is_file() for name in (
+    "ggml-silero-v6.2.0.bin", "ggml-silero-v5.1.2.bin", "silero-vad.bin"
+))
+plamo_missing_files = sys.argv[3].splitlines()
+plamo_ready = not plamo_missing_files
+python_ready = (state / "python" / "bin" / "python").is_file()
+whispercpp_ready = helper_bin.is_file() and os.access(helper_bin, os.X_OK) and ggml_ready
+report = {
+    "ready": app_bin.is_file() and os.access(app_bin, os.X_OK) and whispercpp_ready,
+    "default_engine": "whispercpp",
+    "whispercpp_ready": whispercpp_ready,
+    "silero_vad_ready": vad_ready,
+    "translation_ready": plamo_ready and python_ready,
+    "plamo_missing_files": plamo_missing_files,
+    "state_dir": str(state),
+    "app_binary": str(app_bin),
+    "whisper_worker_binary": str(helper_bin),
+    "worker_command": [str(state / "jimaku-asr-worker")],
+    "models": {
+        "ggml_whisper": ggml_ready,
+        "silero_vad": vad_ready,
+        "plamo": plamo_ready,
+    },
+    "python_ready": python_ready,
+    "receipt": str(state / "receipt.json"),
+}
+print(json.dumps(report, ensure_ascii=False, indent=2))
+sys.exit(0 if report["ready"] else 1)
+PY
+        ;;
+    live)
+        shift
+        case "${1:-}" in --help|-h) usage; exit 0 ;; esac
+        launch "$@"
+        ;;
+    worker)
+        if [ "${2:-}" = --help ]; then usage; exit 0; fi
+        if [ ! -x "$JIMAKU_STATE/jimaku-asr-worker" ]; then
+            printf '%s\n' 'jimaku: Run ./jimaku setup from the source directory first.' >&2
+            exit 1
+        fi
+        shift
+        exec "$JIMAKU_STATE/jimaku-asr-worker" "$@"
+        ;;
+    ""|-*)
+        launch "$@"
+        ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+esac

@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+runtime=$(dirname "$(realpath "$0")")
+binary=$1
+app=$2
+whisper_worker=$3
+whisper_license=$4
+if [ ! -x "$binary" ] || [ ! -x "$whisper_worker" ] || [ ! -r "$whisper_license" ]; then
+    printf '%s\n' 'jimaku: The app executable, whisper.cpp worker, or license file is missing.' >&2
+    exit 1
+fi
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Helpers"
+cp "$binary" "$app/Contents/MacOS/jimaku"
+cp "$runtime/Info.plist" "$app/Contents/Info.plist"
+cp "$runtime/translate.py" "$app/Contents/Resources/translate.py"
+cp "$whisper_worker" "$app/Contents/Helpers/jimaku-whisper-worker"
+cp "$runtime/../LICENSE" "$app/Contents/Resources/LICENSE"
+cp "$whisper_license" "$app/Contents/Resources/whisper.cpp-LICENSE"
+/usr/bin/codesign --force --deep --sign - "$app"

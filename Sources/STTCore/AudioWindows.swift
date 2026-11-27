@@ -1,0 +1,184 @@
+import Foundation
+
+public enum CaptionStage: String, Codable, Sendable {
+    case draft
+    case final
+}
+
+public struct AudioWindow: Sendable {
+    public let block: Int
+    public let stage: CaptionStage
+    public let samples: [Float]
+    public let audioStart: Int
+    public let span: Range<Int>
+    public let retainsTail: Bool
+
+    public var audioEnd: Int { audioStart + samples.count }
+    public var hasBoundaryContext: Bool { audioStart < span.lowerBound || audioEnd > span.upperBound }
+}
+
+public struct AudioWindows {
+    public static let sampleRate = 16_000
+
+    private static let frame = 320
+    private static let previewHop = 6_400
+    private static let softMaximumAudio = 56_000
+    private static let softClosingSilence = 4_160
+    private static let maximumAudio = 144_000
+    private static let previewLength = maximumAudio
+    private static let closingSilence = 8_000
+    private static let leadingAudio = 3_200
+    private static let trailingAudio = 5_600
+    private static let minimumSpeech = 1_920
+    private static let retainedTail = 19_200
+    private static let boundaryContext = 9_600
+
+    private static let minimumThreshold: Float = 0.000025
+    private static let noiseFloorMultiplier: Float = 4.0
+    private static let maximumNoiseFloor: Float = 0.0003
+    private static let noiseFloorFallRate: Float = 0.15
+    private static let noiseFloorUnvoicedRiseRate: Float = 0.05
+    private static let noiseFloorVoicedRiseRate: Float = 0.015
+    private static let hangoverFrames = 4
+
+    private struct Block {
+        let id: Int
+        let start: Int
+        let audioStart: Int
+        var samples: [Float]
+        var lastSpeechEnd: Int
+        var speechSamples: Int
+        var newSpeech: Int
+    }
+
+    private var position = 0
+    private var nextID = 1
+    private var block: Block?
+    private var preRoll: [Float] = []
+    private var remainder: [Float] = []
+    private var noiseFloor: Float = 0
+    private var hangover = 0
+
+    public init() {}
+
+    public mutating func append(_ samples: [Float]) -> [AudioWindow] {
+        remainder.append(contentsOf: samples)
+        var events: [AudioWindow] = []
+        let complete = remainder.count / Self.frame * Self.frame
+        for offset in stride(from: 0, to: complete, by: Self.frame) {
+            advance(remainder[offset..<(offset + Self.frame)], into: &events)
+        }
+        remainder.removeFirst(complete)
+        return events
+    }
+
+    public mutating func finish() -> [AudioWindow] {
+        var events: [AudioWindow] = []
+        if !remainder.isEmpty {
+            let last = remainder
+            remainder.removeAll()
+            advance(last[...], into: &events)
+        }
+        if let block, let job = close(block) {
+            events.append(job)
+        }
+        block = nil
+        return events
+    }
+
+    private mutating func advance(_ frame: ArraySlice<Float>, into events: inout [AudioWindow]) {
+        let start = position
+        position += frame.count
+        let energy = frame.reduce(Float(0)) { $0 + $1 * $1 } / Float(frame.count)
+        let threshold = max(Self.minimumThreshold, noiseFloor * Self.noiseFloorMultiplier)
+        let rawVoiced = energy >= threshold
+        let voiced: Bool
+        if rawVoiced {
+            hangover = Self.hangoverFrames
+            voiced = true
+        } else if hangover > 0 {
+            hangover -= 1
+            voiced = true
+        } else {
+            voiced = false
+        }
+        updateNoiseFloor(energy: energy, rawVoiced: rawVoiced)
+
+        if block == nil {
+            guard voiced else {
+                preRoll.append(contentsOf: frame)
+                preRoll = Array(preRoll.suffix(Self.leadingAudio))
+                return
+            }
+            let paddedStart = start - preRoll.count
+            block = Block(
+                id: nextID, start: paddedStart, audioStart: paddedStart, samples: preRoll,
+                lastSpeechEnd: start, speechSamples: 0, newSpeech: 0
+            )
+            nextID += 1
+            preRoll.removeAll(keepingCapacity: true)
+        }
+        block?.samples.append(contentsOf: frame)
+        if voiced {
+            block?.lastSpeechEnd = position
+            block?.speechSamples += frame.count
+            block?.newSpeech += frame.count
+        }
+
+        guard let active = block else { return }
+        let elapsed = position - active.start
+        let silenceLimit = elapsed >= Self.softMaximumAudio ? Self.softClosingSilence : Self.closingSilence
+        if position - active.lastSpeechEnd >= silenceLimit {
+            if let job = close(active) {
+                events.append(job)
+            }
+            preRoll = Array(active.samples.suffix(Self.leadingAudio))
+            block = nil
+        } else if elapsed >= Self.maximumAudio {
+            let boundary = position - Self.retainedTail
+            events.append(window(active, stage: .final, span: active.start..<boundary, retainsTail: true))
+            let contextStart = boundary - Self.boundaryContext
+            block = Block(
+                id: nextID, start: boundary, audioStart: contextStart,
+                samples: Array(active.samples[(contextStart - active.audioStart)...]),
+                lastSpeechEnd: active.lastSpeechEnd, speechSamples: Self.minimumSpeech, newSpeech: 0
+            )
+            nextID += 1
+        } else if active.newSpeech >= Self.previewHop {
+            let first = max(active.start, position - Self.previewLength)
+            let samples = Array(active.samples[(first - active.audioStart)...])
+            events.append(AudioWindow(
+                block: active.id, stage: .draft, samples: samples,
+                audioStart: first, span: first..<position, retainsTail: false
+            ))
+            block?.newSpeech = 0
+        }
+    }
+
+    private mutating func updateNoiseFloor(energy: Float, rawVoiced: Bool) {
+        let target = min(energy, Self.maximumNoiseFloor)
+        if target < noiseFloor {
+            noiseFloor += Self.noiseFloorFallRate * (target - noiseFloor)
+        } else if !rawVoiced {
+            noiseFloor += Self.noiseFloorUnvoicedRiseRate * (target - noiseFloor)
+        } else {
+            noiseFloor += Self.noiseFloorVoicedRiseRate * (target - noiseFloor)
+        }
+    }
+
+    private func close(_ active: Block) -> AudioWindow? {
+        let end = min(position, active.lastSpeechEnd + Self.trailingAudio)
+        guard active.speechSamples >= Self.minimumSpeech, end > active.start else { return nil }
+        return window(active, stage: .final, span: active.start..<end, retainsTail: false)
+    }
+
+    private func window(
+        _ block: Block, stage: CaptionStage, span: Range<Int>, retainsTail: Bool
+    ) -> AudioWindow {
+        let samples = retainsTail ? block.samples : Array(block.samples.prefix(span.upperBound - block.audioStart))
+        return AudioWindow(
+            block: block.id, stage: stage, samples: samples, audioStart: block.audioStart,
+            span: span, retainsTail: retainsTail
+        )
+    }
+}

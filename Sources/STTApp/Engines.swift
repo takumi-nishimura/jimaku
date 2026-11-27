@@ -1,0 +1,329 @@
+import Foundation
+import STTCore
+
+actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechRecognizer {
+    private struct Event: Decodable {
+        let type: String
+        let vad_loaded: Bool?
+        let raw_text: String?
+        let job_id: UInt32?
+        let language: String?
+    }
+
+    private static let flagDraft: UInt32 = 1 << 0
+    private static let flagBoundaryContext: UInt32 = 1 << 1
+    private static let flagUseVad: UInt32 = 1 << 2
+    private static let maxPromptBytes = 4096
+
+    private let process: Process
+    private let input: FileHandle
+    private var lines: AsyncLineSequence<FileHandle.AsyncBytes>.AsyncIterator
+    private var nextJobID: UInt32 = 1
+    private var useVad: Bool
+    private var stopped = false
+
+    static func defaultModelURL(in models: URL) -> URL {
+        models.appendingPathComponent("ggml-large-v3-turbo-q5_0.bin")
+    }
+
+    static func defaultVadModelURL(in models: URL) -> URL? {
+        for name in ["ggml-silero-v6.2.0.bin", "ggml-silero-v5.1.2.bin", "silero-vad.bin"] {
+            let candidate = models.appendingPathComponent(name)
+            if FileManager.default.fileExists(atPath: candidate.path) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    static func resolveExecutable(state: URL) -> URL? {
+        let candidates = [
+            Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/jimaku-whisper-worker"),
+            state.appendingPathComponent("jimaku.app/Contents/Helpers/jimaku-whisper-worker"),
+            state.appendingPathComponent("jimaku-whisper-worker"),
+        ]
+        return candidates.first { FileManager.default.isExecutableFile(atPath: $0.path) }
+    }
+
+    init(state: URL, models: URL, language: String, enableVad: Bool = true) throws {
+        guard let workerURL = Self.resolveExecutable(state: state) else {
+            throw STTError("The whisper.cpp worker is missing. Run ./jimaku setup from the source directory.")
+        }
+        let modelURL = Self.defaultModelURL(in: models)
+        guard FileManager.default.fileExists(atPath: modelURL.path) else {
+            throw STTError("Missing GGML model \(modelURL.lastPathComponent). Run ./jimaku setup from the source directory.")
+        }
+        var args = ["--model", modelURL.path, "--language", language]
+        let vadURL = enableVad ? Self.defaultVadModelURL(in: models) : nil
+        if let vadURL {
+            args += ["--vad-model", vadURL.path]
+        }
+        let requests = Pipe()
+        let replies = Pipe()
+        let child = Process()
+        child.executableURL = workerURL
+        child.arguments = args
+        child.standardInput = requests
+        child.standardOutput = replies
+        child.standardError = FileHandle.standardError
+        try child.run()
+
+        self.process = child
+        self.input = requests.fileHandleForWriting
+        self.lines = replies.fileHandleForReading.bytes.lines.makeAsyncIterator()
+        self.useVad = vadURL != nil
+    }
+
+    func waitUntilReady() async throws {
+        let event = try await readEvent()
+        guard event.type == "ready" else {
+            throw STTError("whisper.cpp ワーカーの初期化応答が不正だった．")
+        }
+        if event.vad_loaded == false {
+            useVad = false
+        }
+    }
+
+    func recognize(_ window: AudioWindow) async throws -> String {
+        try await recognize(window, prompt: "")
+    }
+
+    func recognize(_ window: AudioWindow, prompt: String) async throws -> String {
+        try await transcribe(window, prompt: prompt).text
+    }
+
+    func recognizeWithLanguage(_ window: AudioWindow) async throws -> DetectedSpeech {
+        try await transcribe(window, prompt: "")
+    }
+
+    private func transcribe(_ window: AudioWindow, prompt: String) async throws -> DetectedSpeech {
+        let jobID = nextJobID
+        nextJobID &+= 1
+        if nextJobID == 0 { nextJobID = 1 }
+
+        let samples = window.samples
+        guard !samples.isEmpty else { return DetectedSpeech(text: "", language: nil) }
+
+        var flags: UInt32 = 0
+        if window.stage == .draft { flags |= Self.flagDraft }
+        if window.hasBoundaryContext { flags |= Self.flagBoundaryContext }
+        if useVad { flags |= Self.flagUseVad }
+
+        let rate = Double(AudioWindows.sampleRate)
+        let spanStartMs: UInt32
+        let spanEndMs: UInt32
+        if window.hasBoundaryContext {
+            let startSec = max(0.0, Double(window.span.lowerBound - window.audioStart) / rate)
+            let endSec = max(startSec, Double(window.span.upperBound - window.audioStart) / rate)
+            spanStartMs = UInt32((startSec * 1000.0).rounded())
+            spanEndMs = UInt32((endSec * 1000.0).rounded())
+        } else {
+            spanStartMs = 0
+            spanEndMs = 0
+        }
+
+        let sanitizedPrompt = prompt.replacingOccurrences(of: "\0", with: "")
+        var promptBytes = Data(sanitizedPrompt.utf8)
+        if promptBytes.count > Self.maxPromptBytes {
+            promptBytes = Self.truncateUTF8Prefix(sanitizedPrompt, maxBytes: Self.maxPromptBytes)
+        }
+
+        var frame = Data(capacity: 48 + promptBytes.count + samples.count * 4)
+        frame.append(contentsOf: [0x4F, 0x50, 0x41, 0x4C]) // "OPAL"
+        Self.appendLE(&frame, jobID)
+        Self.appendLE(&frame, UInt32(0)) // epoch
+        Self.appendLE(&frame, UInt32(samples.count))
+        let startNs = UInt64(max(0.0, Double(window.audioStart) / rate * 1_000_000_000.0))
+        Self.appendLE(&frame, startNs)
+        // 24-byte LiveMetadata
+        Self.appendLE(&frame, flags)
+        Self.appendLE(&frame, UInt32(0)) // audio_ctx_hint (auto)
+        Self.appendLE(&frame, spanStartMs)
+        Self.appendLE(&frame, spanEndMs)
+        Self.appendLE(&frame, UInt32(promptBytes.count))
+        Self.appendLE(&frame, UInt32(0)) // reserved
+        frame.append(promptBytes)
+        samples.withUnsafeBufferPointer { ptr in
+            if let base = ptr.baseAddress {
+                let raw = UnsafeRawBufferPointer(start: base, count: ptr.count * MemoryLayout<Float>.stride)
+                frame.append(raw.bindMemory(to: UInt8.self))
+            }
+        }
+        try input.write(contentsOf: frame)
+
+        var texts: [String] = []
+        while true {
+            let event = try await readEvent()
+            if event.type == "segment" {
+                if let text = event.raw_text, !text.isEmpty {
+                    texts.append(text)
+                }
+                continue
+            }
+            if event.type == "chunk_done" {
+                return DetectedSpeech(
+                    text: texts.joined().trimmingCharacters(in: .whitespacesAndNewlines),
+                    language: event.language.flatMap(CaptionLanguage.init(rawValue:))
+                )
+            }
+        }
+    }
+
+    func stop() {
+        guard !stopped else { return }
+        stopped = true
+        var sentinel = Data(capacity: 24)
+        sentinel.append(contentsOf: [0x4F, 0x50, 0x41, 0x53]) // "OPAS"
+        sentinel.append(Data(count: 20))
+        try? input.write(contentsOf: sentinel)
+        try? input.close()
+        if process.isRunning { process.terminate() }
+    }
+
+    private func readEvent() async throws -> Event {
+        var reader = lines
+        guard let line = try await reader.next() else {
+            throw STTError("whisper.cpp ワーカーのプロセスが終了した．")
+        }
+        lines = reader
+        return try JSONDecoder().decode(Event.self, from: Data(line.utf8))
+    }
+
+    private static func appendLE(_ data: inout Data, _ value: UInt32) {
+        var le = value.littleEndian
+        withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+    }
+
+    private static func appendLE(_ data: inout Data, _ value: UInt64) {
+        var le = value.littleEndian
+        withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+    }
+
+    private static func truncateUTF8Prefix(_ text: String, maxBytes: Int) -> Data {
+        var out = Data()
+        for scalar in text.unicodeScalars {
+            let encoded = Array(String(scalar).utf8)
+            if out.count + encoded.count > maxBytes { break }
+            out.append(contentsOf: encoded)
+        }
+        return out
+    }
+}
+
+struct MLXCaptionTranslator: StreamingCaptionTranslator {
+    let worker: MLXTranslator
+    let sourceLanguage: CaptionLanguage
+    let targetLanguage: CaptionLanguage
+
+    func translate(_ text: String, context: String) async throws -> String {
+        try await worker.translate(text, context: context, from: sourceLanguage, to: targetLanguage)
+    }
+
+    func translateStreaming(
+        _ text: String,
+        context: String,
+        onPartial: @escaping @Sendable (String) async -> Void
+    ) async throws -> String {
+        try await worker.translate(text, context: context, from: sourceLanguage, to: targetLanguage, onPartial: onPartial)
+    }
+}
+
+actor MLXTranslator {
+    private struct Request: Encodable {
+        let source: String
+        let context: String
+        let sourceLanguage: CaptionLanguage
+        let targetLanguage: CaptionLanguage
+        let stream: Bool
+    }
+
+    private struct Reply: Decodable {
+        let ready: Bool?
+        let partial: String?
+        let translation: String?
+        let error: String?
+    }
+
+    private let process: Process
+    private let input: FileHandle
+    private var lines: AsyncLineSequence<FileHandle.AsyncBytes>.AsyncIterator
+
+    init(state: URL, models: URL) throws {
+        let executable = state.appendingPathComponent("python/bin/python")
+        let model = models.appendingPathComponent("plamo")
+        guard FileManager.default.isExecutableFile(atPath: executable.path),
+              FileManager.default.fileExists(atPath: model.appendingPathComponent("config.json").path) else {
+            throw STTError("Run ./jimaku setup to prepare the PLaMo translation runtime.")
+        }
+        guard let worker = Bundle.main.url(forResource: "translate", withExtension: "py") else {
+            throw STTError("The translation worker is missing. Run ./jimaku setup to rebuild the app.")
+        }
+        let requests = Pipe()
+        let replies = Pipe()
+        let child = Process()
+        child.executableURL = executable
+        child.arguments = ["-u", worker.path, model.path]
+        child.standardInput = requests
+        child.standardOutput = replies
+        child.standardError = FileHandle.standardError
+        var environment = ProcessInfo.processInfo.environment
+        environment["HF_HUB_OFFLINE"] = "1"
+        environment["TRANSFORMERS_OFFLINE"] = "1"
+        child.environment = environment
+        try child.run()
+        process = child
+        input = requests.fileHandleForWriting
+        lines = replies.fileHandleForReading.bytes.lines.makeAsyncIterator()
+    }
+
+    func waitUntilReady() async throws {
+        let reply = try await read()
+        guard reply.ready == true else { throw STTError("PLaMo を初期化できなかった．") }
+    }
+
+    func translate(
+        _ text: String,
+        context: String,
+        from sourceLanguage: CaptionLanguage,
+        to targetLanguage: CaptionLanguage,
+        onPartial: (@Sendable (String) async -> Void)? = nil
+    ) async throws -> String {
+        try writeRequest(Request(
+            source: text, context: context, sourceLanguage: sourceLanguage,
+            targetLanguage: targetLanguage, stream: onPartial != nil
+        ))
+        while true {
+            let reply = try await read()
+            if let partial = reply.partial {
+                await onPartial?(partial)
+                continue
+            }
+            if let translation = reply.translation {
+                return translation
+            }
+            throw STTError("PLaMo から訳文が返らなかった．")
+        }
+    }
+
+    private func writeRequest(_ request: Request) throws {
+        var body = try JSONEncoder().encode(request)
+        body.append(10)
+        try input.write(contentsOf: body)
+    }
+
+    private func read() async throws -> Reply {
+        var reader = lines
+        guard let line = try await reader.next() else {
+            throw STTError("PLaMo のプロセスが終了した．")
+        }
+        lines = reader
+        let reply = try JSONDecoder().decode(Reply.self, from: Data(line.utf8))
+        if let error = reply.error { throw STTError(error) }
+        return reply
+    }
+
+    func stop() {
+        try? input.close()
+        if process.isRunning { process.terminate() }
+    }
+}

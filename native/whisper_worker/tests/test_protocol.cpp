@@ -1,0 +1,324 @@
+// Standalone C++ protocol unit tests for jimaku-whisper-worker.
+// Compiled without whisper.cpp; exercises production protocol.hpp directly.
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <string>
+
+#include "protocol.hpp"
+
+namespace {
+
+using stt_whisper::LiveMetadata;
+using stt_whisper::RequestHeader;
+using stt_whisper::RequestKind;
+using stt_whisper::VocabMetadata;
+using stt_whisper::build_chunk_done;
+using stt_whisper::build_decoder_policy_json;
+using stt_whisper::build_ready_event;
+using stt_whisper::build_segment_event;
+using stt_whisper::compute_draft_audio_ctx;
+using stt_whisper::json_escape;
+using stt_whisper::kHeaderSize;
+using stt_whisper::kLiveFlagBoundaryContext;
+using stt_whisper::kLiveFlagDraft;
+using stt_whisper::kLiveFlagUseVad;
+using stt_whisper::kLiveMetadataSize;
+using stt_whisper::kMaxPromptBytes;
+using stt_whisper::kMaxSamples;
+using stt_whisper::kVocabMetadataSize;
+using stt_whisper::midpoint_in_span_ms;
+using stt_whisper::parse_live_metadata;
+using stt_whisper::parse_request_header;
+using stt_whisper::parse_vocab_metadata;
+using stt_whisper::valid_language;
+using stt_whisper::validate_prompt_bytes;
+using stt_whisper::validate_sample_count;
+
+int failures = 0;
+
+#define CHECK(cond)                                                         \
+    do {                                                                    \
+        if (!(cond)) {                                                      \
+            std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond);    \
+            ++failures;                                                     \
+        }                                                                   \
+    } while (0)
+
+void write_u32_le(uint8_t* dst, size_t off, uint32_t v) {
+    dst[off + 0] = static_cast<uint8_t>(v & 0xFFu);
+    dst[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    dst[off + 2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+    dst[off + 3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+}
+
+void write_u64_le(uint8_t* dst, size_t off, uint64_t v) {
+    for (size_t i = 0; i < 8; ++i) {
+        dst[off + i] = static_cast<uint8_t>((v >> (8 * i)) & 0xFFu);
+    }
+}
+
+void test_headers() {
+    uint8_t buf[24] = {'O', 'P', 'A', 'S'};
+    write_u32_le(buf, 4, 42);
+    write_u32_le(buf, 8, 3);
+    write_u32_le(buf, 12, 480000);
+    write_u64_le(buf, 16, 1500000000ULL);
+
+    RequestHeader req;
+    CHECK(parse_request_header(buf, req));
+    CHECK(req.kind == RequestKind::Opas);
+    CHECK(req.job_id == 42);
+    CHECK(req.epoch == 3);
+    CHECK(req.sample_count == 480000);
+    CHECK(!req.is_finish());
+    CHECK(validate_sample_count(req.sample_count));
+    CHECK(req.start_ns == 1500000000ULL);
+
+    // OPAT
+    buf[3] = 'T';
+    CHECK(parse_request_header(buf, req));
+    CHECK(req.kind == RequestKind::Opat);
+    CHECK(req.job_id == 42);
+    CHECK(req.epoch == 3);
+    CHECK(req.sample_count == 480000);
+    CHECK(req.start_ns == 1500000000ULL);
+
+    // OPAL
+    buf[3] = 'L';
+    CHECK(parse_request_header(buf, req));
+    CHECK(req.kind == RequestKind::Opal);
+    CHECK(req.job_id == 42);
+    CHECK(req.epoch == 3);
+    CHECK(req.sample_count == 480000);
+    CHECK(req.start_ns == 1500000000ULL);
+
+    // Invalid magic rejected
+    buf[0] = 'X';
+    CHECK(!parse_request_header(buf, req));
+    CHECK(req.kind == RequestKind::Invalid);
+
+    // Unknown 4th byte rejected
+    buf[0] = 'O';
+    buf[3] = 'Z';
+    CHECK(!parse_request_header(buf, req));
+    CHECK(req.kind == RequestKind::Invalid);
+
+    // Sample count over cap flagged by validate_sample_count
+    buf[3] = 'S';
+    write_u32_le(buf, 12, kMaxSamples + 1);
+    CHECK(parse_request_header(buf, req));
+    CHECK(!validate_sample_count(req.sample_count));
+
+    // Graceful finish sentinel: sample_count == 0
+    write_u32_le(buf, 12, 0);
+    CHECK(parse_request_header(buf, req));
+    CHECK(req.is_finish());
+    CHECK(validate_sample_count(req.sample_count));
+}
+
+void test_vocab_and_live_metadata() {
+    uint8_t vocab_buf[8] = {};
+    write_u32_le(vocab_buf, 0, 7);
+    write_u32_le(vocab_buf, 4, 128);
+    VocabMetadata vm;
+    CHECK(parse_vocab_metadata(vocab_buf, vm));
+    CHECK(vm.revision == 7);
+    CHECK(vm.prompt_len == 128);
+
+    // Boundary: exact max prompt length accepted
+    write_u32_le(vocab_buf, 4, kMaxPromptBytes);
+    CHECK(parse_vocab_metadata(vocab_buf, vm));
+    CHECK(vm.prompt_len == kMaxPromptBytes);
+
+    // Over max prompt length rejected
+    write_u32_le(vocab_buf, 4, kMaxPromptBytes + 1);
+    CHECK(!parse_vocab_metadata(vocab_buf, vm));
+
+    // LiveMetadata (24 bytes LE)
+    uint8_t live_buf[24] = {};
+    const uint32_t flags = kLiveFlagDraft | kLiveFlagBoundaryContext | kLiveFlagUseVad;
+    write_u32_le(live_buf, 0, flags);
+    write_u32_le(live_buf, 4, 512);
+    write_u32_le(live_buf, 8, 1200);
+    write_u32_le(live_buf, 12, 6400);
+    write_u32_le(live_buf, 16, 64);
+    write_u32_le(live_buf, 20, 0);
+
+    LiveMetadata lm;
+    CHECK(parse_live_metadata(live_buf, lm));
+    CHECK(lm.flags == flags);
+    CHECK(lm.is_draft());
+    CHECK(lm.has_boundary_context());
+    CHECK(lm.use_vad());
+    CHECK(lm.audio_ctx_hint == 512);
+    CHECK(lm.span_start_ms == 1200);
+    CHECK(lm.span_end_ms == 6400);
+    CHECK(lm.prompt_len == 64);
+    CHECK(lm.reserved == 0);
+
+    // Non-draft without VAD
+    write_u32_le(live_buf, 0, kLiveFlagBoundaryContext);
+    CHECK(parse_live_metadata(live_buf, lm));
+    CHECK(!lm.is_draft());
+    CHECK(lm.has_boundary_context());
+    CHECK(!lm.use_vad());
+
+    // Over max prompt length rejected
+    write_u32_le(live_buf, 16, kMaxPromptBytes + 1);
+    CHECK(!parse_live_metadata(live_buf, lm));
+
+    // Prompt validation: NUL byte rejected, valid UTF-8 accepted, oversize rejected
+    CHECK(validate_prompt_bytes("Whisper, Metal, \xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e"));
+    std::string with_nul = "abc";
+    with_nul.push_back('\0');
+    with_nul += "def";
+    CHECK(!validate_prompt_bytes(with_nul));
+    CHECK(validate_prompt_bytes(std::string(kMaxPromptBytes, 'a')));
+    CHECK(!validate_prompt_bytes(std::string(kMaxPromptBytes + 1, 'a')));
+}
+
+void test_compute_draft_audio_ctx() {
+    // Explicit hint clamped to [256, 1500]
+    CHECK(compute_draft_audio_ctx(16000, 1) == 256);
+    CHECK(compute_draft_audio_ctx(16000, 128) == 256);
+    CHECK(compute_draft_audio_ctx(16000, 256) == 256);
+    CHECK(compute_draft_audio_ctx(16000, 512) == 512);
+    CHECK(compute_draft_audio_ctx(16000, 1500) == 1500);
+    CHECK(compute_draft_audio_ctx(16000, 2000) == 1500);
+
+    // Auto mode (hint == 0):
+    // 0s -> ceil(0) + 96 = 96 -> round64 = 128 -> clamped to 256
+    CHECK(compute_draft_audio_ctx(0, 0) == 256);
+    // 1.0s -> ceil(50) + 96 = 146 -> round64 = 192 -> clamped to 256
+    CHECK(compute_draft_audio_ctx(16000, 0) == 256);
+    // 3.0s -> ceil(150) + 96 = 246 -> round64 = 256
+    CHECK(compute_draft_audio_ctx(48000, 0) == 256);
+    // 4.0s -> ceil(200) + 96 = 296 -> round64 = 320
+    CHECK(compute_draft_audio_ctx(64000, 0) == 320);
+    // 10.0s -> ceil(500) + 96 = 596 -> round64 = 640
+    CHECK(compute_draft_audio_ctx(160000, 0) == 640);
+    // 26.8s -> ceil(1340) + 96 = 1436 -> round64 = 1472 (< 1500)
+    CHECK(compute_draft_audio_ctx(428800, 0) == 1472);
+    // 28.0s -> ceil(1400) + 96 = 1496 -> round64 = 1536 (>= 1500 -> 0)
+    CHECK(compute_draft_audio_ctx(448000, 0) == 0);
+    // 30.0s -> ceil(1500) + 96 = 1596 -> round64 = 1600 (>= 1500 -> 0)
+    CHECK(compute_draft_audio_ctx(480000, 0) == 0);
+}
+
+void test_boundary_midpoint() {
+    // 100 cs = 1000 ms, 200 cs = 2000 ms -> midpoint = 1500 ms
+    CHECK(midpoint_in_span_ms(100, 200, 1000, 2000));
+    CHECK(midpoint_in_span_ms(100, 200, 1500, 2000));
+    CHECK(midpoint_in_span_ms(100, 200, 1000, 1500));
+    CHECK(!midpoint_in_span_ms(100, 200, 1501, 2000));
+    CHECK(!midpoint_in_span_ms(100, 200, 500, 1499));
+}
+
+void test_json_escaping_and_events() {
+    CHECK(valid_language("ja"));
+    CHECK(valid_language("en"));
+    CHECK(valid_language("auto"));
+    CHECK(!valid_language("fr"));
+    CHECK(!valid_language(""));
+
+    CHECK(json_escape("a\"b") == "a\\\"b");
+    CHECK(json_escape("back\\slash") == "back\\\\slash");
+    CHECK(json_escape("line\nfeed\rcarriage\ttab") == "line\\nfeed\\rcarriage\\ttab");
+    CHECK(json_escape("\b\f") == "\\b\\f");
+    std::string ctrl;
+    ctrl.push_back('\x01');
+    ctrl.push_back('\x1f');
+    CHECK(json_escape(ctrl) == "\\u0001\\u001f");
+    CHECK(json_escape("utf8 \xe3\x81\x82\xe3\x81\x84") == "utf8 \xe3\x81\x82\xe3\x81\x84");
+
+    // Ready event
+    const std::string policy = build_decoder_policy_json("ja", true, true);
+    const std::string ready = build_ready_event(true, true, policy);
+    CHECK(ready.find("\"type\":\"ready\"") != std::string::npos);
+    CHECK(ready.find("\"gpu\":true") != std::string::npos);
+    CHECK(ready.find("\"vocabulary_protocol\":1") != std::string::npos);
+    CHECK(ready.find("\"live_protocol\":1") != std::string::npos);
+    CHECK(ready.find("\"backend\":\"whisper.cpp\"") != std::string::npos);
+    CHECK(ready.find("\"vad_loaded\":true") != std::string::npos);
+    CHECK(ready.find("\"decoder_policy\":{") != std::string::npos);
+    CHECK(ready.find("\"flash_attn\":true") != std::string::npos);
+
+    const std::string ready_cpu =
+        build_ready_event(false, false, build_decoder_policy_json("en", false, false));
+    CHECK(ready_cpu.find("\"gpu\":false") != std::string::npos);
+    CHECK(ready_cpu.find("\"vad_loaded\":false") != std::string::npos);
+    CHECK(ready_cpu.find("\"language\":\"en\"") != std::string::npos);
+    CHECK(ready_cpu.find("\"flash_attn\":false") != std::string::npos);
+
+    // Segment event with timestamp clamping
+    const std::string clipped =
+        build_segment_event(4, 2, -0.25, 29.98, "hello \"world\"\n\xe3\x81\x82", -0.25, 464000, 9, 12, true);
+    CHECK(clipped.find("\"type\":\"segment\"") != std::string::npos);
+    CHECK(clipped.find("\"job_id\":4") != std::string::npos);
+    CHECK(clipped.find("\"epoch\":2") != std::string::npos);
+    CHECK(clipped.find("\"start_s\":0.000000") != std::string::npos);
+    CHECK(clipped.find("\"end_s\":29.000000") != std::string::npos);
+    CHECK(clipped.find("\"raw_text\":\"hello \\\"world\\\"\\n\xe3\x81\x82\"") != std::string::npos);
+    CHECK(clipped.find("\"avg_logprob\":-0.2500") != std::string::npos);
+    CHECK(clipped.find("\"worker_raw_start_s\":-0.250000") != std::string::npos);
+    CHECK(clipped.find("\"worker_raw_end_s\":29.980000") != std::string::npos);
+    CHECK(clipped.find("\"chunk_duration_s\":29.000000") != std::string::npos);
+    CHECK(clipped.find("\"vocabulary_revision\":9") != std::string::npos);
+    CHECK(clipped.find("\"prompt_tokens\":12") != std::string::npos);
+    CHECK(clipped.find("\"prompt_truncated\":true") != std::string::npos);
+    CHECK(clipped.find("\"timestamp_bounds_clipped\":true") != std::string::npos);
+
+    // Segment event within bounds
+    const std::string unclipped =
+        build_segment_event(5, 0, 1.25, 28.5, "unchanged", -0.1, 480000, 0, 0, false);
+    CHECK(unclipped.find("\"start_s\":1.250000") != std::string::npos);
+    CHECK(unclipped.find("\"end_s\":28.500000") != std::string::npos);
+    CHECK(unclipped.find("\"timestamp_bounds_clipped\":false") != std::string::npos);
+    CHECK(unclipped.find("\"prompt_truncated\":false") != std::string::npos);
+
+    // Padding beyond chunk duration
+    const std::string padding =
+        build_segment_event(6, 0, 29.5, 29.98, "pad", -0.5, 464000);
+    CHECK(padding.find("\"start_s\":29.000000") != std::string::npos);
+    CHECK(padding.find("\"end_s\":29.000000") != std::string::npos);
+    CHECK(padding.find("\"timestamp_bounds_clipped\":true") != std::string::npos);
+
+    // Non-finite numbers do not produce NaN/Inf in JSON
+    const double nan_val = std::numeric_limits<double>::quiet_NaN();
+    const std::string nan_seg =
+        build_segment_event(7, 1, nan_val, nan_val, "safe", nan_val, 16000);
+    CHECK(nan_seg.find("nan") == std::string::npos);
+    CHECK(nan_seg.find("NaN") == std::string::npos);
+    CHECK(nan_seg.find("inf") == std::string::npos);
+    CHECK(nan_seg.find("\"timestamp_bounds_clipped\":true") != std::string::npos);
+
+    // chunk_done event
+    CHECK(build_chunk_done(42, 0) == "{\"type\":\"chunk_done\",\"job_id\":42,\"segments\":0}");
+    CHECK(build_chunk_done(42, 3) == "{\"type\":\"chunk_done\",\"job_id\":42,\"segments\":3}");
+    CHECK(build_chunk_done(42, 3, "ja") == "{\"type\":\"chunk_done\",\"job_id\":42,\"segments\":3,\"language\":\"ja\"}");
+}
+
+}  // namespace
+
+static_assert(kHeaderSize == 24, "wire header must be exactly 24 bytes");
+static_assert(kVocabMetadataSize == 8, "OPAT metadata must be exactly 8 bytes");
+static_assert(kLiveMetadataSize == 24, "OPAL metadata must be exactly 24 bytes");
+
+int main() {
+    test_headers();
+    test_vocab_and_live_metadata();
+    test_compute_draft_audio_ctx();
+    test_boundary_midpoint();
+    test_json_escaping_and_events();
+
+    if (failures == 0) {
+        std::fprintf(stderr, "all whisper worker protocol tests passed\n");
+        return 0;
+    }
+    std::fprintf(stderr, "%d protocol test(s) failed\n", failures);
+    return 1;
+}

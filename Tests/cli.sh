@@ -1,0 +1,71 @@
+#!/bin/sh
+set -eu
+
+repo=$(dirname "$(dirname "$(realpath "$0")")")
+cli=${1:-$repo/jimaku}
+state=$(mktemp -d "${TMPDIR:-/tmp}/jimaku-cli.XXXXXX")
+trap 'rm -rf "$state"' EXIT
+export JIMAKU_STATE="$state"
+
+app_bin="$state/jimaku.app/Contents/MacOS/jimaku"
+mkdir -p "$(dirname "$app_bin")"
+cat > "$app_bin" <<'APP'
+#!/bin/sh
+printf 'launched\n'
+for argument do
+    printf '<%s>\n' "$argument"
+done
+APP
+chmod +x "$app_bin"
+
+expect() {
+    expected=$1
+    shift
+    actual=$("$cli" "$@")
+    if [ "$actual" != "$expected" ]; then
+        printf 'Unexpected output from %s %s\nExpected:\n%s\nActual:\n%s\n' \
+            "$cli" "$*" "$expected" "$actual" >&2
+        exit 1
+    fi
+}
+
+expect 'launched'
+file='sample audio.wav'
+forwarded=$(printf 'launched\n<--file>\n<%s>\n<--check-audio>' "$file")
+expect "$forwarded" --file "$file" --check-audio
+expect "$(printf 'launched\n<--mic>')" --mic
+expect "$(printf 'launched\n<--mic>')" live --mic
+"$cli" --help | grep -Fqx 'Live captions and two-way English–Japanese translation for macOS'
+
+helper="$state/jimaku.app/Contents/Helpers/jimaku-whisper-worker"
+plamo="$state/models/plamo"
+mkdir -p "$(dirname "$helper")" "$state/python/bin" "$plamo/LICENSE"
+cp "$app_bin" "$helper"
+ln -s "$(command -v python3)" "$state/python/bin/python"
+printf 'fixture\n' > "$state/models/ggml-large-v3-turbo-q5_0.bin"
+for asset in config.json model.safetensors modeling_plamo_mlx.py tokenizer.jsonl \
+    tokenizer_config.json tokenization_plamo.py special_tokens_map.json chat_template.jinja \
+    generation_config.json LICENSE/ja; do
+    printf 'fixture\n' > "$plamo/$asset"
+done
+
+expect_translation_status() {
+    report=$("$cli" doctor)
+    printf '%s\n' "$report" | python3 -c '
+import json
+import sys
+
+report = json.load(sys.stdin)
+missing = sys.argv[1:]
+expected = not missing
+if report["translation_ready"] != expected or report["models"]["plamo"] != expected:
+    raise SystemExit(f"Expected translation_ready={expected}, got {report}")
+if report.get("plamo_missing_files", []) != missing:
+    raise SystemExit(f"Expected missing PLaMo files {missing}, got {report}")
+' "$@"
+}
+
+expect_translation_status
+rm "$plamo/modeling_plamo_mlx.py"
+: > "$plamo/chat_template.jinja"
+expect_translation_status modeling_plamo_mlx.py chat_template.jinja
