@@ -13,7 +13,7 @@ private struct LiveOptions {
     var json = false
     var checkAudio = false
     var timing = false
-    var save: URL?
+    var save: SessionDestination?
     var record = false
     var speakers = false
     var reprocessOf: String?
@@ -49,7 +49,14 @@ private struct LiveOptions {
             case "--check-audio":
                 checkAudio = true
                 headless = true
-            case "--from", "--to", "--file", "--engine", "--save":
+            case "--save":
+                if index < args.count, !args[index].hasPrefix("--") {
+                    save = .directory(URL(fileURLWithPath: args[index], isDirectory: true))
+                    index += 1
+                } else {
+                    save = .automatic
+                }
+            case "--from", "--to", "--file", "--engine":
                 guard index < args.count, !args[index].hasPrefix("--") else {
                     throw STTError("\(option) の値を指定する．")
                 }
@@ -64,7 +71,6 @@ private struct LiveOptions {
                     guard value == "whispercpp" else {
                         throw STTError("認識エンジンは whisper.cpp を使用する．")
                     }
-                case "--save": save = URL(fileURLWithPath: value, isDirectory: true)
                 default: file = URL(fileURLWithPath: value)
                 }
             default:
@@ -129,7 +135,7 @@ struct Jimaku {
 
             jimaku [--mic] [--from auto|en|ja] [--to auto|en|ja|off] [--no-vad]
                    [--file PATH] [--headless] [--json] [--timing] [--check-audio]
-                   [--save DIRECTORY [--record] [--speakers]]
+                   [--save [DIRECTORY] [--record] [--speakers]]
             jimaku reprocess DIRECTORY [--from auto|en|ja] [--to auto|en|ja|off] [--speakers|--no-speakers]
             """)
             return
@@ -153,7 +159,7 @@ struct Jimaku {
                 try FileManager.default.createDirectory(at: runs, withIntermediateDirectories: true,
                                                         attributes: [.posixPermissions: 0o700])
                 options.file = audio
-                options.save = runs.appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true)
+                options.save = .directory(runs.appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true))
                 options.headless = true
                 options.reprocessOf = metadata.id
             } else {
@@ -317,7 +323,8 @@ private final class LiveSession {
     private func stream() async throws {
         let storage = try options.save.map {
             try SessionStorage(
-                directory: $0, input: options.file != nil ? "file" : options.mic ? "microphone" : "system",
+                destination: $0, stateDirectory: stateDirectory,
+                input: options.file != nil ? "file" : options.mic ? "microphone" : "system",
                 language: options.source, target: options.target, record: options.record,
                 speakers: options.speakers, reprocessOf: options.reprocessOf
             )

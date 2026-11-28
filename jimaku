@@ -32,8 +32,9 @@ Live captions and two-way English–Japanese translation for macOS
 
 jimaku [--mic] [--from auto|en|ja] [--to auto|en|ja|off] [--no-vad]
        [--file PATH] [--headless] [--json] [--timing] [--check-audio]
-       [--save DIRECTORY [--record] [--speakers]]
+       [--save [DIRECTORY] [--record] [--speakers]]
 
+jimaku open     Open the default session directory in Finder
 jimaku watch DIRECTORY [--cursor BYTES] [--wait SECONDS] [--limit COUNT]
 jimaku reprocess DIRECTORY [--from auto|en|ja] [--to auto|en|ja|off] [--speakers|--no-speakers]
 jimaku setup-speakers  Prepare optional local speaker diarization
@@ -286,12 +287,13 @@ case "${1:-}" in
         require_source_repo check
         require_command cmake
         sh "$script_dir/Tests/cli.sh"
-        python3 -B "$script_dir/Tests/session_runtime.py"
         check_cache="${JIMAKU_CHECK_CACHE:-$cache_dir/check/$(checkout_key)}"
         mkdir -p "$check_cache/module-cache"
         CLANG_MODULE_CACHE_PATH="$check_cache/module-cache" \
         SWIFT_MODULECACHE_PATH="$check_cache/module-cache" \
             swift test --disable-sandbox --package-path "$script_dir" --scratch-path "$check_cache/swift"
+        test_bin=$(swift build --disable-sandbox --package-path "$script_dir" --scratch-path "$check_cache/swift" --show-bin-path)
+        python3 -B "$script_dir/Tests/session_runtime.py" "$test_bin/jimaku"
         cmake -S "$script_dir/native/whisper_worker" -B "$check_cache/protocol" -DSTT_PROTOCOL_TESTS_ONLY=ON
         cmake --build "$check_cache/protocol" --parallel 4
         ctest --test-dir "$check_cache/protocol" --output-on-failure
@@ -331,6 +333,15 @@ case "${1:-}" in
         speaker_model="$JIMAKU_STATE/models/diarization"
         "$speaker_python" "$script_dir/runtime/setup_speakers.py" "$speaker_model"
         "$speaker_python" "$script_dir/runtime/speakers.py" "$speaker_model" </dev/null
+        ;;
+    open)
+        if [ "$#" -ne 1 ]; then
+            printf '%s\n' 'Usage: jimaku open' >&2
+            exit 2
+        fi
+        sessions="$JIMAKU_STATE/sessions"
+        (umask 077; mkdir -p -- "$sessions")
+        exec open -- "$sessions"
         ;;
     watch)
         shift
