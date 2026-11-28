@@ -12,7 +12,9 @@ fi
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Helpers"
 cp "$binary" "$app/Contents/MacOS/jimaku"
 cp "$runtime/Info.plist" "$app/Contents/Info.plist"
-cp "$runtime/translate.py" "$app/Contents/Resources/translate.py"
+for script in translate.py speakers.py session_watch.py; do
+    cp "$runtime/$script" "$app/Contents/Resources/$script"
+done
 cp "$whisper_worker" "$app/Contents/Helpers/jimaku-whisper-worker"
 cp "$runtime/../LICENSE" "$app/Contents/Resources/LICENSE"
 cp "$whisper_license" "$app/Contents/Resources/whisper.cpp-LICENSE"

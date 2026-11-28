@@ -1,0 +1,3 @@
+mlx-audio @ git+https://github.com/Blaizzy/mlx-audio.git@e66ad2ff4eb96ce1149000187b30370cbcd707aa
+mlx==0.32.3
+numpy==2.5.4

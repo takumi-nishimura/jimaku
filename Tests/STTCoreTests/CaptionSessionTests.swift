@@ -247,11 +247,32 @@ final class CaptionSessionTests: XCTestCase {
 
         let finalDone = caption(await events.next())
         XCTAssertEqual(finalDone?.stage, .final)
+        XCTAssertEqual(finalPartial1?.translationComplete, false)
         XCTAssertEqual(finalDone?.translation, "確定訳です")
+        XCTAssertEqual(finalDone?.translationComplete, true)
         XCTAssertGreaterThan(finalDone?.revision ?? 0, finalPartial1?.revision ?? 0)
 
         let end = await events.next()
         XCTAssertNil(end)
+    }
+
+    func testOfflineInputWaitsForFinalsWithoutDraftsOrBacklog() async {
+        let session = CaptionSession(recognizer: ScriptedRecognizer(), translator: MockStreamingTranslator())
+        let utterance = audio(1.2) + audio(0.8, amplitude: 0)
+        for _ in 0..<20 {
+            await session.appendOffline(utterance)
+        }
+        await session.finish()
+
+        var completed: [Int] = []
+        for await event in session.events {
+            if case .failure(let message) = event { XCTFail(message) }
+            if let caption = caption(event) {
+                XCTAssertEqual(caption.stage, .final)
+                if caption.translationComplete { completed.append(caption.block) }
+            }
+        }
+        XCTAssertEqual(completed, Array(1...20))
     }
 
     func testDisablingTranslationPartialsEmitsOneCompletedTranslation() async {

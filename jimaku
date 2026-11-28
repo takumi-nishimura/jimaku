@@ -30,8 +30,13 @@ usage() {
     cat <<'USAGE'
 Live captions and two-way English–Japanese translation for macOS
 
-jimaku [--mic] [--from auto|en|ja] [--to en|ja|off] [--no-vad]
+jimaku [--mic] [--from auto|en|ja] [--to auto|en|ja|off] [--no-vad]
        [--file PATH] [--headless] [--json] [--timing] [--check-audio]
+       [--save DIRECTORY [--record] [--speakers]]
+
+jimaku watch DIRECTORY [--cursor BYTES] [--wait SECONDS] [--limit COUNT]
+jimaku reprocess DIRECTORY [--from auto|en|ja] [--to auto|en|ja|off] [--speakers|--no-speakers]
+jimaku setup-speakers  Prepare optional local speaker diarization
 
 jimaku setup    Download models and build jimaku.app on this Mac
 jimaku install  Build and install the commands into ~/.local/bin
@@ -281,6 +286,7 @@ case "${1:-}" in
         require_source_repo check
         require_command cmake
         sh "$script_dir/Tests/cli.sh"
+        python3 -B "$script_dir/Tests/session_runtime.py"
         check_cache="${JIMAKU_CHECK_CACHE:-$cache_dir/check/$(checkout_key)}"
         mkdir -p "$check_cache/module-cache"
         CLANG_MODULE_CACHE_PATH="$check_cache/module-cache" \
@@ -314,6 +320,25 @@ case "${1:-}" in
         build_app "$JIMAKU_STATE" "$cache_dir"
         printf 'Ready. Run ./jimaku to start captions.\n'
         ;;
+    setup-speakers)
+        require_source_repo setup-speakers
+        require_command uv
+        export UV_CACHE_DIR="$cache_dir/uv-cache"
+        export UV_PYTHON_INSTALL_DIR="$cache_dir/python"
+        uv venv --allow-existing --python 3.12 "$JIMAKU_STATE/speaker-python"
+        speaker_python="$JIMAKU_STATE/speaker-python/bin/python"
+        uv pip install --python "$speaker_python" -r "$script_dir/runtime/requirements-speakers.txt"
+        speaker_model="$JIMAKU_STATE/models/diarization"
+        "$speaker_python" "$script_dir/runtime/setup_speakers.py" "$speaker_model"
+        "$speaker_python" "$script_dir/runtime/speakers.py" "$speaker_model" </dev/null
+        ;;
+    watch)
+        shift
+        exec python3 "$app/Contents/Resources/session_watch.py" "$@"
+        ;;
+    reprocess)
+        launch "$@"
+        ;;
     doctor)
         python3 - "$JIMAKU_STATE" "$app_bin" "$(missing_plamo_files "$JIMAKU_STATE")" <<'PY'
 import json
@@ -339,6 +364,9 @@ report = {
     "whispercpp_ready": whispercpp_ready,
     "silero_vad_ready": vad_ready,
     "translation_ready": plamo_ready and python_ready,
+    "speakers_ready": os.access(state / "speaker-python/bin/python", os.X_OK)
+        and all((models / "diarization" / name).is_file() for name in ("config.json", "model.safetensors"))
+        and (app_bin.parent.parent / "Resources" / "speakers.py").is_file(),
     "plamo_missing_files": plamo_missing_files,
     "state_dir": str(state),
     "app_binary": str(app_bin),

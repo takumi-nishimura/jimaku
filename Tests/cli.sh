@@ -69,3 +69,8 @@ expect_translation_status
 rm "$plamo/modeling_plamo_mlx.py"
 : > "$plamo/chat_template.jinja"
 expect_translation_status modeling_plamo_mlx.py chat_template.jinja
+
+expect "$(printf 'launched\n<--mic>\n<--save>\n<session folder>\n<--record>\n<--speakers>')" \
+    --mic --save 'session folder' --record --speakers
+expect "$(printf 'launched\n<reprocess>\n<session folder>\n<--from>\n<ja>')" \
+    reprocess 'session folder' --from ja

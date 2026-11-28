@@ -8,16 +8,36 @@ struct STTError: LocalizedError {
     var errorDescription: String? { message }
 }
 
+struct AudioPacket: Sendable {
+    let samples: [Float]
+    var missingSeconds: Double? = nil
+}
+
+private final class CaptureClock {
+    private var expected: Double?
+
+    func missingSeconds(hostTime: UInt64?, frames: Int, rate: Double) -> Double? {
+        guard let hostTime else {
+            expected = nil
+            return nil
+        }
+        let now = Double(AudioConvertHostTimeToNanos(hostTime)) / 1_000_000_000
+        let gap = expected.map { now - $0 }
+        expected = now + Double(frames) / rate
+        return gap.flatMap { $0 >= 0.25 ? $0 : nil }
+    }
+}
+
 @MainActor
 protocol AudioInput: AnyObject {
-    var samples: AsyncThrowingStream<[Float], Error> { get }
+    var samples: AsyncThrowingStream<AudioPacket, Error> { get }
     func stop()
 }
 
 @MainActor
 final class SystemAudio: AudioInput {
-    let samples: AsyncThrowingStream<[Float], Error>
-    private let sink: AsyncThrowingStream<[Float], Error>.Continuation
+    let samples: AsyncThrowingStream<AudioPacket, Error>
+    private let sink: AsyncThrowingStream<AudioPacket, Error>.Continuation
     private var tap = AudioObjectID(kAudioObjectUnknown)
     private var device = AudioObjectID(kAudioObjectUnknown)
     private var ioProc: AudioDeviceIOProcID?
@@ -62,10 +82,12 @@ final class SystemAudio: AudioInput {
               format.mBitsPerChannel == 32, format.mChannelsPerFrame == 1 else {
             throw STTError("再生音声の形式を読み取れなかった．")
         }
-        let resampler = try MonoResampler(rate: format.mSampleRate)
+        let rate = format.mSampleRate
+        let resampler = try MonoResampler(rate: rate)
+        let clock = CaptureClock()
         let queue = DispatchQueue(label: "jimaku.audio-tap")
         let continuation = sink
-        try check(AudioDeviceCreateIOProcIDWithBlock(&ioProc, device, queue) { _, input, _, _, _ in
+        try check(AudioDeviceCreateIOProcIDWithBlock(&ioProc, device, queue) { _, input, inputTime, _, _ in
             guard input.pointee.mNumberBuffers > 0 else { return }
             let buffer = input.pointee.mBuffers
             guard let bytes = buffer.mData, buffer.mDataByteSize > 0 else { return }
@@ -75,7 +97,12 @@ final class SystemAudio: AudioInput {
                     count: Int(buffer.mDataByteSize) / MemoryLayout<Float>.stride
                 )
                 let converted = try resampler.convert(pcm)
-                if !converted.isEmpty, case .dropped = continuation.yield(converted) {
+                let stamp = inputTime.pointee
+                let gap = clock.missingSeconds(
+                    hostTime: stamp.mFlags.contains(.hostTimeValid) ? stamp.mHostTime : nil,
+                    frames: pcm.count, rate: rate
+                )
+                if !converted.isEmpty, case .dropped = continuation.yield(AudioPacket(samples: converted, missingSeconds: gap)) {
                     continuation.finish(throwing: STTError("再生音声の入力バッファが上限に達した．"))
                 }
             } catch {
@@ -166,11 +193,11 @@ private final class MonoResampler {
 
 @MainActor
 final class FileAudio: AudioInput {
-    let samples: AsyncThrowingStream<[Float], Error>
-    private let sink: AsyncThrowingStream<[Float], Error>.Continuation
+    let samples: AsyncThrowingStream<AudioPacket, Error>
+    private let sink: AsyncThrowingStream<AudioPacket, Error>.Continuation
     private var playback: Task<Void, Never>?
 
-    init(url: URL) throws {
+    init(url: URL, realtime: Bool = true) throws {
         let file = try AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false)
         let format = file.processingFormat
         guard format.channelCount >= 1, format.sampleRate > 0 else {
@@ -198,10 +225,21 @@ final class FileAudio: AudioInput {
                             mono[index] += channels[channel][index] / Float(format.channelCount)
                         }
                     }
-                    try await clock.sleep(until: start.advanced(by: .seconds(Double(file.framePosition) / format.sampleRate)))
+                    if realtime {
+                        try await clock.sleep(until: start.advanced(by: .seconds(Double(file.framePosition) / format.sampleRate)))
+                    }
                     let pcm = try mono.withUnsafeBufferPointer { try resampler.convert($0) }
-                    if case .dropped = continuation.yield(pcm) {
-                        throw STTError("ファイル入力の処理が追いつかなかった．")
+                    while !Task.isCancelled {
+                        switch continuation.yield(AudioPacket(samples: pcm)) {
+                        case .enqueued: break
+                        case .terminated: return
+                        case .dropped:
+                            guard !realtime else { throw STTError("ファイル入力の処理が追いつかなかった．") }
+                            try await Task.sleep(for: .milliseconds(5))
+                            continue
+                        @unknown default: return
+                        }
+                        break
                     }
                 }
                 continuation.finish()
@@ -222,8 +260,8 @@ final class FileAudio: AudioInput {
 
 @MainActor
 final class MicrophoneAudio: AudioInput {
-    let samples: AsyncThrowingStream<[Float], Error>
-    private let sink: AsyncThrowingStream<[Float], Error>.Continuation
+    let samples: AsyncThrowingStream<AudioPacket, Error>
+    private let sink: AsyncThrowingStream<AudioPacket, Error>.Continuation
     private let engine = AVAudioEngine()
     private var tapInstalled = false
 
@@ -270,10 +308,12 @@ final class MicrophoneAudio: AudioInput {
             throw STTError("マイクの音声形式を読み取れなかった．")
         }
 
-        let resampler = try MonoResampler(rate: tapFormat.sampleRate)
+        let rate = tapFormat.sampleRate
+        let resampler = try MonoResampler(rate: rate)
+        let clock = CaptureClock()
         let continuation = sink
 
-        inputNode.installTap(onBus: 0, bufferSize: 4096, format: tapFormat) { buffer, _ in
+        inputNode.installTap(onBus: 0, bufferSize: 4096, format: tapFormat) { buffer, time in
             let frameCount = Int(buffer.frameLength)
             let channelCount = Int(buffer.format.channelCount)
             guard frameCount > 0, channelCount > 0, let channels = buffer.floatChannelData else {
@@ -295,7 +335,11 @@ final class MicrophoneAudio: AudioInput {
                     }
                     converted = try mono.withUnsafeBufferPointer { try resampler.convert($0) }
                 }
-                if !converted.isEmpty, case .dropped = continuation.yield(converted) {
+                let gap = clock.missingSeconds(
+                    hostTime: time.isHostTimeValid ? time.hostTime : nil,
+                    frames: frameCount, rate: rate
+                )
+                if !converted.isEmpty, case .dropped = continuation.yield(AudioPacket(samples: converted, missingSeconds: gap)) {
                     continuation.finish(throwing: STTError("マイク音声の入力バッファが上限に達した．"))
                 }
             } catch {

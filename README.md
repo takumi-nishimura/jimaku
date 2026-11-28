@@ -42,6 +42,33 @@ jimaku --file speech.wav --headless --json --timing
 - `--headless` は確定した字幕を標準出力に出す．`--json` を併用すると途中の更新も JSONL で出力する．
 - `--timing` で認識・翻訳の所要時間（ms）を標準エラーに出力する．
 
+### 文字起こしと録音の保存
+
+```sh
+jimaku --save ./lecture                         # 再生音声の確定原文と訳文を保存
+jimaku --mic --save ./meeting --record          # マイク音声も保存
+jimaku watch ./meeting --wait 30                # 別のターミナルから確定発話を読む
+jimaku reprocess ./meeting --from ja --to off   # 保存済みの録音から再文字起こし
+```
+
+`--save` には親ディレクトリが存在する新規パスを指定する．録音する場合は `--record` を追加する．音声はローカルの `audio.caf` に16 kHz・モノラル・Float32で保存する．ファイルとディレクトリは手元で管理する．`--file` からの入力も保存できる．
+
+`jimaku watch` は JSON で `session`，`events`，`cursor`，`has_more`，`closed` を返す．クライアントは処理した応答の `cursor` を次回の `--cursor` に渡す．`--wait` は最大30秒で，`has_more` が真なら続きがある．終了までは `closed` が偽となり，終了後も未読イベントを取得できる．
+
+- `utterance` は原文が確定した時点で出力する．`translation` は訳文が確定した時点で出力する．両方をセッションIDと `utterance` 番号で対応付ける．各イベントの `seq` はセッション内で単調増加する．
+- 時刻は取得済み音声の先頭からの秒数．ライブ入力のハードウェア時刻に0.25秒以上の空きが検出された場合は，`input_gap` に録音内の位置と欠落時間の見積もりを残す．`end` の `status` は `complete`・`stopped`・`failed` のいずれか．
+- `reprocess` は終了済みの録音を使い，`reprocessed/<id>/` に別の発話記録を作る．元の言語・翻訳先・話者分離設定を引き継ぎ，コマンドのオプションで上書きできる．出力パスは標準エラーに表示する．
+
+### 匿名の話者分離
+
+```sh
+./jimaku setup-speakers
+jimaku --mic --save ./meeting --record --speakers
+jimaku reprocess ./meeting --speakers
+```
+
+話者分離は追加セットアップで用意し，`jimaku doctor` の `speakers_ready` でファイルの準備状況を確認する．`--speakers` を指定すると，字幕の処理と並行して匿名の話者番号を推定し，`speaker_window` イベントとして追記する．クライアントは発話と話者区間を時刻で対応付けられる．重なった区間は番号を省き，処理が滞った場合は判定できなかった範囲を記録する．番号と音声特徴はセッションごとに初期化する．
+
 ### 字幕表示とマルチディスプレイ操作
 
 直近の確定字幕（最大 2 件）を上に残し，進行中の暫定字幕を下段に表示する．字幕のクリックは背後のウィンドウに届く．メニューバーのアイコンから以下を操作できる．
@@ -81,3 +108,5 @@ jimaku 本体は [MIT ライセンス](LICENSE)で公開する．モデルはセ
 whisper.cpp，Whisper GGML，Silero VAD は MIT ライセンスで公開されている．アプリにはビルドに使った whisper.cpp のライセンス文を収録する． [whisper.cpp](https://github.com/ggml-org/whisper.cpp/blob/a8d002cfd879315632a579e73f0148d06959de36/LICENSE) · [Whisper GGML](https://huggingface.co/ggerganov/whisper.cpp) · [Silero VAD](https://huggingface.co/ggml-org/whisper-vad)
 
 翻訳に使う PLaMo 3 Translate 0.8B MLX 4bit には，商用利用条件を含む PLaMo コミュニティライセンスが適用される． [モデルカード](https://huggingface.co/pfnet/plamo-3-translate-0.8b-MLX-4bit) · [PLaMo コミュニティライセンス](https://plamo.preferredai.jp/info/plamo-community-license-ja)
+
+任意の話者分離には [MLX Audio](https://github.com/Blaizzy/mlx-audio) と [Nemotron 3 Diarization の MLX 変換版](https://huggingface.co/mlx-community/Nemotron-3-Diarization) を使う．モデルには [NVIDIA が示す Open Model License 1.1](https://huggingface.co/nvidia/Nemotron-3-Diarization#licenseterms-of-use) が適用される．

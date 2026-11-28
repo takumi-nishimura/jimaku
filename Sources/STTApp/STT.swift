@@ -13,14 +13,29 @@ private struct LiveOptions {
     var json = false
     var checkAudio = false
     var timing = false
+    var save: URL?
+    var record = false
+    var speakers = false
+    var reprocessOf: String?
 
-    init(_ args: [String]) throws {
+    init(_ args: [String], defaults: SessionMetadata? = nil) throws {
         var index = 0
-        var targetSpecified = false
+        var targetSpecified = defaults != nil
+        if let defaults {
+            source = defaults.language
+            target = defaults.target == "off" ? nil : defaults.target
+            speakers = defaults.speakers
+        }
         while index < args.count {
             let option = args[index]
             index += 1
             switch option {
+            case "--record":
+                record = true
+            case "--speakers":
+                speakers = true
+            case "--no-speakers":
+                speakers = false
             case "--mic":
                 mic = true
             case "--no-vad":
@@ -34,7 +49,7 @@ private struct LiveOptions {
             case "--check-audio":
                 checkAudio = true
                 headless = true
-            case "--from", "--to", "--file", "--engine":
+            case "--from", "--to", "--file", "--engine", "--save":
                 guard index < args.count, !args[index].hasPrefix("--") else {
                     throw STTError("\(option) の値を指定する．")
                 }
@@ -49,6 +64,7 @@ private struct LiveOptions {
                     guard value == "whispercpp" else {
                         throw STTError("認識エンジンは whisper.cpp を使用する．")
                     }
+                case "--save": save = URL(fileURLWithPath: value, isDirectory: true)
                 default: file = URL(fileURLWithPath: value)
                 }
             default:
@@ -59,12 +75,12 @@ private struct LiveOptions {
             throw STTError("--mic と --file は同時に指定できない．")
         }
         let supported = ["en", "ja"]
-        guard (source == "auto" || supported.contains(source)), target.map(supported.contains) ?? true else {
-            throw STTError("認識言語は auto・en・ja，翻訳先は en・ja・off を指定する．")
+        guard (source == "auto" || supported.contains(source)), target.map({ $0 == "auto" || supported.contains($0) }) ?? true else {
+            throw STTError("認識言語は auto・en・ja，翻訳先は auto・en・ja・off を指定する．")
         }
         if source == "auto", !targetSpecified {
             target = "auto"
-        } else if source == target {
+        } else if source != "auto", source == target {
             target = nil
         }
     }
@@ -103,6 +119,7 @@ enum RuntimePaths {
 struct Jimaku {
     @MainActor
     static func main() {
+        signal(SIGPIPE, SIG_IGN)
         var arguments = Array(CommandLine.arguments.dropFirst())
         if arguments.first == "live" { arguments.removeFirst() }
 
@@ -110,13 +127,42 @@ struct Jimaku {
             print("""
             Live captions and two-way English–Japanese translation for macOS
 
-            jimaku [--mic] [--from auto|en|ja] [--to en|ja|off] [--no-vad]
+            jimaku [--mic] [--from auto|en|ja] [--to auto|en|ja|off] [--no-vad]
                    [--file PATH] [--headless] [--json] [--timing] [--check-audio]
+                   [--save DIRECTORY [--record] [--speakers]]
+            jimaku reprocess DIRECTORY [--from auto|en|ja] [--to auto|en|ja|off] [--speakers|--no-speakers]
             """)
             return
         }
         do {
-            let options = try LiveOptions(arguments)
+            var options: LiveOptions
+            if arguments.first == "reprocess" {
+                guard arguments.count >= 2, !arguments[1].hasPrefix("--") else {
+                    throw STTError("Specify the saved session directory.")
+                }
+                let directory = URL(fileURLWithPath: arguments[1], isDirectory: true)
+                let metadata = try SessionStorage.metadata(in: directory)
+                let audio = directory.appendingPathComponent("audio.caf")
+                guard metadata.recording, FileManager.default.isReadableFile(atPath: audio.path),
+                      FileManager.default.isReadableFile(atPath: directory.appendingPathComponent("end.json").path)
+                else { throw STTError("Reprocessing requires a closed session with a recording.") }
+                options = try LiveOptions(Array(arguments.dropFirst(2)), defaults: metadata)
+                guard !options.mic, options.file == nil, options.save == nil, !options.record, !options.checkAudio
+                else { throw STTError("Reprocessing uses the stored recording and its own output directory.") }
+                let runs = directory.appendingPathComponent("reprocessed", isDirectory: true)
+                try FileManager.default.createDirectory(at: runs, withIntermediateDirectories: true,
+                                                        attributes: [.posixPermissions: 0o700])
+                options.file = audio
+                options.save = runs.appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true)
+                options.headless = true
+                options.reprocessOf = metadata.id
+            } else {
+                options = try LiveOptions(arguments)
+            }
+            guard (!options.record && !options.speakers) || options.save != nil,
+                  !options.checkAudio || options.save == nil else {
+                throw STTError("--record and --speakers require --save, which cannot be used with --check-audio.")
+            }
             let state = RuntimePaths.resolveStateDirectory()
             let application = options.headless ? nil : NSApplication.shared
             application?.setActivationPolicy(.accessory)
@@ -217,7 +263,7 @@ private final class LiveSession {
     private func startInput() throws -> any AudioInput {
         let source: any AudioInput
         if let file = options.file {
-            source = try FileAudio(url: file)
+            source = try FileAudio(url: file, realtime: options.reprocessOf == nil)
         } else if options.mic {
             source = try MicrophoneAudio()
         } else {
@@ -239,7 +285,8 @@ private final class LiveSession {
         var peak: Float = 0
         var windows = AudioWindows()
         var readyForRecognition = false
-        for try await samples in source.samples {
+        for try await packet in source.samples {
+            let samples = packet.samples
             sampleCount += samples.count
             for sample in samples where sample.isFinite {
                 peak = max(peak, abs(sample))
@@ -268,6 +315,24 @@ private final class LiveSession {
     }
 
     private func stream() async throws {
+        let storage = try options.save.map {
+            try SessionStorage(
+                directory: $0, input: options.file != nil ? "file" : options.mic ? "microphone" : "system",
+                language: options.source, target: options.target, record: options.record,
+                speakers: options.speakers, reprocessOf: options.reprocessOf
+            )
+        }
+        if let storage { printError("Session: \(storage.directory.path)") }
+        do {
+            try await stream(storage: storage)
+        } catch {
+            try storage?.finish(status: "failed", message: error.localizedDescription)
+            throw error
+        }
+        try storage?.finish(status: interrupted ? "stopped" : "complete")
+    }
+
+    private func stream(storage: SessionStorage?) async throws {
         let state = stateDirectory
         let models = state.appendingPathComponent("models")
         overlay?.status(options.target != nil ? "音声認識・翻訳モデルを準備中" : "音声認識モデルを準備中")
@@ -332,6 +397,7 @@ private final class LiveSession {
                 emitTranslationPartials: emitTranslationPartials, onTiming: timingHandler
             )
         }
+        let speakers = options.speakers ? storage.map { SpeakerAnalysis(state: state, storage: $0) } : nil
         let source = try startInput()
         let waitMessage: String
         if options.file != nil {
@@ -357,12 +423,22 @@ private final class LiveSession {
         }
         let feed = Task { @MainActor in
             do {
-                for try await samples in source.samples {
+                for try await packet in source.samples {
+                    let samples = packet.samples
+                    if let storage, let gap = packet.missingSeconds {
+                        try storage.append(SessionEvent(kind: "input_gap", start: storage.duration, missingSeconds: gap))
+                    }
                     if checkingInput, !samples.isEmpty {
                         receivedAudio = true
                         receivedSignal = receivedSignal || samples.contains { $0.isFinite && $0 != 0 }
                     }
-                    await session.append(samples)
+                    try storage?.append(samples)
+                    if options.reprocessOf != nil {
+                        await session.appendOffline(samples)
+                    } else {
+                        await session.append(samples)
+                    }
+                    await speakers?.append(samples, offline: options.reprocessOf != nil)
                 }
                 await session.finish()
             } catch {
@@ -376,12 +452,30 @@ private final class LiveSession {
             startupCheck.cancel()
         }
         let encoder = JSONEncoder()
+        do {
+            try await deliver(session, fixedLanguage: fixedLanguage, translators: translators, storage: storage, encoder: encoder)
+            try await feed.value
+        } catch {
+            source.stop()
+            feed.cancel()
+            _ = await feed.result
+            try await speakers?.finish()
+            throw error
+        }
+        try await speakers?.finish()
+    }
+
+    private func deliver(
+        _ session: CaptionSession, fixedLanguage: CaptionLanguage?,
+        translators: [CaptionLanguage: any CaptionTranslator], storage: SessionStorage?, encoder: JSONEncoder
+    ) async throws {
         for await event in session.events {
             switch event {
             case .caption(let caption):
                 let expectsTranslation = (fixedLanguage ?? caption.sourceLanguage)
                     .map { translators[$0] != nil } ?? false
                 overlay?.update(caption, expectsTranslation: expectsTranslation)
+                try storage?.append(caption)
                 if options.json {
                     var json = try encoder.encode(caption)
                     json.append(10)
@@ -394,6 +488,5 @@ private final class LiveSession {
                 throw STTError(message)
             }
         }
-        try await feed.value
     }
 }

@@ -198,6 +198,11 @@ public struct Caption: Codable, Sendable, Equatable {
     public let source: String
     public let sourceLanguage: CaptionLanguage?
     public var translation: String?
+    public private(set) var translationComplete = false
+
+    private enum CodingKeys: String, CodingKey {
+        case block, revision, stage, start, end, source, sourceLanguage, translation
+    }
 
     fileprivate init(window: AudioWindow, revision: Int, source: String, sourceLanguage: CaptionLanguage? = nil) {
         let rate = Double(AudioWindows.sampleRate)
@@ -218,7 +223,8 @@ public struct Caption: Codable, Sendable, Equatable {
         end: Double,
         source: String,
         sourceLanguage: CaptionLanguage?,
-        translation: String?
+        translation: String?,
+        translationComplete: Bool
     ) {
         self.block = block
         self.revision = revision
@@ -228,9 +234,10 @@ public struct Caption: Codable, Sendable, Equatable {
         self.source = source
         self.sourceLanguage = sourceLanguage
         self.translation = translation
+        self.translationComplete = translationComplete
     }
 
-    fileprivate func updating(revision: Int? = nil, translation: String?) -> Caption {
+    fileprivate func updating(revision: Int? = nil, translation: String?, complete: Bool = false) -> Caption {
         Caption(
             block: block,
             revision: revision ?? self.revision,
@@ -239,7 +246,8 @@ public struct Caption: Codable, Sendable, Equatable {
             end: end,
             source: source,
             sourceLanguage: sourceLanguage,
-            translation: translation
+            translation: translation,
+            translationComplete: complete
         )
     }
 }
@@ -306,6 +314,7 @@ public actor CaptionSession {
     private var translationFinals: [Translation] = []
     private var recognizing = false
     private var translating = false
+    private var offlineDrain: CheckedContinuation<Void, Never>?
     private var inputEnded = false
     private var failed = false
     private var closedThrough = 0
@@ -359,6 +368,16 @@ public actor CaptionSession {
     public func append(_ samples: [Float]) {
         guard !inputEnded, !failed else { return }
         enqueue(windows.append(samples))
+    }
+
+    public func appendOffline(_ samples: [Float]) async {
+        guard !inputEnded, !failed else { return }
+        let completed = windows.append(samples).filter { $0.stage == .final }
+        guard !completed.isEmpty else { return }
+        enqueue(completed)
+        if recognizing || translating || !finals.isEmpty || !translationFinals.isEmpty {
+            await withCheckedContinuation { offlineDrain = $0 }
+        }
     }
 
     public func finish() {
@@ -612,9 +631,9 @@ public actor CaptionSession {
         if caption.stage == .final {
             if hadPartial {
                 revision += 1
-                eventSink.yield(.caption(caption.updating(revision: revision, translation: text)))
+                eventSink.yield(.caption(caption.updating(revision: revision, translation: text, complete: true)))
             } else {
-                eventSink.yield(.caption(caption))
+                eventSink.yield(.caption(caption.updating(translation: text, complete: true)))
             }
         } else if canDeliverDraftTranslation(caption) {
             if caption.revision < (latestDraftRevision ?? 0) {
@@ -632,15 +651,18 @@ public actor CaptionSession {
     }
 
     private func finishEventsIfReady() {
-        if inputEnded, !recognizing, !translating, draft == nil, finals.isEmpty,
-           translationDraft == nil, translationFinals.isEmpty {
-            eventSink.finish()
-        }
+        guard !recognizing, !translating, draft == nil, finals.isEmpty,
+              translationDraft == nil, translationFinals.isEmpty else { return }
+        offlineDrain?.resume()
+        offlineDrain = nil
+        if inputEnded { eventSink.finish() }
     }
 
     private func fail(_ message: String) {
         guard !failed else { return }
         failed = true
+        offlineDrain?.resume()
+        offlineDrain = nil
         eventSink.yield(.failure(message))
         eventSink.finish()
     }
