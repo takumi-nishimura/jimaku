@@ -45,13 +45,19 @@ jimaku --file speech.wav --headless --json --timing
 ### 文字起こしと録音の保存
 
 ```sh
+jimaku --save                                   # 確定原文と訳文を日時名で保存
 jimaku --save ./lecture                         # 再生音声の確定原文と訳文を保存
 jimaku --mic --save ./meeting --record          # マイク音声も保存
+jimaku open                                     # 既定の保存先を Finder で開く
 jimaku watch ./meeting --wait 30                # 別のターミナルから確定発話を読む
 jimaku reprocess ./meeting --from ja --to off   # 保存済みの録音から再文字起こし
 ```
 
-`--save` には親ディレクトリが存在する新規パスを指定する．録音する場合は `--record` を追加する．音声はローカルの `audio.caf` に16 kHz・モノラル・Float32で保存する．ファイルとディレクトリは手元で管理する．`--file` からの入力も保存できる．
+`--save` だけを指定すると，既定の `~/Library/Application Support/jimaku/sessions/`（`JIMAKU_STATE` 指定時はその配下の `sessions/`）に，開始時のローカル日時 `YYYY-MM-DD_HH-mm-ss` でセッションフォルダを作る．同じ名前があれば `-2`，`-3` のように連番を付ける．`--save DIRECTORY` で保存先を指定するときは，親ディレクトリが存在する新規パスを使う．実際の保存先は標準エラーの `Session:` に表示する．
+
+録音する場合は `--record` を追加する．音声はローカルの `audio.caf` に16 kHz・モノラル・Float32で保存する．ファイルとディレクトリは手元で管理する．`--file` からの入力も保存できる．
+
+`jimaku open` は `--save` の既定の保存先を Finder で開く．保存先のフォルダがまだなければ作成する．
 
 `jimaku watch` は JSON で `session`，`events`，`cursor`，`has_more`，`closed` を返す．クライアントは処理した応答の `cursor` を次回の `--cursor` に渡す．`--wait` は最大30秒で，`has_more` が真なら続きがある．終了までは `closed` が偽となり，終了後も未読イベントを取得できる．
 

@@ -37,6 +37,23 @@ expect "$(printf 'launched\n<--mic>')" --mic
 expect "$(printf 'launched\n<--mic>')" live --mic
 "$cli" --help | grep -Fqx 'Live captions and two-way English–Japanese translation for macOS'
 
+mkdir "$state/bin"
+cat > "$state/bin/open" <<'OPEN'
+#!/bin/sh
+set -eu
+[ "$#" -eq 2 ] && [ "$1" = -- ] && [ -d "$2" ] || exit 1
+printf '%s\n' "$2"
+OPEN
+chmod +x "$state/bin/open"
+(
+    export PATH="$state/bin:$PATH"
+    export JIMAKU_STATE="$state/state with spaces"
+    expect "$JIMAKU_STATE/sessions" open
+    printf 'saved\n' > "$JIMAKU_STATE/sessions/existing"
+    expect "$JIMAKU_STATE/sessions" open
+    [ "$(cat "$JIMAKU_STATE/sessions/existing")" = saved ]
+)
+
 helper="$state/jimaku.app/Contents/Helpers/jimaku-whisper-worker"
 plamo="$state/models/plamo"
 mkdir -p "$(dirname "$helper")" "$state/python/bin" "$plamo/LICENSE"
