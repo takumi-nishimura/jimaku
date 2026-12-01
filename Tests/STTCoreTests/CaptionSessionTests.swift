@@ -101,6 +101,15 @@ final class CaptionSessionTests: XCTestCase {
         )
     }
 
+    func testLowConfidenceStandaloneOutro() {
+        let outro = " ご視聴ありがとうございます。 "
+        XCTAssertTrue(CaptionTextFilter.isUnlikelyOutro(outro, averageLogProbability: -1.1))
+        XCTAssertFalse(CaptionTextFilter.isUnlikelyOutro(outro, averageLogProbability: -0.2))
+        XCTAssertFalse(CaptionTextFilter.isUnlikelyOutro(outro, averageLogProbability: nil))
+        XCTAssertFalse(CaptionTextFilter.isUnlikelyOutro("次の議題です。ご視聴ありがとうございます。", averageLogProbability: -1.1))
+        XCTAssertFalse(CaptionTextFilter.isUnlikelyOutro("ありがとうございます。", averageLogProbability: -1.1))
+    }
+
     func testAdaptiveNoiseFloorClosesSpeechOverSteadyBackgroundNoise() {
         var windows = AudioWindows()
         let events = windows.append(
