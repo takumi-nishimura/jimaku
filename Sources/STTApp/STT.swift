@@ -9,6 +9,7 @@ private struct LiveOptions {
     var enableVad = true
     var file: URL?
     var mic = false
+    var confirmStart = false
     var headless = false
     var json = false
     var checkAudio = false
@@ -36,6 +37,8 @@ private struct LiveOptions {
                 speakers = true
             case "--no-speakers":
                 speakers = false
+            case "--confirm-start":
+                confirmStart = true
             case "--mic":
                 mic = true
             case "--no-vad":
@@ -79,6 +82,9 @@ private struct LiveOptions {
         }
         if mic && file != nil {
             throw STTError("--mic と --file は同時に指定できない．")
+        }
+        if confirmStart && (!mic || headless || defaults != nil) {
+            throw STTError("--confirm-start requires --mic and a local window.")
         }
         let supported = ["en", "ja"]
         guard (source == "auto" || supported.contains(source)), target.map({ $0 == "auto" || supported.contains($0) }) ?? true else {
@@ -143,7 +149,7 @@ struct Jimaku {
             print("""
             Live captions and two-way English–Japanese translation for macOS
 
-            jimaku [--mic] [--from auto|en|ja] [--to auto|en|ja|off] [--no-vad]
+            jimaku [--mic [--confirm-start]] [--from auto|en|ja] [--to auto|en|ja|off] [--no-vad]
                    [--file PATH] [--headless] [--json] [--timing] [--check-audio]
                    [--save [DIRECTORY] [--record] [--speakers]]
             jimaku reprocess DIRECTORY [--from auto|en|ja] [--to auto|en|ja|off] [--speakers|--no-speakers]
@@ -182,15 +188,20 @@ struct Jimaku {
             let state = RuntimePaths.resolveStateDirectory()
             let application = options.headless ? nil : NSApplication.shared
             application?.setActivationPolicy(.accessory)
-            weak var runnerRef: LiveSession?
-            let overlay: CaptionOverlay? = options.headless ? nil : CaptionOverlay(
-                stateDirectory: state,
-                expectsTranslation: options.target != nil,
-                onQuit: { runnerRef?.requestStop() }
-            )
-            let runner = LiveSession(options: options, stateDirectory: state, overlay: overlay)
-            runnerRef = runner
             Task { @MainActor in
+                if options.confirmStart, let application,
+                   !confirmMicrophoneStart(application, record: options.record) {
+                    printError("開始をキャンセルした．")
+                    exit(0)
+                }
+                weak var runnerRef: LiveSession?
+                let overlay: CaptionOverlay? = options.headless ? nil : CaptionOverlay(
+                    stateDirectory: state,
+                    expectsTranslation: options.target != nil,
+                    onQuit: { runnerRef?.requestStop() }
+                )
+                let runner = LiveSession(options: options, stateDirectory: state, overlay: overlay)
+                runnerRef = runner
                 let status = await runner.run()
                 exit(status)
             }
@@ -199,6 +210,23 @@ struct Jimaku {
             printError(error.localizedDescription)
             exit(1)
         }
+    }
+
+    @MainActor
+    private static func confirmMicrophoneStart(_ application: NSApplication, record: Bool) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "会議の文字起こしを開始しますか？"
+        alert.informativeText = record
+            ? "選択中のマイクで文字起こしを行い，このMacに音声も保存します．"
+            : "選択中のマイクで文字起こしを行います．"
+        alert.addButton(withTitle: "開始")
+        alert.addButton(withTitle: "キャンセル").keyEquivalent = "\u{1b}"
+        let observer = NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification, object: alert.window, queue: .main
+        ) { _ in printError("開始画面で操作を待っています．") }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        application.activate()
+        return alert.runModal() == .alertFirstButtonReturn
     }
 }
 

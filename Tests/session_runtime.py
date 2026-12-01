@@ -16,6 +16,19 @@ from runtime.speakers import turns_for_span  # noqa: E402
 
 
 class SessionRuntimeTests(unittest.TestCase):
+    def test_confirm_start_requires_an_interactive_microphone(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            session = Path(scratch) / "session"
+            for options in ([], ["--mic", "--headless"], ["--mic", "--check-audio"]):
+                with self.subTest(options=options):
+                    result = subprocess.run(
+                        [str(APP_BINARY), *options, "--confirm-start", "--save", str(session)],
+                        capture_output=True, text=True, timeout=10,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("--confirm-start", result.stderr)
+                    self.assertFalse(session.exists())
+
     def test_save_uses_a_timestamped_directory_when_path_is_omitted(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
