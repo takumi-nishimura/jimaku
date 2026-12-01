@@ -339,7 +339,7 @@ case "${1:-}" in
             printf '%s\n' 'Usage: jimaku open' >&2
             exit 2
         fi
-        sessions="$JIMAKU_STATE/sessions"
+        sessions="${JIMAKU_SESSIONS_DIR:-$HOME/Jimaku/sessions}"
         (umask 077; mkdir -p -- "$sessions")
         exec open -- "$sessions"
         ;;

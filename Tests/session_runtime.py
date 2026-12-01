@@ -20,17 +20,32 @@ class SessionRuntimeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
             state = root / "jimaku state"
-            sessions = state / "sessions"
+            home = root / "home"
+            sessions = home / "Jimaku" / "sessions"
+            override = root / "separate sessions"
+            home.mkdir()
+            env = {**os.environ, "HOME": str(home), "JIMAKU_STATE": str(state)}
+            env.pop("JIMAKU_SESSIONS_DIR", None)
 
-            def run(*args):
+            def run(*args, sessions_dir=None):
+                run_env = dict(env)
+                if sessions_dir is not None:
+                    run_env["JIMAKU_SESSIONS_DIR"] = str(sessions_dir)
                 return subprocess.run(
                     [str(APP_BINARY), "--headless", "--to", "off", *args],
                     cwd=root,
-                    env={**os.environ, "JIMAKU_STATE": str(state)},
+                    env=run_env,
                     capture_output=True,
                     text=True,
                     timeout=20,
                 )
+
+            def saved_directory(result):
+                prefix = "jimaku: Session: "
+                for line in result.stderr.splitlines():
+                    if line.startswith(prefix):
+                        return Path(line.removeprefix(prefix)).resolve()
+                self.fail(f"Missing session path in output:\n{result.stderr}")
 
             invalid = run("--save", "--check-audio")
             self.assertIn("cannot be used with --check-audio", invalid.stderr)
@@ -44,13 +59,8 @@ class SessionRuntimeTests(unittest.TestCase):
                     result = run(*args)
                     # Missing model assets stop input startup after the session has opened.
                     self.assertIn("Run ./jimaku setup", result.stderr)
-                    line = next(
-                        line
-                        for line in result.stderr.splitlines()
-                        if line.startswith("jimaku: Session: ")
-                    )
-                    directory = Path(line.removeprefix("jimaku: Session: "))
-                    self.assertEqual(directory.parent.resolve(), sessions.resolve())
+                    directory = saved_directory(result)
+                    self.assertEqual(directory.parent, sessions.resolve())
                     metadata = json.loads((directory / "session.json").read_text())
                     started = datetime.fromisoformat(
                         metadata["startedAt"].replace("Z", "+00:00")
@@ -61,13 +71,18 @@ class SessionRuntimeTests(unittest.TestCase):
                     self.assertEqual((directory / "audio.caf").is_file(), recording)
 
             self.assertEqual(len(list(sessions.iterdir())), 2)
-            explicit = run("--save", "named session")
-            self.assertIn(
-                f"Session: {root.resolve() / 'named session'}", explicit.stderr
+            overridden = run("--save", sessions_dir=override)
+            self.assertEqual(saved_directory(overridden).parent, override.resolve())
+            self.assertEqual(len(list(override.iterdir())), 1)
+            self.assertFalse((state / "sessions").exists())
+
+            explicit = run("--save", "named session", sessions_dir=override)
+            self.assertEqual(
+                saved_directory(explicit), root.resolve() / "named session"
             )
             metadata = root / "named session" / "session.json"
             existing = metadata.read_bytes()
-            duplicate = run("--save", "named session")
+            duplicate = run("--save", "named session", sessions_dir=override)
             self.assertNotIn("Session: ", duplicate.stderr)
             self.assertEqual(metadata.read_bytes(), existing)
 

@@ -54,7 +54,7 @@ private struct LiveOptions {
                     save = .directory(URL(fileURLWithPath: args[index], isDirectory: true))
                     index += 1
                 } else {
-                    save = .automatic
+                    save = .automatic(RuntimePaths.resolveSessionsDirectory())
                 }
             case "--from", "--to", "--file", "--engine":
                 guard index < args.count, !args[index].hasPrefix("--") else {
@@ -101,6 +101,16 @@ private struct LiveOptions {
 }
 
 enum RuntimePaths {
+    static func resolveSessionsDirectory() -> URL {
+        let env = ProcessInfo.processInfo.environment
+        if let path = env["JIMAKU_SESSIONS_DIR"], !path.isEmpty {
+            return URL(fileURLWithPath: path, isDirectory: true)
+        }
+        let home = env["HOME"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? FileManager.default.homeDirectoryForCurrentUser
+        return home.appendingPathComponent("Jimaku/sessions", isDirectory: true)
+    }
+
     static func resolveStateDirectory() -> URL {
         let env = ProcessInfo.processInfo.environment
         if let raw = env["JIMAKU_STATE"], !raw.isEmpty {
@@ -323,7 +333,7 @@ private final class LiveSession {
     private func stream() async throws {
         let storage = try options.save.map {
             try SessionStorage(
-                destination: $0, stateDirectory: stateDirectory,
+                destination: $0,
                 input: options.file != nil ? "file" : options.mic ? "microphone" : "system",
                 language: options.source, target: options.target, record: options.record,
                 speakers: options.speakers, reprocessOf: options.reprocessOf

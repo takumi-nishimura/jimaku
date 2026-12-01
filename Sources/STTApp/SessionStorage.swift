@@ -38,10 +38,10 @@ struct SessionEvent: Encodable {
 }
 
 enum SessionDestination {
-    case automatic
+    case automatic(URL)
     case directory(URL)
 
-    func create(in stateDirectory: URL, startedAt: Date) throws -> URL {
+    func create(startedAt: Date) throws -> URL {
         switch self {
         case .directory(let directory):
             // Never replace an existing session at a user-specified path.
@@ -49,8 +49,7 @@ enum SessionDestination {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
             return directory
-        case .automatic:
-            let parent = stateDirectory.appendingPathComponent("sessions", isDirectory: true)
+        case .automatic(let parent):
             try FileManager.default.createDirectory(
                 at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
             )
@@ -85,7 +84,7 @@ final class SessionStorage {
     private(set) var samples = 0
     var duration: Double { Double(samples) / Double(AudioWindows.sampleRate) }
 
-    init(destination: SessionDestination, stateDirectory: URL, input: String, language: String, target: String?,
+    init(destination: SessionDestination, input: String, language: String, target: String?,
          record: Bool, speakers: Bool, reprocessOf: String?) throws {
         let startedAt = Date()
         metadata = SessionMetadata(
@@ -98,7 +97,7 @@ final class SessionStorage {
             frameCapacity: 8192
         ) : nil
         guard !record || buffer != nil else { throw STTError("Cannot allocate the recording buffer.") }
-        directory = try destination.create(in: stateDirectory, startedAt: startedAt)
+        directory = try destination.create(startedAt: startedAt)
         let events = directory.appendingPathComponent("events.jsonl")
         let fd = open(events.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }

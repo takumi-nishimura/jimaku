@@ -47,11 +47,16 @@ OPEN
 chmod +x "$state/bin/open"
 (
     export PATH="$state/bin:$PATH"
+    export HOME="$state/home"
     export JIMAKU_STATE="$state/state with spaces"
-    expect "$JIMAKU_STATE/sessions" open
-    printf 'saved\n' > "$JIMAKU_STATE/sessions/existing"
-    expect "$JIMAKU_STATE/sessions" open
-    [ "$(cat "$JIMAKU_STATE/sessions/existing")" = saved ]
+    unset JIMAKU_SESSIONS_DIR
+    expect "$HOME/Jimaku/sessions" open
+    [ ! -e "$JIMAKU_STATE" ]
+    export JIMAKU_SESSIONS_DIR="$state/saved sessions"
+    expect "$JIMAKU_SESSIONS_DIR" open
+    printf 'saved\n' > "$JIMAKU_SESSIONS_DIR/existing"
+    expect "$JIMAKU_SESSIONS_DIR" open
+    [ "$(cat "$JIMAKU_SESSIONS_DIR/existing")" = saved ]
 )
 
 helper="$state/jimaku.app/Contents/Helpers/jimaku-whisper-worker"
