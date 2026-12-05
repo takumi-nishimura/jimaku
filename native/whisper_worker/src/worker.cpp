@@ -296,11 +296,8 @@ int main(int argc, char** argv) {
                 params.greedy.best_of = 1;
                 params.temperature = 0.0f;
                 params.temperature_inc = 0.2f;
-                // Keep full trained encoder context (0) by default: truncated audio_ctx on
-                // large-v3-turbo can trigger phrase repetition loops at the audio tail.
-                params.audio_ctx = live_meta.audio_ctx_hint > 0
-                    ? jimaku_whisper::compute_draft_audio_ctx(req.sample_count, live_meta.audio_ctx_hint)
-                    : 0;
+                params.audio_ctx = jimaku_whisper::compute_audio_ctx(
+                    req.sample_count, live_meta.audio_ctx_hint, true);
                 params.max_tokens = std::clamp(static_cast<int>(duration_s * 12.0) + 16, 24, 224);
                 params.no_timestamps = false;
                 params.token_timestamps = false;
@@ -309,7 +306,8 @@ int main(int argc, char** argv) {
                 params.greedy.best_of = 5;
                 params.temperature = 0.0f;
                 params.temperature_inc = 0.2f;
-                params.audio_ctx = 0;
+                params.audio_ctx = jimaku_whisper::compute_audio_ctx(
+                    req.sample_count, live_meta.audio_ctx_hint, false);
                 params.max_tokens = std::clamp(static_cast<int>(duration_s * 16.0) + 32, 48, 320);
                 params.no_timestamps = false;
                 params.token_timestamps = live_meta.has_boundary_context();

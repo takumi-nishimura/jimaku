@@ -20,6 +20,7 @@ using jimaku_whisper::build_chunk_done;
 using jimaku_whisper::build_decoder_policy_json;
 using jimaku_whisper::build_ready_event;
 using jimaku_whisper::build_segment_event;
+using jimaku_whisper::compute_audio_ctx;
 using jimaku_whisper::compute_draft_audio_ctx;
 using jimaku_whisper::json_escape;
 using jimaku_whisper::kHeaderSize;
@@ -207,6 +208,13 @@ void test_compute_draft_audio_ctx() {
     CHECK(compute_draft_audio_ctx(448000, 0) == 0);
     // 30.0s -> ceil(1500) + 96 = 1596 -> round64 = 1600 (>= 1500 -> 0)
     CHECK(compute_draft_audio_ctx(480000, 0) == 0);
+
+    // Effective policy: drafts use the dynamic context, finals always use full context.
+    CHECK(compute_audio_ctx(64000, 0, true) == 320);
+    CHECK(compute_audio_ctx(64000, 512, true) == 512);
+    CHECK(compute_audio_ctx(64000, 0, false) == 0);
+    CHECK(compute_audio_ctx(64000, 512, false) == 0);
+    CHECK(compute_audio_ctx(480000, 0, false) == 0);
 }
 
 void test_boundary_midpoint() {

@@ -165,6 +165,11 @@ inline int compute_draft_audio_ctx(uint32_t sample_count, uint32_t hint) {
     return rounded;
 }
 
+// Finals always use the full trained context; drafts use the dynamic/hinted context.
+inline int compute_audio_ctx(uint32_t sample_count, uint32_t hint, bool is_draft) {
+    return is_draft ? compute_draft_audio_ctx(sample_count, hint) : 0;
+}
+
 // Check whether a whisper centisecond span [t0_cs, t1_cs] has its midpoint
 // inside [span_start_ms, span_end_ms].
 inline bool midpoint_in_span_ms(int64_t t0_cs, int64_t t1_cs,
