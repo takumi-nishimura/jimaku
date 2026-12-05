@@ -35,7 +35,9 @@ forwarded=$(printf 'launched\n<--file>\n<%s>\n<--check-audio>' "$file")
 expect "$forwarded" --file "$file" --check-audio
 expect "$(printf 'launched\n<--mic>')" --mic
 expect "$(printf 'launched\n<--mic>')" live --mic
+expect "$(printf 'launched\n<--draft-model>\n<base>')" --draft-model base
 "$cli" --help | grep -Fqx 'Live captions and two-way English–Japanese translation for macOS'
+"$cli" --help | grep -Fq -- '[--draft-model MODEL]'
 
 mkdir "$state/bin"
 cat > "$state/bin/open" <<'OPEN'
@@ -65,6 +67,7 @@ mkdir -p "$(dirname "$helper")" "$state/python/bin" "$plamo/LICENSE"
 cp "$app_bin" "$helper"
 ln -s "$(command -v python3)" "$state/python/bin/python"
 printf 'fixture\n' > "$state/models/ggml-large-v3-turbo-q5_0.bin"
+printf 'fixture\n' > "$state/models/ggml-base-q5_1.bin"
 for asset in config.json model.safetensors modeling_plamo_mlx.py tokenizer.jsonl \
     tokenizer_config.json tokenization_plamo.py special_tokens_map.json chat_template.jinja \
     generation_config.json LICENSE/ja; do
@@ -84,6 +87,8 @@ if report["translation_ready"] != expected or report["models"]["plamo"] != expec
     raise SystemExit(f"Expected translation_ready={expected}, got {report}")
 if report.get("plamo_missing_files", []) != missing:
     raise SystemExit(f"Expected missing PLaMo files {missing}, got {report}")
+if report["models"].get("ggml_whisper_draft") is not True:
+    raise SystemExit(f"Expected ggml_whisper_draft=True, got {report}")
 ' "$@"
 }
 

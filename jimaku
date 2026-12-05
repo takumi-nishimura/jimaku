@@ -31,7 +31,7 @@ usage() {
 Live captions and two-way English–Japanese translation for macOS
 
 jimaku [--mic] [--from auto|en|ja] [--to auto|en|ja|off] [--no-vad]
-       [--file PATH] [--headless] [--drafts] [--no-drafts]
+       [--draft-model MODEL] [--file PATH] [--headless] [--drafts] [--no-drafts]
        [--json] [--timing] [--check-audio]
        [--save [DIRECTORY] [--record] [--speakers]]
 
@@ -47,7 +47,7 @@ jimaku worker   Run the ASR worker (binary input, JSONL output)
 jimaku doctor   Show installation and model status as JSON
 jimaku check    Run tests without downloading models
 
-jimaku worker [--language ja|en|auto] [--model GGML_MODEL]
+jimaku worker [--language ja|en|auto] [--model GGML_MODEL] [--draft-model MODEL]
 Stop with Ctrl+C or the menu bar's Quit (終了) action.
 USAGE
 }
@@ -124,6 +124,7 @@ helper_bin = state / "jimaku.app" / "Contents" / "Helpers" / "jimaku-whisper-wor
 worker_cmd = state / "jimaku-asr-worker"
 models = state / "models"
 ggml_model = models / "ggml-large-v3-turbo-q5_0.bin"
+ggml_draft_model = models / "ggml-base-q5_1.bin"
 vad_models = ("ggml-silero-v6.2.0.bin", "ggml-silero-v5.1.2.bin", "silero-vad.bin")
 vad_model = next((models / name for name in vad_models if (models / name).is_file()), models / vad_models[0])
 plamo_dir = (models / "plamo").resolve()
@@ -151,6 +152,9 @@ receipt = {
         "ggml_whisper": str(ggml_model),
         "ggml_whisper_ready": ggml_model.is_file(),
         "ggml_whisper_sha256": sha256(ggml_model) if ggml_model.is_file() else None,
+        "ggml_whisper_draft": str(ggml_draft_model),
+        "ggml_whisper_draft_ready": ggml_draft_model.is_file(),
+        "ggml_whisper_draft_sha256": sha256(ggml_draft_model) if ggml_draft_model.is_file() else None,
         "silero_vad": str(vad_model),
         "silero_vad_ready": vad_model.is_file(),
         "plamo": str(plamo_dir),
@@ -255,7 +259,7 @@ reuse_local_models() (
     to_state=$2
     [ "$from_state" != "$to_state" ] && [ -d "$from_state/models" ] || return 0
     mkdir -p "$to_state/models"
-    for model in ggml-large-v3-turbo-q5_0.bin ggml-silero-v6.2.0.bin plamo; do
+    for model in ggml-large-v3-turbo-q5_0.bin ggml-base-q5_1.bin ggml-silero-v6.2.0.bin plamo; do
         src="$from_state/models/$model"
         dst="$to_state/models/$model"
         if [ -e "$src" ] && [ ! -e "$dst" ]; then
@@ -268,6 +272,7 @@ runtime_prepared() (
     whisper_source_ready "$2/$whisper_source_path" &&
         [ -x "$1/python/bin/python" ] &&
         [ -f "$1/models/ggml-large-v3-turbo-q5_0.bin" ] &&
+        [ -f "$1/models/ggml-base-q5_1.bin" ] &&
         [ -f "$1/models/ggml-silero-v6.2.0.bin" ] &&
         [ -z "$(missing_plamo_files "$1")" ]
 )
@@ -363,6 +368,7 @@ app_bin = Path(sys.argv[2])
 helper_bin = app_bin.parent.parent / "Helpers" / "jimaku-whisper-worker"
 models = state / "models"
 ggml_ready = (models / "ggml-large-v3-turbo-q5_0.bin").is_file()
+ggml_draft_ready = (models / "ggml-base-q5_1.bin").is_file()
 vad_ready = any((models / name).is_file() for name in (
     "ggml-silero-v6.2.0.bin", "ggml-silero-v5.1.2.bin", "silero-vad.bin"
 ))
@@ -386,6 +392,7 @@ report = {
     "worker_command": [str(state / "jimaku-asr-worker")],
     "models": {
         "ggml_whisper": ggml_ready,
+        "ggml_whisper_draft": ggml_draft_ready,
         "silero_vad": vad_ready,
         "plamo": plamo_ready,
     },

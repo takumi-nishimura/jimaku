@@ -16,6 +16,12 @@ GGML_MODELS = (
         "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
     ),
     (
+        "ggerganov/whisper.cpp",
+        "5359861c739e955e79d9a303bcbc70fb988958b1",
+        "ggml-base-q5_1.bin",
+        "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898",
+    ),
+    (
         "ggml-org/whisper-vad",
         "9ffd54a1e1ee413ddf265af9913beaf518d1639b",
         "ggml-silero-v6.2.0.bin",

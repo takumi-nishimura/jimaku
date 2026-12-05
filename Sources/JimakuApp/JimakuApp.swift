@@ -18,6 +18,7 @@ private struct LiveOptions {
     var speakers = false
     var reprocessOf: String?
     var draftsOverride: Bool?
+    var draftModel: String?
 
     init(_ args: [String], defaults: SessionMetadata? = nil) throws {
         var index = 0
@@ -67,7 +68,7 @@ private struct LiveOptions {
                 } else {
                     save = .automatic(RuntimePaths.resolveSessionsDirectory())
                 }
-            case "--from", "--to", "--file", "--engine":
+            case "--from", "--to", "--file", "--engine", "--draft-model":
                 guard index < args.count, !args[index].hasPrefix("--") else {
                     throw JimakuError("\(option) の値を指定する．")
                 }
@@ -82,6 +83,9 @@ private struct LiveOptions {
                     guard value == "whispercpp" else {
                         throw JimakuError("認識エンジンは whisper.cpp を使用する．")
                     }
+                case "--draft-model":
+                    guard !value.isEmpty else { throw JimakuError("--draft-model の値を指定する．") }
+                    draftModel = value
                 default: file = URL(fileURLWithPath: value)
                 }
             default:
@@ -159,7 +163,7 @@ struct Jimaku {
             Live captions and two-way English–Japanese translation for macOS
 
             jimaku [--mic] [--from auto|en|ja] [--to auto|en|ja|off] [--no-vad]
-                   [--file PATH] [--headless] [--drafts] [--no-drafts]
+                   [--draft-model MODEL] [--file PATH] [--headless] [--drafts] [--no-drafts]
                    [--json] [--timing] [--check-audio]
                    [--save [DIRECTORY] [--record] [--speakers]]
             jimaku reprocess DIRECTORY [--from auto|en|ja] [--to auto|en|ja|off] [--speakers|--no-speakers]
@@ -379,7 +383,8 @@ private final class LiveSession {
             state: state,
             models: models,
             language: options.source,
-            enableVad: options.enableVad
+            enableVad: options.enableVad,
+            draftModel: options.draftModel
         )
         whisperCpp = recognizer
         try await recognizer.waitUntilReady()

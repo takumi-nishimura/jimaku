@@ -32,6 +32,7 @@ using jimaku_whisper::kVocabularyTokenCap;
 struct WhisperResources {
     whisper_context* ctx = nullptr;
     whisper_state* non_vad_state = nullptr;
+    bool used_vad_on_default_state = false;
 
     ~WhisperResources() {
         if (non_vad_state) {
@@ -152,6 +153,7 @@ struct SegmentAccessor {
 
 int main(int argc, char** argv) {
     const char* model_path = nullptr;
+    const char* draft_model_arg = nullptr;
     const char* vad_model_path = nullptr;
     bool use_gpu = true;
     bool flash_attn = true;
@@ -161,6 +163,8 @@ int main(int argc, char** argv) {
         std::string arg = argv[i];
         if (arg == "--model" && i + 1 < argc) {
             model_path = argv[++i];
+        } else if (arg == "--draft-model" && i + 1 < argc) {
+            draft_model_arg = argv[++i];
         } else if (arg == "--language" && i + 1 < argc) {
             language = argv[++i];
         } else if (arg == "--vad-model" && i + 1 < argc) {
@@ -184,6 +188,26 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    std::string draft_model_path;
+    if (draft_model_arg && draft_model_arg[0] != '\0') {
+        if (validate_readable_file(draft_model_arg)) {
+            draft_model_path = draft_model_arg;
+        } else {
+            const std::string filename =
+                jimaku_whisper::canonical_draft_model_filename(draft_model_arg);
+            if (filename.empty()) {
+                std::fprintf(stderr, "unknown draft model name or unreadable path: %s\n", draft_model_arg);
+                return 3;
+            }
+            draft_model_path = jimaku_whisper::sibling_model_path(model_path, filename);
+            if (!validate_readable_file(draft_model_path.c_str())) {
+                std::fprintf(stderr, "draft model not found or unreadable: %s (resolved to %s)\n",
+                             draft_model_arg, draft_model_path.c_str());
+                return 3;
+            }
+        }
+    }
+
     bool vad_loaded = false;
     if (vad_model_path != nullptr) {
         if (!validate_readable_file(vad_model_path)) {
@@ -201,20 +225,29 @@ int main(int argc, char** argv) {
     cparams.flash_attn = flash_attn;
     cparams.dtw_token_timestamps = false;
 
-    WhisperResources res;
-    res.ctx = whisper_init_from_file_with_params(model_path, cparams);
-    if (!res.ctx) {
+    WhisperResources final_res;
+    final_res.ctx = whisper_init_from_file_with_params(model_path, cparams);
+    if (!final_res.ctx) {
         std::fprintf(stderr, "failed to initialize model: %s\n", model_path);
         return 3;
     }
 
+    WhisperResources draft_res;
+    if (!draft_model_path.empty()) {
+        draft_res.ctx = whisper_init_from_file_with_params(draft_model_path.c_str(), cparams);
+        if (!draft_res.ctx) {
+            std::fprintf(stderr, "failed to initialize draft model: %s\n", draft_model_path.c_str());
+            return 3;
+        }
+    }
+
     const std::string policy_json =
         jimaku_whisper::build_decoder_policy_json(language, flash_attn, vad_loaded);
-    emit_event(jimaku_whisper::build_ready_event(use_gpu, vad_loaded, policy_json));
+    emit_event(jimaku_whisper::build_ready_event(
+        use_gpu, vad_loaded, policy_json, draft_res.ctx != nullptr));
 
     std::vector<uint8_t> header_buf(kHeaderSize);
     std::vector<float> pcm(kMaxSamples);
-    bool used_vad_on_default_state = false;
     std::string cached_auto_language;
 
     while (true) {
@@ -332,12 +365,17 @@ int main(int argc, char** argv) {
             }
         }
 
+        WhisperResources& active_res =
+            jimaku_whisper::should_use_draft_model(req.kind, live_meta, draft_res.ctx != nullptr)
+                ? draft_res
+                : final_res;
+
         std::vector<whisper_token> tokens;
         bool prompt_truncated = false;
         if (!prompt.empty()) {
             tokens.resize(kMaxPromptBytes);
             const int count = whisper_tokenize(
-                res.ctx, prompt.c_str(), tokens.data(), static_cast<int>(tokens.size()));
+                active_res.ctx, prompt.c_str(), tokens.data(), static_cast<int>(tokens.size()));
             if (count < 0) {
                 std::fprintf(stderr, "whisper_tokenize failed for job %u\n", req.job_id);
                 return 4;
@@ -354,21 +392,21 @@ int main(int argc, char** argv) {
         whisper_state* active_state = nullptr;
         int rc = 0;
         if (params.vad) {
-            used_vad_on_default_state = true;
-            rc = whisper_full(res.ctx, params, pcm.data(), static_cast<int>(req.sample_count));
-        } else if (used_vad_on_default_state) {
-            if (!res.non_vad_state) {
-                res.non_vad_state = whisper_init_state(res.ctx);
-                if (!res.non_vad_state) {
+            active_res.used_vad_on_default_state = true;
+            rc = whisper_full(active_res.ctx, params, pcm.data(), static_cast<int>(req.sample_count));
+        } else if (active_res.used_vad_on_default_state) {
+            if (!active_res.non_vad_state) {
+                active_res.non_vad_state = whisper_init_state(active_res.ctx);
+                if (!active_res.non_vad_state) {
                     std::fprintf(stderr, "failed to allocate non-VAD whisper state\n");
                     return 7;
                 }
             }
-            active_state = res.non_vad_state;
+            active_state = active_res.non_vad_state;
             rc = whisper_full_with_state(
-                res.ctx, active_state, params, pcm.data(), static_cast<int>(req.sample_count));
+                active_res.ctx, active_state, params, pcm.data(), static_cast<int>(req.sample_count));
         } else {
-            rc = whisper_full(res.ctx, params, pcm.data(), static_cast<int>(req.sample_count));
+            rc = whisper_full(active_res.ctx, params, pcm.data(), static_cast<int>(req.sample_count));
         }
 
         if (rc != 0) {
@@ -376,13 +414,13 @@ int main(int argc, char** argv) {
             return 7;
         }
 
-        const SegmentAccessor accessor{res.ctx, active_state};
+        const SegmentAccessor accessor{active_res.ctx, active_state};
         const int n_segments = accessor.n_segments();
         const bool apply_boundary_trim =
             req.kind == RequestKind::Opal &&
             live_meta.has_boundary_context() &&
             live_meta.span_end_ms > live_meta.span_start_ms;
-        const whisper_token eot_token = whisper_token_eot(res.ctx);
+        const whisper_token eot_token = whisper_token_eot(active_res.ctx);
 
         int emitted_segments = 0;
         for (int i = 0; i < n_segments; ++i) {
@@ -479,7 +517,7 @@ int main(int argc, char** argv) {
         if (language == "auto") {
             const int lang_id = active_state
                 ? whisper_full_lang_id_from_state(active_state)
-                : whisper_full_lang_id(res.ctx);
+                : whisper_full_lang_id(active_res.ctx);
             detected_lang = whisper_lang_str(lang_id);
             if (uses_auto_detection && emitted_segments > 0 && detected_lang && detected_lang[0] != '\0') {
                 cached_auto_language = detected_lang;

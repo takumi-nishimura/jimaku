@@ -20,6 +20,7 @@ using jimaku_whisper::build_chunk_done;
 using jimaku_whisper::build_decoder_policy_json;
 using jimaku_whisper::build_ready_event;
 using jimaku_whisper::build_segment_event;
+using jimaku_whisper::canonical_draft_model_filename;
 using jimaku_whisper::compute_audio_ctx;
 using jimaku_whisper::compute_draft_audio_ctx;
 using jimaku_whisper::json_escape;
@@ -32,7 +33,9 @@ using jimaku_whisper::kLiveMetadataSize;
 using jimaku_whisper::kMaxPromptBytes;
 using jimaku_whisper::kMaxSamples;
 using jimaku_whisper::kVocabMetadataSize;
+using jimaku_whisper::should_use_draft_model;
 using jimaku_whisper::midpoint_in_span_ms;
+using jimaku_whisper::sibling_model_path;
 using jimaku_whisper::parse_live_metadata;
 using jimaku_whisper::parse_request_header;
 using jimaku_whisper::parse_vocab_metadata;
@@ -162,6 +165,10 @@ void test_vocab_and_live_metadata() {
     CHECK(lm.span_end_ms == 6400);
     CHECK(lm.prompt_len == 64);
     CHECK(lm.reserved == 0);
+    CHECK(should_use_draft_model(RequestKind::Opal, lm, true));
+    CHECK(!should_use_draft_model(RequestKind::Opal, lm, false));
+    CHECK(!should_use_draft_model(RequestKind::Opat, lm, true));
+    CHECK(!should_use_draft_model(RequestKind::Opas, lm, true));
 
     // Non-draft without VAD
     write_u32_le(live_buf, 0, kLiveFlagBoundaryContext);
@@ -170,6 +177,7 @@ void test_vocab_and_live_metadata() {
     CHECK(lm.has_boundary_context());
     CHECK(!lm.use_vad());
     CHECK(!lm.redetect_language());
+    CHECK(!should_use_draft_model(RequestKind::Opal, lm, true));
 
     // Over max prompt length rejected
     write_u32_le(live_buf, 16, kMaxPromptBytes + 1);
@@ -183,6 +191,23 @@ void test_vocab_and_live_metadata() {
     CHECK(!validate_prompt_bytes(with_nul));
     CHECK(validate_prompt_bytes(std::string(kMaxPromptBytes, 'a')));
     CHECK(!validate_prompt_bytes(std::string(kMaxPromptBytes + 1, 'a')));
+}
+
+void test_draft_model_resolution() {
+    CHECK(canonical_draft_model_filename("tiny") == "ggml-tiny-q5_1.bin");
+    CHECK(canonical_draft_model_filename("tiny-q5_1") == "ggml-tiny-q5_1.bin");
+    CHECK(canonical_draft_model_filename("base") == "ggml-base-q5_1.bin");
+    CHECK(canonical_draft_model_filename("base-q5_1") == "ggml-base-q5_1.bin");
+    CHECK(canonical_draft_model_filename("small") == "ggml-small-q5_1.bin");
+    CHECK(canonical_draft_model_filename("small-q5_1") == "ggml-small-q5_1.bin");
+    CHECK(canonical_draft_model_filename("custom.bin") == "custom.bin");
+    CHECK(canonical_draft_model_filename("unknown") == "");
+    CHECK(canonical_draft_model_filename("models/base.bin") == "");
+
+    CHECK(sibling_model_path("/models/ggml-large.bin", "ggml-base-q5_1.bin") ==
+          "/models/ggml-base-q5_1.bin");
+    CHECK(sibling_model_path("ggml-large.bin", "ggml-base-q5_1.bin") == "ggml-base-q5_1.bin");
+    CHECK(sibling_model_path("/models/", "custom.bin") == "/models/custom.bin");
 }
 
 void test_compute_draft_audio_ctx() {
@@ -255,13 +280,15 @@ void test_json_escaping_and_events() {
     CHECK(ready.find("\"live_protocol\":1") != std::string::npos);
     CHECK(ready.find("\"backend\":\"whisper.cpp\"") != std::string::npos);
     CHECK(ready.find("\"vad_loaded\":true") != std::string::npos);
+    CHECK(ready.find("\"draft_model_loaded\":false") != std::string::npos);
     CHECK(ready.find("\"decoder_policy\":{") != std::string::npos);
     CHECK(ready.find("\"flash_attn\":true") != std::string::npos);
 
     const std::string ready_cpu =
-        build_ready_event(false, false, build_decoder_policy_json("en", false, false));
+        build_ready_event(false, false, build_decoder_policy_json("en", false, false), true);
     CHECK(ready_cpu.find("\"gpu\":false") != std::string::npos);
     CHECK(ready_cpu.find("\"vad_loaded\":false") != std::string::npos);
+    CHECK(ready_cpu.find("\"draft_model_loaded\":true") != std::string::npos);
     CHECK(ready_cpu.find("\"language\":\"en\"") != std::string::npos);
     CHECK(ready_cpu.find("\"flash_attn\":false") != std::string::npos);
 
@@ -322,6 +349,7 @@ static_assert(kLiveMetadataSize == 24, "OPAL metadata must be exactly 24 bytes")
 int main() {
     test_headers();
     test_vocab_and_live_metadata();
+    test_draft_model_resolution();
     test_compute_draft_audio_ctx();
     test_boundary_midpoint();
     test_json_escaping_and_events();

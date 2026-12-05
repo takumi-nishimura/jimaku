@@ -82,6 +82,12 @@ struct LiveMetadata {
     bool redetect_language() const { return (flags & kLiveFlagRedetectLanguage) != 0; }
 };
 
+inline bool should_use_draft_model(RequestKind kind,
+                                   const LiveMetadata& live_meta,
+                                   bool draft_model_loaded) {
+    return kind == RequestKind::Opal && live_meta.is_draft() && draft_model_loaded;
+}
+
 inline uint32_t read_u32_le(const uint8_t* buf, size_t off) {
     return static_cast<uint32_t>(buf[off]) |
            (static_cast<uint32_t>(buf[off + 1]) << 8) |
@@ -97,6 +103,35 @@ inline uint64_t read_u64_le(const uint8_t* buf, size_t off) {
 
 inline bool valid_language(const std::string& language) {
     return language == "ja" || language == "en" || language == "auto";
+}
+
+inline bool has_bin_suffix(const std::string& name) {
+    return name.size() >= 4 && name.compare(name.size() - 4, 4, ".bin") == 0;
+}
+
+inline std::string canonical_draft_model_filename(const std::string& spec) {
+    if (spec == "tiny" || spec == "tiny-q5_1") {
+        return "ggml-tiny-q5_1.bin";
+    }
+    if (spec == "base" || spec == "base-q5_1") {
+        return "ggml-base-q5_1.bin";
+    }
+    if (spec == "small" || spec == "small-q5_1") {
+        return "ggml-small-q5_1.bin";
+    }
+    if (spec.find('/') == std::string::npos && has_bin_suffix(spec)) {
+        return spec;
+    }
+    return "";
+}
+
+inline std::string sibling_model_path(const std::string& final_model_path,
+                                      const std::string& filename) {
+    const size_t slash = final_model_path.find_last_of('/');
+    if (slash == std::string::npos) {
+        return filename;
+    }
+    return final_model_path.substr(0, slash + 1) + filename;
 }
 
 inline bool validate_sample_count(uint32_t sample_count) {
@@ -235,7 +270,10 @@ inline std::string build_decoder_policy_json(const std::string& language,
     return out.str();
 }
 
-inline std::string build_ready_event(bool gpu, bool vad_loaded, const std::string& policy_json) {
+inline std::string build_ready_event(bool gpu,
+                                     bool vad_loaded,
+                                     const std::string& policy_json,
+                                     bool draft_model_loaded = false) {
     std::ostringstream out;
     out.imbue(std::locale::classic());
     out << "{\"type\":\"ready\""
@@ -244,6 +282,7 @@ inline std::string build_ready_event(bool gpu, bool vad_loaded, const std::strin
         << ",\"live_protocol\":1"
         << ",\"backend\":\"whisper.cpp\""
         << ",\"vad_loaded\":" << (vad_loaded ? "true" : "false")
+        << ",\"draft_model_loaded\":" << (draft_model_loaded ? "true" : "false")
         << ",\"decoder_policy\":" << policy_json << "}";
     return out.str();
 }

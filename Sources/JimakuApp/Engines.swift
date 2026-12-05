@@ -43,6 +43,39 @@ actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechR
         return nil
     }
 
+    static func resolveDraftModelURL(_ specification: String, in models: URL) throws -> URL {
+        let direct = URL(fileURLWithPath: specification)
+        var directIsDirectory = ObjCBool(false)
+        if FileManager.default.fileExists(atPath: direct.path, isDirectory: &directIsDirectory),
+           !directIsDirectory.boolValue {
+            return direct
+        }
+        guard !specification.contains("/") else {
+            throw JimakuError("ドラフトモデルが見つからない: \(specification)")
+        }
+        let filename: String
+        switch specification {
+        case "tiny", "tiny-q5_1": filename = "ggml-tiny-q5_1.bin"
+        case "base", "base-q5_1": filename = "ggml-base-q5_1.bin"
+        case "small", "small-q5_1": filename = "ggml-small-q5_1.bin"
+        default:
+            guard specification.hasSuffix(".bin") else {
+                throw JimakuError("ドラフトモデル名は tiny・base・small，または .bin ファイル名・パスを指定する．")
+            }
+            filename = specification
+        }
+        let candidate = models.appendingPathComponent(filename)
+        var candidateIsDirectory = ObjCBool(false)
+        guard FileManager.default.fileExists(atPath: candidate.path, isDirectory: &candidateIsDirectory),
+              !candidateIsDirectory.boolValue else {
+            let remedy = filename == "ggml-base-q5_1.bin"
+                ? "./jimaku setup を実行する．"
+                : "対応するモデルファイルを配置するか，モデルファイルへのパスを指定する．"
+            throw JimakuError("ドラフトモデル \(filename) が \(models.path) に見つからない．\(remedy)")
+        }
+        return candidate
+    }
+
     static func resolveExecutable(state: URL) -> URL? {
         let candidates = [
             Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/jimaku-whisper-worker"),
@@ -52,7 +85,7 @@ actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechR
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0.path) }
     }
 
-    init(state: URL, models: URL, language: String, enableVad: Bool = true) throws {
+    init(state: URL, models: URL, language: String, enableVad: Bool = true, draftModel: String? = nil) throws {
         guard let workerURL = Self.resolveExecutable(state: state) else {
             throw JimakuError("The whisper.cpp worker is missing. Run ./jimaku setup from the source directory.")
         }
@@ -61,6 +94,12 @@ actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechR
             throw JimakuError("Missing GGML model \(modelURL.lastPathComponent). Run ./jimaku setup from the source directory.")
         }
         var args = ["--model", modelURL.path, "--language", language]
+        if let draftModel {
+            let draftURL = try Self.resolveDraftModelURL(draftModel, in: models)
+            if draftURL.resolvingSymlinksInPath().path != modelURL.resolvingSymlinksInPath().path {
+                args += ["--draft-model", draftURL.path]
+            }
+        }
         let vadURL = enableVad ? Self.defaultVadModelURL(in: models) : nil
         if let vadURL {
             args += ["--vad-model", vadURL.path]

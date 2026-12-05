@@ -12,7 +12,7 @@ macOS 15 以降の Apple Silicon Mac，Xcode 16 以降の Command Line Tools，G
 ./jimaku install
 ```
 
-`install` は初回に GitHub から固定コミットの whisper.cpp を取得し，Hugging Face から Whisper large-v3-turbo の GGML 量子化モデル，Silero VAD，PLaMo 3 Translate を取得する．Whisper と Silero VAD のファイルは SHA-256 で検証する．この Mac 上でビルドしたアプリと音声認識ワーカーは `~/Library/Application Support/jimaku` に，コマンド `jimaku` と `jimaku-asr-worker` は `~/.local/bin` に配置する．モデルの取得量は合計約 1.6 GB．
+`install` は初回に GitHub から固定コミットの whisper.cpp を取得し，Hugging Face から Whisper large-v3-turbo の GGML 量子化モデル，暫定認識用の Whisper base GGML 量子化モデル，Silero VAD，PLaMo 3 Translate を取得する．Whisper と Silero VAD のファイルは SHA-256 で検証する．この Mac 上でビルドしたアプリと音声認識ワーカーは `~/Library/Application Support/jimaku` に，コマンド `jimaku` と `jimaku-asr-worker` は `~/.local/bin` に配置する．モデルの取得量は合計約 1.7 GB．
 
 `command -v jimaku` でパスが表示されない場合は，現在のシェルで次の行を実行する．zsh で新しいターミナルにも反映するには，同じ行を `~/.zshrc` に追記する．
 
@@ -89,7 +89,7 @@ jimaku reprocess ./meeting --speakers
 
 ## 認識・翻訳パイプライン
 
-- **音声認識**は `whisper.cpp` の Metal GPU と Flash Attention を使い，`ggml-large-v3-turbo-q5_0.bin` を読み込む．入力言語を固定すると，確定認識で前の区間の原文を引き継ぐ．
+- **音声認識**は `whisper.cpp` の Metal GPU と Flash Attention を使い，既定では暫定・確定の両方に `ggml-large-v3-turbo-q5_0.bin` を読み込む．`--draft-model base` を指定すると，暫定認識には軽量な `ggml-base-q5_1.bin`，確定認識には高精度な large-v3-turbo を使い分けて消費電力を抑える．ドラフトモデルには `tiny`・`base`・`small` の名前，モデルディレクトリ内の `.bin` ファイル名，またはモデルファイルへのパスを指定できる．セットアップで取得するのは `base` なので，それ以外の名前を使う場合は対応する GGML ファイルをモデルディレクトリへ配置する．入力言語を固定すると，確定認識で前の区間の原文を引き継ぐ．
 - **文節優先 VAD と発話区切り**：適応ノイズフロア＋Silero VAD で発話区間を検出し，有音 0.4 秒ごとに進行中ブロック全体を暫定認識．3.5 秒以降は 0.26 秒の短い息継ぎで文節確定し，末尾 0.35 秒の余白を残して語尾欠けを防ぐ（連続発話の上限は 9 秒・前後重ね合わせ境界トリミング）．
 - **ストリーミング翻訳**：PLaMo 3 Translate 0.8B MLX 4bit を `mlx_lm.stream_generate` で逐次生成し，暫定更新中も直前の訳文を保持してチラつきを防ぐ．直近の確定原文を最大3区間・計420文字まで参考情報として渡し，現在の区間を訳す．前の区間から12秒以上空くと，参考情報をリセットする．
 
@@ -97,6 +97,7 @@ jimaku reprocess ./meeting --speakers
 
 ```sh
 jimaku worker --language ja    # jimaku-asr-worker --language ja also works
+jimaku worker --language ja --draft-model base
 ```
 
 `OPAS`/`OPAT` バイナリ入力（16 kHz Float32 PCM＋ジョブ単位の語彙プロンプト）と JSONL 出力（`ready` / `segment` / `chunk_done`）に対応し，`ja`・`en`・`auto` をサポートする．
