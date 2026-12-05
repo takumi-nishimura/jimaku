@@ -23,6 +23,8 @@
 #include <locale>
 #include <sstream>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace jimaku_whisper {
 
@@ -92,8 +94,77 @@ struct NonSpeechEvidence {
     float no_speech_prob = 0.0f;
     bool vad_available = false;
     double vad_speech_coverage = 1.0;
-    double vad_max_speech_segment_s = 10.0;
+    double vad_max_contiguous_speech_s = 10.0;
 };
+
+struct SpeechActivityInterval {
+    int64_t t0_cs = 0;
+    int64_t t1_cs = 0;
+};
+
+inline NonSpeechEvidence non_speech_evidence_for_segment(
+    float no_speech_prob,
+    bool vad_available,
+    const std::vector<SpeechActivityInterval>& vad_intervals,
+    int64_t segment_t0_cs,
+    int64_t segment_t1_cs) {
+    NonSpeechEvidence evidence;
+    evidence.no_speech_prob = no_speech_prob;
+    evidence.vad_available = vad_available;
+    if (!vad_available) {
+        return evidence;
+    }
+
+    const double segment_duration_s = static_cast<double>(segment_t1_cs - segment_t0_cs) / 100.0;
+    if (segment_duration_s <= 0.0) {
+        evidence.vad_speech_coverage = 0.0;
+        evidence.vad_max_contiguous_speech_s = 0.0;
+        return evidence;
+    }
+
+    std::vector<std::pair<double, double>> overlaps;
+    overlaps.reserve(vad_intervals.size());
+    for (const SpeechActivityInterval& interval : vad_intervals) {
+        const int64_t start_cs = std::max(interval.t0_cs, segment_t0_cs);
+        const int64_t end_cs = std::min(interval.t1_cs, segment_t1_cs);
+        if (end_cs > start_cs) {
+            overlaps.emplace_back(static_cast<double>(start_cs) / 100.0,
+                                  static_cast<double>(end_cs) / 100.0);
+        }
+    }
+    std::sort(overlaps.begin(), overlaps.end());
+
+    double speech_seconds = 0.0;
+    double max_contiguous_seconds = 0.0;
+    double active_start = 0.0;
+    double active_end = 0.0;
+    bool active = false;
+    const auto flush_active = [&] {
+        if (!active) {
+            return;
+        }
+        const double duration = active_end - active_start;
+        speech_seconds += duration;
+        max_contiguous_seconds = std::max(max_contiguous_seconds, duration);
+        active = false;
+    };
+
+    for (const auto& [start, end] : overlaps) {
+        if (active && start <= active_end) {
+            active_end = std::max(active_end, end);
+            continue;
+        }
+        flush_active();
+        active = true;
+        active_start = start;
+        active_end = end;
+    }
+    flush_active();
+
+    evidence.vad_speech_coverage = std::clamp(speech_seconds / segment_duration_s, 0.0, 1.0);
+    evidence.vad_max_contiguous_speech_s = max_contiguous_seconds;
+    return evidence;
+}
 
 inline bool starts_with(const std::string& text, const std::string& prefix) {
     return text.size() >= prefix.size() && text.compare(0, prefix.size(), prefix) == 0;
@@ -190,7 +261,7 @@ inline bool should_suppress_non_speech_segment(const std::string& text,
         return false;
     }
     return evidence.vad_speech_coverage < kKnownHallucinationMaxVadCoverage ||
-           evidence.vad_max_speech_segment_s < kKnownHallucinationMinContinuousSpeechS;
+           evidence.vad_max_contiguous_speech_s < kKnownHallucinationMinContinuousSpeechS;
 }
 
 inline bool should_use_draft_model(RequestKind kind,

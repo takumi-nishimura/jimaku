@@ -6,6 +6,7 @@
 // errors go to stderr only so stdout remains strictly valid JSONL.
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -127,8 +128,7 @@ struct VadProbe {
 
 struct VadActivity {
     bool available = false;
-    double speech_coverage = 0.0;
-    double max_segment_s = 0.0;
+    std::vector<jimaku_whisper::SpeechActivityInterval> speech_intervals;
 };
 
 whisper_vad_params make_vad_evidence_params() {
@@ -150,19 +150,16 @@ VadActivity measure_vad_activity(whisper_vad_context* ctx, const float* samples,
     if (!segments) {
         return activity;
     }
-    double speech_seconds = 0.0;
     const int count = whisper_vad_segments_n_segments(segments);
+    activity.speech_intervals.reserve(static_cast<size_t>(count));
     for (int i = 0; i < count; ++i) {
-        const double start_s = static_cast<double>(whisper_vad_segments_get_segment_t0(segments, i)) / 100.0;
-        const double end_s = static_cast<double>(whisper_vad_segments_get_segment_t1(segments, i)) / 100.0;
-        const double duration = std::max(0.0, end_s - start_s);
-        speech_seconds += duration;
-        activity.max_segment_s = std::max(activity.max_segment_s, duration);
+        activity.speech_intervals.push_back({
+            static_cast<int64_t>(std::lround(whisper_vad_segments_get_segment_t0(segments, i))),
+            static_cast<int64_t>(std::lround(whisper_vad_segments_get_segment_t1(segments, i))),
+        });
     }
     whisper_vad_free_segments(segments);
-    const double input_seconds = static_cast<double>(sample_count) / jimaku_whisper::kSampleRate;
     activity.available = true;
-    activity.speech_coverage = input_seconds > 0.0 ? std::min(1.0, speech_seconds / input_seconds) : 0.0;
     return activity;
 }
 
@@ -575,9 +572,12 @@ int main(int argc, char** argv) {
                         vad_probe.ctx, pcm.data(), static_cast<int>(req.sample_count));
                     vad_activity_measured = true;
                 }
-                evidence.vad_available = vad_activity.available;
-                evidence.vad_speech_coverage = vad_activity.speech_coverage;
-                evidence.vad_max_speech_segment_s = vad_activity.max_segment_s;
+                evidence = jimaku_whisper::non_speech_evidence_for_segment(
+                    no_speech_prob,
+                    vad_activity.available,
+                    vad_activity.speech_intervals,
+                    seg_t0,
+                    seg_t1);
             }
             if (jimaku_whisper::should_suppress_non_speech_segment(seg_text, evidence)) {
                 continue;

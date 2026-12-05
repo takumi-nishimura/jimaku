@@ -7,6 +7,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <vector>
 
 #include "protocol.hpp"
 
@@ -37,7 +38,9 @@ using jimaku_whisper::should_suppress_non_speech_segment;
 using jimaku_whisper::should_use_draft_model;
 using jimaku_whisper::NonSpeechEvidence;
 using jimaku_whisper::midpoint_in_span_ms;
+using jimaku_whisper::non_speech_evidence_for_segment;
 using jimaku_whisper::sibling_model_path;
+using jimaku_whisper::SpeechActivityInterval;
 using jimaku_whisper::parse_live_metadata;
 using jimaku_whisper::parse_request_header;
 using jimaku_whisper::parse_vocab_metadata;
@@ -257,6 +260,46 @@ void test_boundary_midpoint() {
 }
 
 
+void test_segment_scoped_vad_evidence() {
+    const auto nearly = [](double actual, double expected) {
+        return std::abs(actual - expected) < 1e-9;
+    };
+
+    // A genuine two-second closing phrase inside a longer request is judged
+    // against its own candidate span, not diluted by the surrounding request.
+    const std::vector<SpeechActivityInterval> genuine_activity{{600, 800}};
+    const NonSpeechEvidence genuine = non_speech_evidence_for_segment(
+        0.0f, true, genuine_activity, 600, 800);
+    CHECK(nearly(genuine.vad_speech_coverage, 1.0));
+    CHECK(nearly(genuine.vad_max_contiguous_speech_s, 2.0));
+    CHECK(!should_suppress_non_speech_segment("ご視聴ありがとうございました", genuine));
+
+    // Strong speech elsewhere in the request must not protect a hallucinated
+    // candidate segment whose own span has no overlapping speech activity.
+    const std::vector<SpeechActivityInterval> elsewhere_activity{{0, 500}};
+    const NonSpeechEvidence hallucination = non_speech_evidence_for_segment(
+        0.0f, true, elsewhere_activity, 800, 900);
+    CHECK(nearly(hallucination.vad_speech_coverage, 0.0));
+    CHECK(nearly(hallucination.vad_max_contiguous_speech_s, 0.0));
+    CHECK(should_suppress_non_speech_segment("ご視聴ありがとうございました", hallucination));
+
+    // Overlaps are clipped to the candidate span.
+    const std::vector<SpeechActivityInterval> partial_activity{{550, 700}};
+    const NonSpeechEvidence partial = non_speech_evidence_for_segment(
+        0.0f, true, partial_activity, 600, 800);
+    CHECK(nearly(partial.vad_speech_coverage, 0.5));
+    CHECK(nearly(partial.vad_max_contiguous_speech_s, 1.0));
+    CHECK(!should_suppress_non_speech_segment("ご視聴ありがとうございました", partial));
+
+    // Overlapping VAD intervals form one contiguous support interval without
+    // double-counting coverage.
+    const std::vector<SpeechActivityInterval> overlapping_activity{{0, 150}, {100, 200}};
+    const NonSpeechEvidence overlapping = non_speech_evidence_for_segment(
+        0.0f, true, overlapping_activity, 0, 200);
+    CHECK(nearly(overlapping.vad_speech_coverage, 1.0));
+    CHECK(nearly(overlapping.vad_max_contiguous_speech_s, 2.0));
+}
+
 void test_non_speech_segment_suppression() {
     // Strong decoder no-speech evidence suppresses hallucinated text generically.
     // The text itself is never sufficient evidence; the same words during actual
@@ -396,6 +439,7 @@ int main() {
     test_draft_model_resolution();
     test_compute_draft_audio_ctx();
     test_boundary_midpoint();
+    test_segment_scoped_vad_evidence();
     test_non_speech_segment_suppression();
     test_json_escaping_and_events();
 
