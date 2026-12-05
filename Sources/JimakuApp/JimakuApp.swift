@@ -17,6 +17,7 @@ private struct LiveOptions {
     var record = false
     var speakers = false
     var reprocessOf: String?
+    var draftsOverride: Bool?
 
     init(_ args: [String], defaults: SessionMetadata? = nil) throws {
         var index = 0
@@ -42,6 +43,16 @@ private struct LiveOptions {
                 enableVad = false
             case "--headless":
                 headless = true
+            case "--drafts":
+                guard draftsOverride != false else {
+                    throw JimakuError("--drafts と --no-drafts は同時に指定できない．")
+                }
+                draftsOverride = true
+            case "--no-drafts":
+                guard draftsOverride != true else {
+                    throw JimakuError("--drafts と --no-drafts は同時に指定できない．")
+                }
+                draftsOverride = false
             case "--json":
                 json = true
             case "--timing":
@@ -89,6 +100,10 @@ private struct LiveOptions {
         } else if source != "auto", source == target {
             target = nil
         }
+    }
+
+    var enableDrafts: Bool {
+        draftsOverride ?? !headless
     }
 
     func targetLanguage(for sourceLanguage: CaptionLanguage) -> CaptionLanguage? {
@@ -144,7 +159,8 @@ struct Jimaku {
             Live captions and two-way English–Japanese translation for macOS
 
             jimaku [--mic] [--from auto|en|ja] [--to auto|en|ja|off] [--no-vad]
-                   [--file PATH] [--headless] [--json] [--timing] [--check-audio]
+                   [--file PATH] [--headless] [--drafts] [--no-drafts]
+                   [--json] [--timing] [--check-audio]
                    [--save [DIRECTORY] [--record] [--speakers]]
             jimaku reprocess DIRECTORY [--from auto|en|ja] [--to auto|en|ja|off] [--speakers|--no-speakers]
             """)
@@ -406,12 +422,14 @@ private final class LiveSession {
         if let fixedLanguage {
             session = CaptionSession(
                 recognizer: recognizer, translator: translators[fixedLanguage],
-                emitTranslationPartials: emitTranslationPartials, onTiming: timingHandler
+                emitTranslationPartials: emitTranslationPartials,
+                enableDrafts: options.enableDrafts, onTiming: timingHandler
             )
         } else {
             session = CaptionSession(
                 detecting: recognizer, translators: translators,
-                emitTranslationPartials: emitTranslationPartials, onTiming: timingHandler
+                emitTranslationPartials: emitTranslationPartials,
+                enableDrafts: options.enableDrafts, onTiming: timingHandler
             )
         }
         let speakers = options.speakers ? storage.map { SpeakerAnalysis(state: state, storage: $0) } : nil

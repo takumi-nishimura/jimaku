@@ -31,7 +31,8 @@ usage() {
 Live captions and two-way English–Japanese translation for macOS
 
 jimaku [--mic] [--from auto|en|ja] [--to auto|en|ja|off] [--no-vad]
-       [--file PATH] [--headless] [--json] [--timing] [--check-audio]
+       [--file PATH] [--headless] [--drafts] [--no-drafts]
+       [--json] [--timing] [--check-audio]
        [--save [DIRECTORY] [--record] [--speakers]]
 
 jimaku open     Open the default session directory in Finder

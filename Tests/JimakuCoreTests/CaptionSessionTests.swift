@@ -39,13 +39,80 @@ final class CaptionSessionTests: XCTestCase {
         XCTAssertEqual(finals[2].span.upperBound, 18 * AudioWindows.sampleRate)
 
         let block1Drafts = input.filter { $0.stage == .draft && $0.block == 1 }
-        // 0.4s draft hop across a 9.0s block yields drafts at 0.4s, 0.8s, ..., 8.8s (22 drafts).
-        XCTAssertEqual(block1Drafts.count, 22)
+        XCTAssertEqual(block1Drafts.count, 8)
         XCTAssertTrue(block1Drafts.allSatisfy { $0.audioStart == 0 && $0.span.lowerBound == 0 })
-        XCTAssertEqual(block1Drafts.last?.samples.count, Int(8.8 * Double(AudioWindows.sampleRate)))
+        XCTAssertEqual(block1Drafts.last?.samples.count, Int(7.8 * Double(AudioWindows.sampleRate)))
         XCTAssertTrue(input.filter { $0.stage == .draft }.allSatisfy {
             $0.samples.count <= 9 * AudioWindows.sampleRate
         })
+        XCTAssertEqual(input.filter { $0.stage == .draft }.map(\.span.upperBound), [
+            Int(0.6 * Double(AudioWindows.sampleRate)),
+            Int(1.2 * Double(AudioWindows.sampleRate)),
+            Int(1.8 * Double(AudioWindows.sampleRate)),
+            Int(2.8 * Double(AudioWindows.sampleRate)),
+            Int(3.8 * Double(AudioWindows.sampleRate)),
+            Int(4.8 * Double(AudioWindows.sampleRate)),
+            Int(6.3 * Double(AudioWindows.sampleRate)),
+            Int(7.8 * Double(AudioWindows.sampleRate)),
+            Int(10.5 * Double(AudioWindows.sampleRate)),
+            Int(12.0 * Double(AudioWindows.sampleRate)),
+            Int(13.5 * Double(AudioWindows.sampleRate)),
+            Int(15.0 * Double(AudioWindows.sampleRate)),
+            Int(16.5 * Double(AudioWindows.sampleRate)),
+        ])
+    }
+
+    func testDraftCadenceAdaptsAsUtteranceGetsLonger() {
+        var windows = AudioWindows()
+        let drafts = windows.append(audio(8.9)).filter { $0.stage == .draft }
+        XCTAssertEqual(drafts.map(\.span.upperBound), [
+            Int(0.6 * Double(AudioWindows.sampleRate)),
+            Int(1.2 * Double(AudioWindows.sampleRate)),
+            Int(1.8 * Double(AudioWindows.sampleRate)),
+            Int(2.8 * Double(AudioWindows.sampleRate)),
+            Int(3.8 * Double(AudioWindows.sampleRate)),
+            Int(4.8 * Double(AudioWindows.sampleRate)),
+            Int(6.3 * Double(AudioWindows.sampleRate)),
+            Int(7.8 * Double(AudioWindows.sampleRate)),
+        ])
+    }
+
+    func testPendingDraftIsReplacedWhileRecognitionIsBusy() async {
+        let recognizer = FirstDraftGatedRecognizer()
+        let session = CaptionSession(recognizer: recognizer, translator: nil)
+
+        await session.append(audio(0.6))
+        await recognizer.waitUntilStarted()
+        await session.append(audio(0.6))
+        await session.append(audio(0.6))
+        await recognizer.releaseFirst()
+        await recognizer.waitUntilSecondDraft()
+        await session.finish()
+        for await _ in session.events {}
+
+        let calls = await recognizer.calls
+        XCTAssertEqual(calls.filter { $0.stage == .draft }.map(\.audioEnd), [
+            Int(0.6 * Double(AudioWindows.sampleRate)),
+            Int(1.8 * Double(AudioWindows.sampleRate)),
+        ])
+    }
+
+    func testDisabledDraftsRecognizesOnlyFinals() async {
+        let recognizer = ScriptedRecognizer()
+        let session = CaptionSession(recognizer: recognizer, translator: nil, enableDrafts: false)
+
+        await session.append(audio(1.6) + audio(0.8, amplitude: 0))
+        await session.finish()
+
+        var stages: [CaptionStage] = []
+        for await event in session.events {
+            if let caption = caption(event) {
+                stages.append(caption.stage)
+            }
+        }
+        XCTAssertEqual(stages, [.final])
+        let submitted = await recognizer.submitted
+        XCTAssertEqual(submitted, [.final])
     }
 
     func testSoftPauseClosesAfterSoftMaximumButNotEarly() {
@@ -166,7 +233,7 @@ final class CaptionSessionTests: XCTestCase {
         let session = CaptionSession(recognizer: recognizer, translator: translator)
         var events = session.events.makeAsyncIterator()
 
-        await session.append(audio(0.45))
+        await session.append(audio(0.6))
         let draft1 = caption(await events.next())
         XCTAssertEqual(draft1?.stage, .draft)
         XCTAssertEqual(draft1?.source, "First draft.")
@@ -175,7 +242,7 @@ final class CaptionSessionTests: XCTestCase {
         await translator.waitUntilStarted("First draft.")
 
         // While draft1 translation is still running, a newer ASR draft arrives in the same open block.
-        await session.append(audio(0.45))
+        await session.append(audio(0.7))
         let draft2 = caption(await events.next())
         XCTAssertEqual(draft2?.stage, .draft)
         XCTAssertEqual(draft2?.block, draft1?.block)
@@ -336,7 +403,7 @@ final class CaptionSessionTests: XCTestCase {
         let recognizer = ScriptedRecognizer()
         let session = CaptionSession(recognizer: recognizer, translator: nil)
         var events = session.events.makeAsyncIterator()
-        await session.append(audio(1.6))
+        await session.append(audio(1.2))
         let draft = caption(await events.next())
         await session.finish()
         let final = caption(await events.next())
@@ -494,12 +561,12 @@ final class CaptionSessionTests: XCTestCase {
         let session = CaptionSession(detecting: recognizer, translators: [.english: toJapanese, .japanese: toEnglish])
         var events = session.events.makeAsyncIterator()
 
-        await session.append(audio(0.45))
+        await session.append(audio(0.6))
         let first = caption(await events.next())
         XCTAssertEqual(first?.sourceLanguage, .english)
         await toJapanese.waitUntilStarted("Early English guess.")
 
-        await session.append(audio(0.45))
+        await session.append(audio(0.6))
         let second = caption(await events.next())
         XCTAssertEqual(second?.sourceLanguage, .japanese)
         await toJapanese.release("Early English guess.", translation: "古い推定の訳")
@@ -559,6 +626,57 @@ private final class TimingRecorder: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return items
+    }
+}
+
+private actor FirstDraftGatedRecognizer: SpeechRecognizer {
+    struct Call: Sendable {
+        let stage: CaptionStage
+        let audioEnd: Int
+    }
+
+    private(set) var calls: [Call] = []
+    private var started = false
+    private var startWaiter: CheckedContinuation<Void, Never>?
+    private var firstReleased = false
+    private var firstWaiter: CheckedContinuation<Void, Never>?
+    private var secondDraftStarted = false
+    private var secondDraftWaiter: CheckedContinuation<Void, Never>?
+
+    func recognize(_ window: AudioWindow) async throws -> String {
+        calls.append(Call(stage: window.stage, audioEnd: window.audioEnd))
+        if window.stage == .draft {
+            let draftCount = calls.filter { $0.stage == .draft }.count
+            if draftCount == 1 {
+                started = true
+                startWaiter?.resume()
+                startWaiter = nil
+                if !firstReleased {
+                    await withCheckedContinuation { firstWaiter = $0 }
+                }
+            } else if draftCount == 2 {
+                secondDraftStarted = true
+                secondDraftWaiter?.resume()
+                secondDraftWaiter = nil
+            }
+        }
+        return window.stage == .draft ? "Draft \(window.audioEnd)" : "Final"
+    }
+
+    func waitUntilStarted() async {
+        if started { return }
+        await withCheckedContinuation { startWaiter = $0 }
+    }
+
+    func releaseFirst() {
+        firstReleased = true
+        firstWaiter?.resume()
+        firstWaiter = nil
+    }
+
+    func waitUntilSecondDraft() async {
+        if secondDraftStarted { return }
+        await withCheckedContinuation { secondDraftWaiter = $0 }
     }
 }
 

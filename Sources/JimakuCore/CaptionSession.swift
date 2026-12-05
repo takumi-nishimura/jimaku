@@ -314,7 +314,7 @@ public actor CaptionSession {
     private let translators: [CaptionLanguage: any CaptionTranslator]
     private let emitTranslationPartials: Bool
     private let onTiming: (@Sendable (CaptionTiming) -> Void)?
-    private var windows = AudioWindows()
+    private var windows: AudioWindows
     private var draft: AudioWindow?
     private var finals: [AudioWindow] = []
     private var translationDraft: Translation?
@@ -346,6 +346,7 @@ public actor CaptionSession {
         recognizer: any SpeechRecognizer,
         translator: (any CaptionTranslator)?,
         emitTranslationPartials: Bool = true,
+        enableDrafts: Bool = true,
         onTiming: (@Sendable (CaptionTiming) -> Void)? = nil
     ) {
         self.recognizer = recognizer
@@ -354,6 +355,7 @@ public actor CaptionSession {
         self.translators = [:]
         self.emitTranslationPartials = emitTranslationPartials
         self.onTiming = onTiming
+        self.windows = AudioWindows(enableDrafts: enableDrafts)
         (events, eventSink) = AsyncStream.makeStream(of: CaptionEvent.self)
     }
 
@@ -361,6 +363,7 @@ public actor CaptionSession {
         detecting recognizer: any LanguageDetectingSpeechRecognizer,
         translators: [CaptionLanguage: any CaptionTranslator],
         emitTranslationPartials: Bool = true,
+        enableDrafts: Bool = true,
         onTiming: (@Sendable (CaptionTiming) -> Void)? = nil
     ) {
         self.recognizer = recognizer
@@ -369,6 +372,7 @@ public actor CaptionSession {
         self.translators = translators
         self.emitTranslationPartials = emitTranslationPartials
         self.onTiming = onTiming
+        self.windows = AudioWindows(enableDrafts: enableDrafts)
         (events, eventSink) = AsyncStream.makeStream(of: CaptionEvent.self)
     }
 
