@@ -115,6 +115,57 @@ whisper_vad_params make_live_vad_params() {
     return vad;
 }
 
+struct VadProbe {
+    whisper_vad_context* ctx = nullptr;
+
+    ~VadProbe() {
+        if (ctx) {
+            whisper_vad_free(ctx);
+        }
+    }
+};
+
+struct VadActivity {
+    bool available = false;
+    double speech_coverage = 0.0;
+    double max_segment_s = 0.0;
+};
+
+whisper_vad_params make_vad_evidence_params() {
+    whisper_vad_params vad = whisper_vad_default_params();
+    vad.threshold = 0.35f;
+    vad.min_speech_duration_ms = 100;
+    vad.min_silence_duration_ms = 150;
+    vad.speech_pad_ms = 0;
+    return vad;
+}
+
+VadActivity measure_vad_activity(whisper_vad_context* ctx, const float* samples, int sample_count) {
+    VadActivity activity;
+    if (!ctx || !samples || sample_count <= 0) {
+        return activity;
+    }
+    whisper_vad_segments* segments = whisper_vad_segments_from_samples(
+        ctx, make_vad_evidence_params(), samples, sample_count);
+    if (!segments) {
+        return activity;
+    }
+    double speech_seconds = 0.0;
+    const int count = whisper_vad_segments_n_segments(segments);
+    for (int i = 0; i < count; ++i) {
+        const double start_s = static_cast<double>(whisper_vad_segments_get_segment_t0(segments, i)) / 100.0;
+        const double end_s = static_cast<double>(whisper_vad_segments_get_segment_t1(segments, i)) / 100.0;
+        const double duration = std::max(0.0, end_s - start_s);
+        speech_seconds += duration;
+        activity.max_segment_s = std::max(activity.max_segment_s, duration);
+    }
+    whisper_vad_free_segments(segments);
+    const double input_seconds = static_cast<double>(sample_count) / jimaku_whisper::kSampleRate;
+    activity.available = true;
+    activity.speech_coverage = input_seconds > 0.0 ? std::min(1.0, speech_seconds / input_seconds) : 0.0;
+    return activity;
+}
+
 struct SegmentAccessor {
     whisper_context* ctx;
     whisper_state* state;  // nullptr means default ctx state
@@ -138,6 +189,10 @@ struct SegmentAccessor {
     int n_tokens(int i) const {
         return state ? whisper_full_n_tokens_from_state(state, i)
                      : whisper_full_n_tokens(ctx, i);
+    }
+    float segment_no_speech_prob(int i) const {
+        return state ? whisper_full_get_segment_no_speech_prob_from_state(state, i)
+                     : whisper_full_get_segment_no_speech_prob(ctx, i);
     }
     whisper_token_data token_data(int i, int t) const {
         return state ? whisper_full_get_token_data_from_state(state, i, t)
@@ -209,16 +264,24 @@ int main(int argc, char** argv) {
     }
 
     bool vad_loaded = false;
-    if (vad_model_path != nullptr) {
-        if (!validate_readable_file(vad_model_path)) {
-            std::fprintf(stderr, "VAD model not found or unreadable: %s\n", vad_model_path);
-            return 3;
-        }
-        vad_loaded = true;
+    if (vad_model_path != nullptr && !validate_readable_file(vad_model_path)) {
+        std::fprintf(stderr, "VAD model not found or unreadable: %s\n", vad_model_path);
+        return 3;
     }
 
     // Silence whisper.cpp and ggml logging before model load so stdout/stderr stay clean.
     whisper_log_set(silence_whisper_log, nullptr);
+
+    VadProbe vad_probe;
+    if (vad_model_path != nullptr) {
+        vad_probe.ctx = whisper_vad_init_from_file_with_params(
+            vad_model_path, whisper_vad_default_context_params());
+        if (!vad_probe.ctx) {
+            std::fprintf(stderr, "failed to initialize VAD model: %s\n", vad_model_path);
+            return 3;
+        }
+        vad_loaded = true;
+    }
 
     whisper_context_params cparams = whisper_context_default_params();
     cparams.use_gpu = use_gpu;
@@ -421,6 +484,8 @@ int main(int argc, char** argv) {
             live_meta.has_boundary_context() &&
             live_meta.span_end_ms > live_meta.span_start_ms;
         const whisper_token eot_token = whisper_token_eot(active_res.ctx);
+        bool vad_activity_measured = false;
+        VadActivity vad_activity;
 
         int emitted_segments = 0;
         for (int i = 0; i < n_segments; ++i) {
@@ -499,6 +564,24 @@ int main(int argc, char** argv) {
                 avg_logprob = n_tokens > 0 ? sum / static_cast<double>(n_tokens) : 0.0;
             }
 
+            const float no_speech_prob = accessor.segment_no_speech_prob(i);
+            jimaku_whisper::NonSpeechEvidence evidence;
+            evidence.no_speech_prob = no_speech_prob;
+            if (!jimaku_whisper::should_suppress_non_speech_segment(seg_text, no_speech_prob) &&
+                vad_probe.ctx &&
+                (!params.vad || jimaku_whisper::is_known_silence_hallucination(seg_text))) {
+                if (!vad_activity_measured) {
+                    vad_activity = measure_vad_activity(
+                        vad_probe.ctx, pcm.data(), static_cast<int>(req.sample_count));
+                    vad_activity_measured = true;
+                }
+                evidence.vad_available = vad_activity.available;
+                evidence.vad_speech_coverage = vad_activity.speech_coverage;
+                evidence.vad_max_speech_segment_s = vad_activity.max_segment_s;
+            }
+            if (jimaku_whisper::should_suppress_non_speech_segment(seg_text, evidence)) {
+                continue;
+            }
             emit_event(jimaku_whisper::build_segment_event(
                 req.job_id,
                 req.epoch,
@@ -509,7 +592,8 @@ int main(int argc, char** argv) {
                 req.sample_count,
                 vocabulary_revision,
                 static_cast<int>(tokens.size()),
-                prompt_truncated));
+                prompt_truncated,
+                no_speech_prob));
             ++emitted_segments;
         }
 

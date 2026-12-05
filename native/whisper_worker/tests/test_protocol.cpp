@@ -33,7 +33,9 @@ using jimaku_whisper::kLiveMetadataSize;
 using jimaku_whisper::kMaxPromptBytes;
 using jimaku_whisper::kMaxSamples;
 using jimaku_whisper::kVocabMetadataSize;
+using jimaku_whisper::should_suppress_non_speech_segment;
 using jimaku_whisper::should_use_draft_model;
+using jimaku_whisper::NonSpeechEvidence;
 using jimaku_whisper::midpoint_in_span_ms;
 using jimaku_whisper::sibling_model_path;
 using jimaku_whisper::parse_live_metadata;
@@ -254,6 +256,47 @@ void test_boundary_midpoint() {
     CHECK(!midpoint_in_span_ms(100, 200, 500, 1499));
 }
 
+
+void test_non_speech_segment_suppression() {
+    // Strong decoder no-speech evidence suppresses hallucinated text generically.
+    // The text itself is never sufficient evidence; the same words during actual
+    // speech must remain visible.
+    CHECK(should_suppress_non_speech_segment("ご視聴ありがとうございました", 0.95f));
+    CHECK(should_suppress_non_speech_segment("はい", 0.95f));
+    CHECK(should_suppress_non_speech_segment(
+        "ご視聴ありがとうございました。次回も見てください", 0.95f));
+    CHECK(!should_suppress_non_speech_segment("ご視聴ありがとうございました", 0.20f));
+    CHECK(!should_suppress_non_speech_segment("はい", 0.20f));
+    CHECK(should_suppress_non_speech_segment("ん", 0.90f));
+    CHECK(!should_suppress_non_speech_segment("ん", 0.50f));
+
+    // large-v3-turbo does not produce useful no_speech_prob values. For a small
+    // set of whole-segment canned closing phrases, use independent Silero speech
+    // activity as evidence: sparse or very short speech-like activity means the
+    // confident canned phrase is a noise hallucination.
+    NonSpeechEvidence no_speech_activity{0.0f, true, 0.0, 0.0};
+    CHECK(should_suppress_non_speech_segment("はい", no_speech_activity));
+    CHECK(should_suppress_non_speech_segment("こんにちは", no_speech_activity));
+
+    NonSpeechEvidence weak_noise{0.0f, true, 0.04, 0.18};
+    CHECK(should_suppress_non_speech_segment("ご視聴ありがとうございました", weak_noise));
+    CHECK(should_suppress_non_speech_segment(" ご視聴ありがとうございました。\n", weak_noise));
+    CHECK(should_suppress_non_speech_segment("ご清聴ありがとうございます", weak_noise));
+
+    // Continuous speech evidence preserves the same sentence when somebody really
+    // says it, and embedded uses are never removed.
+    NonSpeechEvidence continuous_speech{0.0f, true, 0.72, 2.40};
+    CHECK(!should_suppress_non_speech_segment("ご視聴ありがとうございました", continuous_speech));
+    CHECK(!should_suppress_non_speech_segment(
+        "ご視聴ありがとうございました。次回も見てください", weak_noise));
+    CHECK(!should_suppress_non_speech_segment("こんにちは", weak_noise));
+
+    // Without independent speech activity, do not use the canned phrase as a
+    // standalone blacklist entry.
+    NonSpeechEvidence no_vad{0.0f, false, 0.0, 0.0};
+    CHECK(!should_suppress_non_speech_segment("ご視聴ありがとうございました", no_vad));
+}
+
 void test_json_escaping_and_events() {
     CHECK(valid_language("ja"));
     CHECK(valid_language("en"));
@@ -294,7 +337,7 @@ void test_json_escaping_and_events() {
 
     // Segment event with timestamp clamping
     const std::string clipped =
-        build_segment_event(4, 2, -0.25, 29.98, "hello \"world\"\n\xe3\x81\x82", -0.25, 464000, 9, 12, true);
+        build_segment_event(4, 2, -0.25, 29.98, "hello \"world\"\n\xe3\x81\x82", -0.25, 464000, 9, 12, true, 0.9165);
     CHECK(clipped.find("\"type\":\"segment\"") != std::string::npos);
     CHECK(clipped.find("\"job_id\":4") != std::string::npos);
     CHECK(clipped.find("\"epoch\":2") != std::string::npos);
@@ -302,6 +345,7 @@ void test_json_escaping_and_events() {
     CHECK(clipped.find("\"end_s\":29.000000") != std::string::npos);
     CHECK(clipped.find("\"raw_text\":\"hello \\\"world\\\"\\n\xe3\x81\x82\"") != std::string::npos);
     CHECK(clipped.find("\"avg_logprob\":-0.2500") != std::string::npos);
+    CHECK(clipped.find("\"no_speech_prob\":0.9165") != std::string::npos);
     CHECK(clipped.find("\"worker_raw_start_s\":-0.250000") != std::string::npos);
     CHECK(clipped.find("\"worker_raw_end_s\":29.980000") != std::string::npos);
     CHECK(clipped.find("\"chunk_duration_s\":29.000000") != std::string::npos);
@@ -352,6 +396,7 @@ int main() {
     test_draft_model_resolution();
     test_compute_draft_audio_ctx();
     test_boundary_midpoint();
+    test_non_speech_segment_suppression();
     test_json_escaping_and_events();
 
     if (failures == 0) {

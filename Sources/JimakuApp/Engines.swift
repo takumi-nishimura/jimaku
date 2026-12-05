@@ -100,7 +100,9 @@ actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechR
                 args += ["--draft-model", draftURL.path]
             }
         }
-        let vadURL = enableVad ? Self.defaultVadModelURL(in: models) : nil
+        // Even when internal VAD segmentation is disabled, pass the model to the
+        // worker so it can use speech activity as hallucination evidence.
+        let vadURL = Self.defaultVadModelURL(in: models)
         if let vadURL {
             args += ["--vad-model", vadURL.path]
         }
@@ -117,7 +119,7 @@ actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechR
         self.process = child
         self.input = requests.fileHandleForWriting
         self.lines = replies.fileHandleForReading.bytes.lines.makeAsyncIterator()
-        self.useVad = vadURL != nil
+        self.useVad = enableVad && vadURL != nil
     }
 
     func waitUntilReady() async throws {

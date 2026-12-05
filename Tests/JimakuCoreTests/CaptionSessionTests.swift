@@ -21,6 +21,13 @@ final class CaptionSessionTests: XCTestCase {
         XCTAssertTrue(windows.finish().isEmpty)
     }
 
+    func testCannedClosingPhraseIsNotBlacklistedWithoutNonSpeechEvidence() {
+        XCTAssertEqual(
+            CaptionTextFilter.clean("ご視聴ありがとうございました。"),
+            "ご視聴ありがとうございました。"
+        )
+    }
+
     func testLongSpeechCarriesAudioAcrossNonOverlappingFinalSpans() {
         var windows = AudioWindows()
         let input = windows.append(audio(18))

@@ -14,6 +14,7 @@
 // Responses are JSONL lines on stdout: ready / segment / chunk_done.
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -81,6 +82,116 @@ struct LiveMetadata {
     bool use_vad() const { return (flags & kLiveFlagUseVad) != 0; }
     bool redetect_language() const { return (flags & kLiveFlagRedetectLanguage) != 0; }
 };
+
+
+inline constexpr float kNonSpeechSuppressionThreshold = 0.90f;
+inline constexpr double kKnownHallucinationMaxVadCoverage = 0.35;
+inline constexpr double kKnownHallucinationMinContinuousSpeechS = 0.80;
+
+struct NonSpeechEvidence {
+    float no_speech_prob = 0.0f;
+    bool vad_available = false;
+    double vad_speech_coverage = 1.0;
+    double vad_max_speech_segment_s = 10.0;
+};
+
+inline bool starts_with(const std::string& text, const std::string& prefix) {
+    return text.size() >= prefix.size() && text.compare(0, prefix.size(), prefix) == 0;
+}
+
+inline bool ends_with(const std::string& text, const std::string& suffix) {
+    return text.size() >= suffix.size() &&
+           text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+inline std::string normalize_canned_hallucination(const std::string& text) {
+    std::string out;
+    out.reserve(text.size());
+    for (size_t i = 0; i < text.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(text[i]);
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            continue;
+        }
+        if (c == 0xE3 && i + 2 < text.size() &&
+            static_cast<unsigned char>(text[i + 1]) == 0x80 &&
+            static_cast<unsigned char>(text[i + 2]) == 0x80) {
+            i += 2;  // U+3000 ideographic space
+            continue;
+        }
+        out.push_back(c < 0x80 ? static_cast<char>(std::tolower(c)) : static_cast<char>(c));
+    }
+
+    static constexpr const char* kPunctuation[] = {
+        ".", ",", "!", "?", "\xE3\x80\x81", "\xE3\x80\x82", "\xEF\xBC\x81", "\xEF\xBC\x9F", "\xE2\x80\xA6",
+    };
+    bool changed = true;
+    while (changed && !out.empty()) {
+        changed = false;
+        for (const char* punctuation : kPunctuation) {
+            const std::string mark(punctuation);
+            if (starts_with(out, mark)) {
+                out.erase(0, mark.size());
+                changed = true;
+            }
+            if (!out.empty() && ends_with(out, mark)) {
+                out.erase(out.size() - mark.size());
+                changed = true;
+            }
+        }
+    }
+    return out;
+}
+
+inline bool is_known_silence_hallucination(const std::string& text) {
+    static constexpr const char* kKnownPhrases[] = {
+        "ご視聴ありがとうございました",
+        "ご視聴ありがとうございます",
+        "最後までご視聴ありがとうございました",
+        "最後までご視聴ありがとうございます",
+        "ご清聴ありがとうございました",
+        "ご清聴ありがとうございます",
+        "チャンネル登録お願いします",
+        "チャンネル登録をお願いします",
+        "また次の動画でお会いしましょう",
+        "thankyouforwatching",
+        "thanksforwatching",
+    };
+    const std::string normalized = normalize_canned_hallucination(text);
+    if (normalized.empty()) {
+        return false;
+    }
+    for (const char* phrase : kKnownPhrases) {
+        if (normalized == phrase) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool should_suppress_non_speech_segment(const std::string& text, float no_speech_prob) {
+    if (!std::isfinite(no_speech_prob) || no_speech_prob < kNonSpeechSuppressionThreshold) {
+        return false;
+    }
+    return text.find_first_not_of(" \t\r\n") != std::string::npos;
+}
+
+inline bool should_suppress_non_speech_segment(const std::string& text,
+                                               const NonSpeechEvidence& evidence) {
+    if (should_suppress_non_speech_segment(text, evidence.no_speech_prob)) {
+        return true;
+    }
+    if (!evidence.vad_available) {
+        return false;
+    }
+    if (evidence.vad_speech_coverage <= 0.0) {
+        return text.find_first_not_of(" \t\r\n") != std::string::npos;
+    }
+    if (!is_known_silence_hallucination(text)) {
+        return false;
+    }
+    return evidence.vad_speech_coverage < kKnownHallucinationMaxVadCoverage ||
+           evidence.vad_max_speech_segment_s < kKnownHallucinationMinContinuousSpeechS;
+}
 
 inline bool should_use_draft_model(RequestKind kind,
                                    const LiveMetadata& live_meta,
@@ -300,7 +411,8 @@ inline std::string build_segment_event(uint32_t job_id,
                                        uint32_t sample_count,
                                        uint32_t vocabulary_revision = 0,
                                        int prompt_tokens = 0,
-                                       bool prompt_truncated = false) {
+                                       bool prompt_truncated = false,
+                                       double no_speech_prob = 0.0) {
     const double duration_s = static_cast<double>(sample_count) / static_cast<double>(kSampleRate);
     const bool raw_finite = std::isfinite(start_s) && std::isfinite(end_s);
     const double clamped_start = normalize_zero(
@@ -310,6 +422,7 @@ inline std::string build_segment_event(uint32_t job_id,
     const double safe_raw_start = normalize_zero(std::isfinite(start_s) ? start_s : clamped_start);
     const double safe_raw_end = normalize_zero(std::isfinite(end_s) ? end_s : clamped_end);
     const double safe_avg_logprob = normalize_zero(std::isfinite(avg_logprob) ? avg_logprob : 0.0);
+    const double safe_no_speech_prob = normalize_zero(std::isfinite(no_speech_prob) ? no_speech_prob : 0.0);
     const bool clipped = !raw_finite || start_s != clamped_start || end_s != clamped_end;
 
     std::ostringstream out;
@@ -321,6 +434,7 @@ inline std::string build_segment_event(uint32_t job_id,
         << ",\"end_s\":" << std::setprecision(6) << clamped_end
         << ",\"raw_text\":\"" << json_escape(raw_text) << "\""
         << ",\"diagnostics\":{\"avg_logprob\":" << std::setprecision(4) << safe_avg_logprob
+        << ",\"no_speech_prob\":" << std::setprecision(4) << safe_no_speech_prob
         << ",\"worker_raw_start_s\":" << std::setprecision(6) << safe_raw_start
         << ",\"worker_raw_end_s\":" << safe_raw_end
         << ",\"chunk_duration_s\":" << duration_s
