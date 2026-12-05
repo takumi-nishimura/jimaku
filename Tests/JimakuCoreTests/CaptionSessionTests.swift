@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import STTCore
+@testable import JimakuCore
 
 final class CaptionSessionTests: XCTestCase {
     private func audio(_ seconds: Double, amplitude: Float = 0.1) -> [Float] {

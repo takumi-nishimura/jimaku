@@ -23,7 +23,7 @@
 #include <sstream>
 #include <string>
 
-namespace stt_whisper {
+namespace jimaku_whisper {
 
 inline constexpr char kMagicOpas[4] = {'O', 'P', 'A', 'S'};
 inline constexpr char kMagicOpat[4] = {'O', 'P', 'A', 'T'};
@@ -298,4 +298,4 @@ inline std::string build_chunk_done(uint32_t job_id, int segments, const std::st
     return out.str();
 }
 
-}  // namespace stt_whisper
+}  // namespace jimaku_whisper

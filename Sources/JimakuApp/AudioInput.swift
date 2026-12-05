@@ -2,7 +2,7 @@ import AVFoundation
 import CoreAudio
 import Foundation
 
-struct STTError: LocalizedError {
+struct JimakuError: LocalizedError {
     let message: String
     init(_ message: String) { self.message = message }
     var errorDescription: String? { message }
@@ -80,7 +80,7 @@ final class SystemAudio: AudioInput {
         guard format.mFormatID == kAudioFormatLinearPCM,
               format.mFormatFlags & kAudioFormatFlagIsFloat != 0,
               format.mBitsPerChannel == 32, format.mChannelsPerFrame == 1 else {
-            throw STTError("再生音声の形式を読み取れなかった．")
+            throw JimakuError("再生音声の形式を読み取れなかった．")
         }
         let rate = format.mSampleRate
         let resampler = try MonoResampler(rate: rate)
@@ -103,13 +103,13 @@ final class SystemAudio: AudioInput {
                     frames: pcm.count, rate: rate
                 )
                 if !converted.isEmpty, case .dropped = continuation.yield(AudioPacket(samples: converted, missingSeconds: gap)) {
-                    continuation.finish(throwing: STTError("再生音声の入力バッファが上限に達した．"))
+                    continuation.finish(throwing: JimakuError("再生音声の入力バッファが上限に達した．"))
                 }
             } catch {
                 continuation.finish(throwing: error)
             }
         }, "音声コールバックの登録")
-        guard let ioProc else { throw STTError("音声コールバックを登録できなかった．") }
+        guard let ioProc else { throw JimakuError("音声コールバックを登録できなかった．") }
         try check(AudioDeviceStart(device, ioProc), "再生音声の取得開始")
         started = true
     }
@@ -134,7 +134,7 @@ final class SystemAudio: AudioInput {
 
     private func check(_ status: OSStatus, _ operation: String) throws {
         guard status == noErr else {
-            throw STTError("\(operation)に失敗した（OSStatus \(status)）．システム設定のシステムオーディオ収録の許可を確認する．")
+            throw JimakuError("\(operation)に失敗した（OSStatus \(status)）．システム設定のシステムオーディオ収録の許可を確認する．")
         }
     }
 }
@@ -147,7 +147,7 @@ private final class MonoResampler {
     init(rate: Double) throws {
         guard let source = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1),
               let target = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1) else {
-            throw STTError("音声のサンプルレートを読み取れなかった．")
+            throw JimakuError("音声のサンプルレートを読み取れなかった．")
         }
         self.source = source
         self.target = target
@@ -155,7 +155,7 @@ private final class MonoResampler {
             converter = nil
         } else {
             guard let converter = AVAudioConverter(from: source, to: target) else {
-                throw STTError("音声のリサンプラーを作成できなかった．")
+                throw JimakuError("音声のリサンプラーを作成できなかった．")
             }
             self.converter = converter
         }
@@ -168,7 +168,7 @@ private final class MonoResampler {
         guard let input = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: frameCount),
               let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity),
               let channel = input.floatChannelData?[0] else {
-            throw STTError("変換用の音声バッファを作成できなかった．")
+            throw JimakuError("変換用の音声バッファを作成できなかった．")
         }
         input.frameLength = frameCount
         channel.update(from: address, count: samples.count)
@@ -184,7 +184,7 @@ private final class MonoResampler {
             return input
         }
         if status == .error {
-            throw error ?? STTError("音声のリサンプルに失敗した．")
+            throw error ?? JimakuError("音声のリサンプルに失敗した．")
         }
         guard let resampled = output.floatChannelData?[0] else { return [] }
         return Array(UnsafeBufferPointer(start: resampled, count: Int(output.frameLength)))
@@ -201,7 +201,7 @@ final class FileAudio: AudioInput {
         let file = try AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false)
         let format = file.processingFormat
         guard format.channelCount >= 1, format.sampleRate > 0 else {
-            throw STTError("ファイルの音声形式を読み取れなかった．")
+            throw JimakuError("ファイルの音声形式を読み取れなかった．")
         }
         let resampler = try MonoResampler(rate: format.sampleRate)
         (samples, sink) = AsyncThrowingStream.makeStream(bufferingPolicy: .bufferingOldest(4))
@@ -209,7 +209,7 @@ final class FileAudio: AudioInput {
         playback = Task.detached {
             let size = AVAudioFrameCount(format.sampleRate * 0.08)
             guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: size) else {
-                continuation.finish(throwing: STTError("ファイル再生用のバッファを作成できなかった．"))
+                continuation.finish(throwing: JimakuError("ファイル再生用のバッファを作成できなかった．"))
                 return
             }
             do {
@@ -234,7 +234,7 @@ final class FileAudio: AudioInput {
                         case .enqueued: break
                         case .terminated: return
                         case .dropped:
-                            guard !realtime else { throw STTError("ファイル入力の処理が追いつかなかった．") }
+                            guard !realtime else { throw JimakuError("ファイル入力の処理が追いつかなかった．") }
                             try await Task.sleep(for: .milliseconds(5))
                             continue
                         @unknown default: return
@@ -278,7 +278,7 @@ final class MicrophoneAudio: AudioInput {
     private func start() throws {
         let status = AVCaptureDevice.authorizationStatus(for: .audio)
         if status == .denied || status == .restricted {
-            throw STTError("マイクの使用が許可されていない．macOS システム設定 → プライバシーとセキュリティ → マイク で許可する．")
+            throw JimakuError("マイクの使用が許可されていない．macOS システム設定 → プライバシーとセキュリティ → マイク で許可する．")
         }
 
         let inputNode = engine.inputNode
@@ -286,7 +286,7 @@ final class MicrophoneAudio: AudioInput {
         guard hardwareFormat.channelCount >= 1,
               hardwareFormat.sampleRate > 0,
               hardwareFormat.sampleRate.isFinite else {
-            throw STTError("マイク入力が利用できない．接続や入力設定を確認する．")
+            throw JimakuError("マイク入力が利用できない．接続や入力設定を確認する．")
         }
 
         let tapFormat: AVAudioFormat
@@ -305,7 +305,7 @@ final class MicrophoneAudio: AudioInput {
         ) {
             tapFormat = standard
         } else {
-            throw STTError("マイクの音声形式を読み取れなかった．")
+            throw JimakuError("マイクの音声形式を読み取れなかった．")
         }
 
         let rate = tapFormat.sampleRate
@@ -340,7 +340,7 @@ final class MicrophoneAudio: AudioInput {
                     frames: frameCount, rate: rate
                 )
                 if !converted.isEmpty, case .dropped = continuation.yield(AudioPacket(samples: converted, missingSeconds: gap)) {
-                    continuation.finish(throwing: STTError("マイク音声の入力バッファが上限に達した．"))
+                    continuation.finish(throwing: JimakuError("マイク音声の入力バッファが上限に達した．"))
                 }
             } catch {
                 continuation.finish(throwing: error)
@@ -352,7 +352,7 @@ final class MicrophoneAudio: AudioInput {
         do {
             try engine.start()
         } catch {
-            throw STTError("マイク音声の取得開始に失敗した（\(error.localizedDescription)）．")
+            throw JimakuError("マイク音声の取得開始に失敗した（\(error.localizedDescription)）．")
         }
     }
 

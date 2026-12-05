@@ -1,5 +1,5 @@
 import Foundation
-import STTCore
+import JimakuCore
 
 actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechRecognizer {
     private struct Event: Decodable {
@@ -52,11 +52,11 @@ actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechR
 
     init(state: URL, models: URL, language: String, enableVad: Bool = true) throws {
         guard let workerURL = Self.resolveExecutable(state: state) else {
-            throw STTError("The whisper.cpp worker is missing. Run ./jimaku setup from the source directory.")
+            throw JimakuError("The whisper.cpp worker is missing. Run ./jimaku setup from the source directory.")
         }
         let modelURL = Self.defaultModelURL(in: models)
         guard FileManager.default.fileExists(atPath: modelURL.path) else {
-            throw STTError("Missing GGML model \(modelURL.lastPathComponent). Run ./jimaku setup from the source directory.")
+            throw JimakuError("Missing GGML model \(modelURL.lastPathComponent). Run ./jimaku setup from the source directory.")
         }
         var args = ["--model", modelURL.path, "--language", language]
         let vadURL = enableVad ? Self.defaultVadModelURL(in: models) : nil
@@ -82,7 +82,7 @@ actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechR
     func waitUntilReady() async throws {
         let event = try await readEvent()
         guard event.type == "ready" else {
-            throw STTError("whisper.cpp ワーカーの初期化応答が不正だった．")
+            throw JimakuError("whisper.cpp ワーカーの初期化応答が不正だった．")
         }
         if event.vad_loaded == false {
             useVad = false
@@ -189,7 +189,7 @@ actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechR
     private func readEvent() async throws -> Event {
         var reader = lines
         guard let line = try await reader.next() else {
-            throw STTError("whisper.cpp ワーカーのプロセスが終了した．")
+            throw JimakuError("whisper.cpp ワーカーのプロセスが終了した．")
         }
         lines = reader
         return try JSONDecoder().decode(Event.self, from: Data(line.utf8))
@@ -259,10 +259,10 @@ actor MLXTranslator {
         let model = models.appendingPathComponent("plamo")
         guard FileManager.default.isExecutableFile(atPath: executable.path),
               FileManager.default.fileExists(atPath: model.appendingPathComponent("config.json").path) else {
-            throw STTError("Run ./jimaku setup to prepare the PLaMo translation runtime.")
+            throw JimakuError("Run ./jimaku setup to prepare the PLaMo translation runtime.")
         }
         guard let worker = Bundle.main.url(forResource: "translate", withExtension: "py") else {
-            throw STTError("The translation worker is missing. Run ./jimaku setup to rebuild the app.")
+            throw JimakuError("The translation worker is missing. Run ./jimaku setup to rebuild the app.")
         }
         let requests = Pipe()
         let replies = Pipe()
@@ -284,7 +284,7 @@ actor MLXTranslator {
 
     func waitUntilReady() async throws {
         let reply = try await read()
-        guard reply.ready == true else { throw STTError("PLaMo を初期化できなかった．") }
+        guard reply.ready == true else { throw JimakuError("PLaMo を初期化できなかった．") }
     }
 
     func translate(
@@ -307,7 +307,7 @@ actor MLXTranslator {
             if let translation = reply.translation {
                 return translation
             }
-            throw STTError("PLaMo から訳文が返らなかった．")
+            throw JimakuError("PLaMo から訳文が返らなかった．")
         }
     }
 
@@ -320,11 +320,11 @@ actor MLXTranslator {
     private func read() async throws -> Reply {
         var reader = lines
         guard let line = try await reader.next() else {
-            throw STTError("PLaMo のプロセスが終了した．")
+            throw JimakuError("PLaMo のプロセスが終了した．")
         }
         lines = reader
         let reply = try JSONDecoder().decode(Reply.self, from: Data(line.utf8))
-        if let error = reply.error { throw STTError(error) }
+        if let error = reply.error { throw JimakuError(error) }
         return reply
     }
 

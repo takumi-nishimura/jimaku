@@ -294,7 +294,7 @@ case "${1:-}" in
             swift test --disable-sandbox --package-path "$script_dir" --scratch-path "$check_cache/swift"
         test_bin=$(swift build --disable-sandbox --package-path "$script_dir" --scratch-path "$check_cache/swift" --show-bin-path)
         python3 -B "$script_dir/Tests/session_runtime.py" "$test_bin/jimaku"
-        cmake -S "$script_dir/native/whisper_worker" -B "$check_cache/protocol" -DSTT_PROTOCOL_TESTS_ONLY=ON
+        cmake -S "$script_dir/native/whisper_worker" -B "$check_cache/protocol" -DJIMAKU_PROTOCOL_TESTS_ONLY=ON
         cmake --build "$check_cache/protocol" --parallel 4
         ctest --test-dir "$check_cache/protocol" --output-on-failure
         ;;

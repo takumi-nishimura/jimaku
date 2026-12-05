@@ -1,7 +1,7 @@
 import AVFoundation
 import Darwin
 import Foundation
-import STTCore
+import JimakuCore
 
 struct SessionMetadata: Codable {
     let schema: Int
@@ -96,7 +96,7 @@ final class SessionStorage {
             pcmFormat: AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!,
             frameCapacity: 8192
         ) : nil
-        guard !record || buffer != nil else { throw STTError("Cannot allocate the recording buffer.") }
+        guard !record || buffer != nil else { throw JimakuError("Cannot allocate the recording buffer.") }
         directory = try destination.create(startedAt: startedAt)
         let events = directory.appendingPathComponent("events.jsonl")
         let fd = open(events.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
@@ -161,7 +161,7 @@ final class SessionStorage {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         let result = try decoder.decode(SessionMetadata.self, from: Data(contentsOf: directory.appendingPathComponent("session.json")))
-        guard result.schema == 1 else { throw STTError("Unsupported session schema.") }
+        guard result.schema == 1 else { throw JimakuError("Unsupported session schema.") }
         return result
     }
 }

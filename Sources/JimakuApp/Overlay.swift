@@ -1,6 +1,6 @@
 import AppKit
 import Foundation
-import STTCore
+import JimakuCore
 
 @MainActor
 final class CaptionOverlay {

@@ -1,7 +1,7 @@
 import AppKit
 import Darwin
 import Foundation
-import STTCore
+import JimakuCore
 
 private struct LiveOptions {
     var source = "auto"
@@ -58,7 +58,7 @@ private struct LiveOptions {
                 }
             case "--from", "--to", "--file", "--engine":
                 guard index < args.count, !args[index].hasPrefix("--") else {
-                    throw STTError("\(option) の値を指定する．")
+                    throw JimakuError("\(option) の値を指定する．")
                 }
                 let value = args[index]
                 index += 1
@@ -69,20 +69,20 @@ private struct LiveOptions {
                     target = value == "off" ? nil : value
                 case "--engine":
                     guard value == "whispercpp" else {
-                        throw STTError("認識エンジンは whisper.cpp を使用する．")
+                        throw JimakuError("認識エンジンは whisper.cpp を使用する．")
                     }
                 default: file = URL(fileURLWithPath: value)
                 }
             default:
-                throw STTError("Unknown option \(option). See jimaku --help.")
+                throw JimakuError("Unknown option \(option). See jimaku --help.")
             }
         }
         if mic && file != nil {
-            throw STTError("--mic と --file は同時に指定できない．")
+            throw JimakuError("--mic と --file は同時に指定できない．")
         }
         let supported = ["en", "ja"]
         guard (source == "auto" || supported.contains(source)), target.map({ $0 == "auto" || supported.contains($0) }) ?? true else {
-            throw STTError("認識言語は auto・en・ja，翻訳先は auto・en・ja・off を指定する．")
+            throw JimakuError("認識言語は auto・en・ja，翻訳先は auto・en・ja・off を指定する．")
         }
         if source == "auto", !targetSpecified {
             target = "auto"
@@ -154,17 +154,17 @@ struct Jimaku {
             var options: LiveOptions
             if arguments.first == "reprocess" {
                 guard arguments.count >= 2, !arguments[1].hasPrefix("--") else {
-                    throw STTError("Specify the saved session directory.")
+                    throw JimakuError("Specify the saved session directory.")
                 }
                 let directory = URL(fileURLWithPath: arguments[1], isDirectory: true)
                 let metadata = try SessionStorage.metadata(in: directory)
                 let audio = directory.appendingPathComponent("audio.caf")
                 guard metadata.recording, FileManager.default.isReadableFile(atPath: audio.path),
                       FileManager.default.isReadableFile(atPath: directory.appendingPathComponent("end.json").path)
-                else { throw STTError("Reprocessing requires a closed session with a recording.") }
+                else { throw JimakuError("Reprocessing requires a closed session with a recording.") }
                 options = try LiveOptions(Array(arguments.dropFirst(2)), defaults: metadata)
                 guard !options.mic, options.file == nil, options.save == nil, !options.record, !options.checkAudio
-                else { throw STTError("Reprocessing uses the stored recording and its own output directory.") }
+                else { throw JimakuError("Reprocessing uses the stored recording and its own output directory.") }
                 let runs = directory.appendingPathComponent("reprocessed", isDirectory: true)
                 try FileManager.default.createDirectory(at: runs, withIntermediateDirectories: true,
                                                         attributes: [.posixPermissions: 0o700])
@@ -177,7 +177,7 @@ struct Jimaku {
             }
             guard (!options.record && !options.speakers) || options.save != nil,
                   !options.checkAudio || options.save == nil else {
-                throw STTError("--record and --speakers require --save, which cannot be used with --check-audio.")
+                throw JimakuError("--record and --speakers require --save, which cannot be used with --check-audio.")
             }
             let state = RuntimePaths.resolveStateDirectory()
             let application = options.headless ? nil : NSApplication.shared
@@ -316,16 +316,16 @@ private final class LiveSession {
         print("16 kHz PCM \(sampleCount) サンプル，ピーク \(level)")
         guard !interrupted else { return }
         if sampleCount == 0 {
-            throw STTError("認識に渡せる音声データが届かなかった．")
+            throw JimakuError("認識に渡せる音声データが届かなかった．")
         }
         if peak == 0 {
             let hint = options.mic
                 ? "無音だけを受信した．マイクの入力先とシステム設定のマイク許可を確認する．"
                 : "無音だけを受信した．音が再生中なら，起動元のシステムオーディオ収録許可を確認する．"
-            throw STTError(hint)
+            throw JimakuError(hint)
         }
         if !readyForRecognition {
-            throw STTError("信号は届いたが，認識に渡せる発話区間が得られなかった．")
+            throw JimakuError("信号は届いたが，認識に渡せる発話区間が得られなかった．")
         }
         print("認識に渡せる発話候補を検出した．")
     }
@@ -502,7 +502,7 @@ private final class LiveSession {
                     print(caption.translation ?? caption.source)
                 }
             case .failure(let message):
-                throw STTError(message)
+                throw JimakuError(message)
             }
         }
     }

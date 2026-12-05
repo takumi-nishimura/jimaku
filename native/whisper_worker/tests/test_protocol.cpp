@@ -12,31 +12,31 @@
 
 namespace {
 
-using stt_whisper::LiveMetadata;
-using stt_whisper::RequestHeader;
-using stt_whisper::RequestKind;
-using stt_whisper::VocabMetadata;
-using stt_whisper::build_chunk_done;
-using stt_whisper::build_decoder_policy_json;
-using stt_whisper::build_ready_event;
-using stt_whisper::build_segment_event;
-using stt_whisper::compute_draft_audio_ctx;
-using stt_whisper::json_escape;
-using stt_whisper::kHeaderSize;
-using stt_whisper::kLiveFlagBoundaryContext;
-using stt_whisper::kLiveFlagDraft;
-using stt_whisper::kLiveFlagUseVad;
-using stt_whisper::kLiveMetadataSize;
-using stt_whisper::kMaxPromptBytes;
-using stt_whisper::kMaxSamples;
-using stt_whisper::kVocabMetadataSize;
-using stt_whisper::midpoint_in_span_ms;
-using stt_whisper::parse_live_metadata;
-using stt_whisper::parse_request_header;
-using stt_whisper::parse_vocab_metadata;
-using stt_whisper::valid_language;
-using stt_whisper::validate_prompt_bytes;
-using stt_whisper::validate_sample_count;
+using jimaku_whisper::LiveMetadata;
+using jimaku_whisper::RequestHeader;
+using jimaku_whisper::RequestKind;
+using jimaku_whisper::VocabMetadata;
+using jimaku_whisper::build_chunk_done;
+using jimaku_whisper::build_decoder_policy_json;
+using jimaku_whisper::build_ready_event;
+using jimaku_whisper::build_segment_event;
+using jimaku_whisper::compute_draft_audio_ctx;
+using jimaku_whisper::json_escape;
+using jimaku_whisper::kHeaderSize;
+using jimaku_whisper::kLiveFlagBoundaryContext;
+using jimaku_whisper::kLiveFlagDraft;
+using jimaku_whisper::kLiveFlagUseVad;
+using jimaku_whisper::kLiveMetadataSize;
+using jimaku_whisper::kMaxPromptBytes;
+using jimaku_whisper::kMaxSamples;
+using jimaku_whisper::kVocabMetadataSize;
+using jimaku_whisper::midpoint_in_span_ms;
+using jimaku_whisper::parse_live_metadata;
+using jimaku_whisper::parse_request_header;
+using jimaku_whisper::parse_vocab_metadata;
+using jimaku_whisper::valid_language;
+using jimaku_whisper::validate_prompt_bytes;
+using jimaku_whisper::validate_sample_count;
 
 int failures = 0;
 

@@ -18,16 +18,16 @@
 
 namespace {
 
-using stt_whisper::LiveMetadata;
-using stt_whisper::RequestHeader;
-using stt_whisper::RequestKind;
-using stt_whisper::VocabMetadata;
-using stt_whisper::kHeaderSize;
-using stt_whisper::kLiveMetadataSize;
-using stt_whisper::kMaxPromptBytes;
-using stt_whisper::kMaxSamples;
-using stt_whisper::kVocabMetadataSize;
-using stt_whisper::kVocabularyTokenCap;
+using jimaku_whisper::LiveMetadata;
+using jimaku_whisper::RequestHeader;
+using jimaku_whisper::RequestKind;
+using jimaku_whisper::VocabMetadata;
+using jimaku_whisper::kHeaderSize;
+using jimaku_whisper::kLiveMetadataSize;
+using jimaku_whisper::kMaxPromptBytes;
+using jimaku_whisper::kMaxSamples;
+using jimaku_whisper::kVocabMetadataSize;
+using jimaku_whisper::kVocabularyTokenCap;
 
 struct WhisperResources {
     whisper_context* ctx = nullptr;
@@ -175,7 +175,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (!stt_whisper::valid_language(language)) {
+    if (!jimaku_whisper::valid_language(language)) {
         std::fprintf(stderr, "--language must be ja, en, or auto\n");
         return 2;
     }
@@ -209,8 +209,8 @@ int main(int argc, char** argv) {
     }
 
     const std::string policy_json =
-        stt_whisper::build_decoder_policy_json(language, flash_attn, vad_loaded);
-    emit_event(stt_whisper::build_ready_event(use_gpu, vad_loaded, policy_json));
+        jimaku_whisper::build_decoder_policy_json(language, flash_attn, vad_loaded);
+    emit_event(jimaku_whisper::build_ready_event(use_gpu, vad_loaded, policy_json));
 
     std::vector<uint8_t> header_buf(kHeaderSize);
     std::vector<float> pcm(kMaxSamples);
@@ -227,14 +227,14 @@ int main(int argc, char** argv) {
         }
 
         RequestHeader req;
-        if (!stt_whisper::parse_request_header(header_buf.data(), req)) {
+        if (!jimaku_whisper::parse_request_header(header_buf.data(), req)) {
             std::fprintf(stderr, "bad request magic\n");
             return 4;
         }
         if (req.is_finish()) {
             break;  // graceful finish sentinel
         }
-        if (!stt_whisper::validate_sample_count(req.sample_count)) {
+        if (!jimaku_whisper::validate_sample_count(req.sample_count)) {
             std::fprintf(stderr, "sample_count %u exceeds cap %u\n", req.sample_count, kMaxSamples);
             return 5;
         }
@@ -250,7 +250,7 @@ int main(int argc, char** argv) {
                 return 4;
             }
             VocabMetadata vocab_meta;
-            if (!stt_whisper::parse_vocab_metadata(meta_buf, vocab_meta)) {
+            if (!jimaku_whisper::parse_vocab_metadata(meta_buf, vocab_meta)) {
                 std::fprintf(stderr, "OPAT prompt length %u exceeds cap %u\n",
                              vocab_meta.prompt_len, kMaxPromptBytes);
                 return 4;
@@ -258,7 +258,7 @@ int main(int argc, char** argv) {
             vocabulary_revision = vocab_meta.revision;
             prompt.resize(vocab_meta.prompt_len);
             if (!read_exact(prompt.data(), vocab_meta.prompt_len) ||
-                !stt_whisper::validate_prompt_bytes(prompt)) {
+                !jimaku_whisper::validate_prompt_bytes(prompt)) {
                 std::fprintf(stderr, "invalid or truncated OPAT prompt\n");
                 return 4;
             }
@@ -268,14 +268,14 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "truncated OPAL metadata\n");
                 return 4;
             }
-            if (!stt_whisper::parse_live_metadata(meta_buf, live_meta)) {
+            if (!jimaku_whisper::parse_live_metadata(meta_buf, live_meta)) {
                 std::fprintf(stderr, "OPAL prompt length %u exceeds cap %u\n",
                              live_meta.prompt_len, kMaxPromptBytes);
                 return 4;
             }
             prompt.resize(live_meta.prompt_len);
             if (!read_exact(prompt.data(), live_meta.prompt_len) ||
-                !stt_whisper::validate_prompt_bytes(prompt)) {
+                !jimaku_whisper::validate_prompt_bytes(prompt)) {
                 std::fprintf(stderr, "invalid or truncated OPAL prompt\n");
                 return 4;
             }
@@ -290,7 +290,7 @@ int main(int argc, char** argv) {
         whisper_full_params params = make_base_params(language);
         if (req.kind == RequestKind::Opal) {
             const double duration_s =
-                static_cast<double>(req.sample_count) / static_cast<double>(stt_whisper::kSampleRate);
+                static_cast<double>(req.sample_count) / static_cast<double>(jimaku_whisper::kSampleRate);
             params.suppress_nst = true;
             if (live_meta.is_draft()) {
                 params.greedy.best_of = 1;
@@ -299,7 +299,7 @@ int main(int argc, char** argv) {
                 // Keep full trained encoder context (0) by default: truncated audio_ctx on
                 // large-v3-turbo can trigger phrase repetition loops at the audio tail.
                 params.audio_ctx = live_meta.audio_ctx_hint > 0
-                    ? stt_whisper::compute_draft_audio_ctx(req.sample_count, live_meta.audio_ctx_hint)
+                    ? jimaku_whisper::compute_draft_audio_ctx(req.sample_count, live_meta.audio_ctx_hint)
                     : 0;
                 params.max_tokens = std::clamp(static_cast<int>(duration_s * 12.0) + 16, 24, 224);
                 params.no_timestamps = false;
@@ -411,7 +411,7 @@ int main(int argc, char** argv) {
                         if (td.id >= eot_token) {
                             continue;
                         }
-                        if (stt_whisper::midpoint_in_span_ms(
+                        if (jimaku_whisper::midpoint_in_span_ms(
                                 td.t0, td.t1, live_meta.span_start_ms, live_meta.span_end_ms)) {
                             const char* tok_text = accessor.token_text(i, t);
                             if (tok_text) {
@@ -433,7 +433,7 @@ int main(int argc, char** argv) {
                     seg_t1 = std::max(kept_t0, kept_t1);
                 } else {
                     // Fallback to segment midpoint when token timestamps are not active or not populated.
-                    if (!stt_whisper::midpoint_in_span_ms(
+                    if (!jimaku_whisper::midpoint_in_span_ms(
                             seg_t0, seg_t1, live_meta.span_start_ms, live_meta.span_end_ms)) {
                         continue;
                     }
@@ -451,7 +451,7 @@ int main(int argc, char** argv) {
                 avg_logprob = n_tokens > 0 ? sum / static_cast<double>(n_tokens) : 0.0;
             }
 
-            emit_event(stt_whisper::build_segment_event(
+            emit_event(jimaku_whisper::build_segment_event(
                 req.job_id,
                 req.epoch,
                 static_cast<double>(seg_t0) / 100.0,
@@ -472,7 +472,7 @@ int main(int argc, char** argv) {
                 : whisper_full_lang_id(res.ctx);
             detected = whisper_lang_str(lang_id);
         }
-        emit_event(stt_whisper::build_chunk_done(req.job_id, emitted_segments, detected ? detected : ""));
+        emit_event(jimaku_whisper::build_chunk_done(req.job_id, emitted_segments, detected ? detected : ""));
     }
 
     return 0;
