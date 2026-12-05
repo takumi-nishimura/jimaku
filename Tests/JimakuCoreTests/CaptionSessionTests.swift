@@ -711,6 +711,9 @@ private actor FirstDraftGatedRecognizer: SpeechRecognizer {
     func waitUntilSecondDraft() async {
         if secondDraftStarted { return }
         await withCheckedContinuation { secondDraftWaiter = $0 }
+    }
+}
+
 private actor ResettableBilingualRecognizer: LanguageDetectingSpeechRecognizer, LanguageDetectionResetting {
     private(set) var resetCount = 0
 
