@@ -265,7 +265,7 @@ actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechR
     }
 }
 
-struct MLXCaptionTranslator: StreamingCaptionTranslator {
+struct MLXCaptionTranslator: StreamingCaptionTranslator, CooperativelyCancellableCaptionTranslator {
     let worker: MLXTranslator
     let sourceLanguage: CaptionLanguage
     let targetLanguage: CaptionLanguage
@@ -285,6 +285,7 @@ struct MLXCaptionTranslator: StreamingCaptionTranslator {
 
 actor MLXTranslator {
     private struct Request: Encodable {
+        let requestId: Int
         let source: String
         let context: String
         let sourceLanguage: CaptionLanguage
@@ -292,16 +293,24 @@ actor MLXTranslator {
         let stream: Bool
     }
 
+    private struct CancellationRequest: Encodable {
+        let cancel = true
+        let requestId: Int
+    }
+
     private struct Reply: Decodable {
         let ready: Bool?
+        let requestId: Int?
         let partial: String?
         let translation: String?
+        let cancelled: Bool?
         let error: String?
     }
 
     private let process: Process
     private let input: FileHandle
     private var lines: AsyncLineSequence<FileHandle.AsyncBytes>.AsyncIterator
+    private var nextRequestID = 1
 
     init(state: URL, models: URL) throws {
         let executable = state.appendingPathComponent("python/bin/python")
@@ -343,12 +352,41 @@ actor MLXTranslator {
         to targetLanguage: CaptionLanguage,
         onPartial: (@Sendable (String) async -> Void)? = nil
     ) async throws -> String {
-        try writeRequest(Request(
+        let requestID = nextRequestID
+        nextRequestID += 1
+        return try await withTaskCancellationHandler {
+            try await performTranslation(
+                requestID,
+                text: text,
+                context: context,
+                from: sourceLanguage,
+                to: targetLanguage,
+                onPartial: onPartial
+            )
+        } onCancel: {
+            Task { await self.cancelRequest(requestID) }
+        }
+    }
+
+    private func performTranslation(
+        _ requestID: Int,
+        text: String,
+        context: String,
+        from sourceLanguage: CaptionLanguage,
+        to targetLanguage: CaptionLanguage,
+        onPartial: (@Sendable (String) async -> Void)?
+    ) async throws -> String {
+        try writeMessage(Request(
+            requestId: requestID,
             source: text, context: context, sourceLanguage: sourceLanguage,
             targetLanguage: targetLanguage, stream: onPartial != nil
         ))
         while true {
             let reply = try await read()
+            guard reply.requestId == requestID else { continue }
+            if reply.cancelled == true {
+                throw CancellationError()
+            }
             if let partial = reply.partial {
                 await onPartial?(partial)
                 continue
@@ -360,8 +398,12 @@ actor MLXTranslator {
         }
     }
 
-    private func writeRequest(_ request: Request) throws {
-        var body = try JSONEncoder().encode(request)
+    private func cancelRequest(_ requestID: Int) {
+        try? writeMessage(CancellationRequest(requestId: requestID))
+    }
+
+    private func writeMessage(_ message: some Encodable) throws {
+        var body = try JSONEncoder().encode(message)
         body.append(10)
         try input.write(contentsOf: body)
     }

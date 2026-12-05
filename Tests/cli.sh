@@ -36,6 +36,7 @@ expect "$forwarded" --file "$file" --check-audio
 expect "$(printf 'launched\n<--mic>')" --mic
 expect "$(printf 'launched\n<--mic>')" live --mic
 expect "$(printf 'launched\n<--draft-model>\n<base>')" --draft-model base
+expect "$(printf 'launched\n<--translate-final-only>')" --translate-final-only
 "$cli" --help | grep -Fqx 'Live captions and two-way English–Japanese translation for macOS'
 "$cli" --help | grep -Fq -- '[--draft-model MODEL]'
 

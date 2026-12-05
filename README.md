@@ -34,6 +34,7 @@ jimaku --mic --from ja --to en      # Japanese to English from the microphone
 jimaku --from ja --to en            # Japanese to English from system audio
 jimaku --to off                     # Source-language captions
 jimaku --file speech.wav --headless --json --timing
+jimaku --translate-final-only       # Translate only finalized captions to reduce power use
 ```
 
 - 初回はシステム設定で起動元の「システムオーディオ録音のみ」（`--mic` は「マイク」）を許可する．
@@ -41,6 +42,7 @@ jimaku --file speech.wav --headless --json --timing
 - 字幕が出ない場合は `jimaku --check-audio`（マイクは `jimaku --mic --check-audio`）で最大 5 秒の入力診断を行える．
 - `--headless` は確定した字幕を標準出力に出し，省電力のためドラフト ASR を無効化する．`--json` 併用時も既定では確定結果だけを出力する．途中更新が必要な場合は `--drafts` で有効化でき，字幕表示時は `--no-drafts` で無効化できる．
 - `--timing` で認識・翻訳の所要時間（ms）を標準エラーに出力する．
+- 暫定翻訳は電力消費を抑えるため，前回開始から 0.8 秒未満の更新を間引き，12 文字以上の変化または句読点区切りがある場合だけ再実行する．新しい暫定本文へ切り替えるときは実行中の古い翻訳をキャンセルする．`--translate-final-only` を指定すると確定字幕だけを翻訳する．
 
 ### 文字起こしと録音の保存
 

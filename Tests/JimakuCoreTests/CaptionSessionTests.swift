@@ -7,6 +7,14 @@ final class CaptionSessionTests: XCTestCase {
         Array(repeating: amplitude, count: Int(seconds * Double(AudioWindows.sampleRate)))
     }
 
+    private func immediateTranslationSettings() -> CaptionTranslationSettings {
+        CaptionTranslationSettings(
+            draftThrottleInterval: 0,
+            draftMinimumCharacterDelta: 0,
+            partialPublishInterval: 0
+        )
+    }
+
     func testSilenceDoesNotScheduleInference() {
         var windows = AudioWindows()
         XCTAssertTrue(windows.append(audio(4, amplitude: 0)).isEmpty)
@@ -199,7 +207,11 @@ final class CaptionSessionTests: XCTestCase {
     func testFinalReplacesDraftAndFreedTranslationCannotReturnAnOldRevision() async {
         let recognizer = ScriptedRecognizer()
         let translator = DelayedTranslator()
-        let session = CaptionSession(recognizer: recognizer, translator: translator)
+        let session = CaptionSession(
+            recognizer: recognizer,
+            translator: translator,
+            translationSettings: immediateTranslationSettings()
+        )
         var events = session.events.makeAsyncIterator()
 
         await session.append(audio(1.64))
@@ -230,7 +242,11 @@ final class CaptionSessionTests: XCTestCase {
             finalText: "First draft complete."
         )
         let translator = GatedDraftTranslator()
-        let session = CaptionSession(recognizer: recognizer, translator: translator)
+        let session = CaptionSession(
+            recognizer: recognizer,
+            translator: translator,
+            translationSettings: immediateTranslationSettings()
+        )
         var events = session.events.makeAsyncIterator()
 
         await session.append(audio(0.6))
@@ -286,7 +302,11 @@ final class CaptionSessionTests: XCTestCase {
     func testStreamingTranslatorEmitsPartialsBeforeFinal() async {
         let recognizer = ScriptedRecognizer()
         let translator = MockStreamingTranslator()
-        let session = CaptionSession(recognizer: recognizer, translator: translator)
+        let session = CaptionSession(
+            recognizer: recognizer,
+            translator: translator,
+            translationSettings: immediateTranslationSettings()
+        )
         var events = session.events.makeAsyncIterator()
 
         await session.append(audio(0.6))
@@ -355,7 +375,8 @@ final class CaptionSessionTests: XCTestCase {
         let session = CaptionSession(
             recognizer: ScriptedRecognizer(),
             translator: MockStreamingTranslator(),
-            emitTranslationPartials: false
+            emitTranslationPartials: false,
+            translationSettings: immediateTranslationSettings()
         )
         await session.append(audio(1.2) + audio(0.8, amplitude: 0))
         await session.finish()
@@ -372,7 +393,11 @@ final class CaptionSessionTests: XCTestCase {
     func testStreamingDraftPartialsIgnoredAfterFinalClosesBlock() async {
         let recognizer = ScriptedRecognizer()
         let translator = GatedStreamingTranslator()
-        let session = CaptionSession(recognizer: recognizer, translator: translator)
+        let session = CaptionSession(
+            recognizer: recognizer,
+            translator: translator,
+            translationSettings: immediateTranslationSettings()
+        )
         var events = session.events.makeAsyncIterator()
 
         await session.append(audio(0.6))
@@ -441,6 +466,7 @@ final class CaptionSessionTests: XCTestCase {
         let session = CaptionSession(
             recognizer: recognizer,
             translator: translator,
+            translationSettings: immediateTranslationSettings(),
             onTiming: { timing in
                 recorder.record(timing)
             }
@@ -469,7 +495,11 @@ final class CaptionSessionTests: XCTestCase {
         let draft = "The bank was"
         let recognizer = BlockTextRecognizer(finals: finals, draft: draft)
         let translator = ImmediateTranslator()
-        let session = CaptionSession(recognizer: recognizer, translator: translator)
+        let session = CaptionSession(
+            recognizer: recognizer,
+            translator: translator,
+            translationSettings: immediateTranslationSettings()
+        )
         var events = session.events.makeAsyncIterator()
 
         let utterance = audio(0.6) + audio(0.8, amplitude: 0)
@@ -510,7 +540,11 @@ final class CaptionSessionTests: XCTestCase {
         let second = (0..<26).map { "recent\($0)" }.joined(separator: " ")
         let recognizer = BlockTextRecognizer(finals: [first, second, "We should check the proof."])
         let translator = ImmediateTranslator()
-        let session = CaptionSession(recognizer: recognizer, translator: translator)
+        let session = CaptionSession(
+            recognizer: recognizer,
+            translator: translator,
+            translationSettings: immediateTranslationSettings()
+        )
 
         let utterance = audio(0.6) + audio(0.8, amplitude: 0)
         await session.append(utterance + utterance + utterance)
@@ -524,7 +558,11 @@ final class CaptionSessionTests: XCTestCase {
     func testTranslationContextResetsAfterLongSilence() async {
         let recognizer = BlockTextRecognizer(finals: ["Check the coolant.", "The show is starting.", "Take a seat."])
         let translator = ImmediateTranslator()
-        let session = CaptionSession(recognizer: recognizer, translator: translator)
+        let session = CaptionSession(
+            recognizer: recognizer,
+            translator: translator,
+            translationSettings: immediateTranslationSettings()
+        )
 
         let utterance = audio(0.6) + audio(0.8, amplitude: 0)
         await session.append(utterance + audio(14, amplitude: 0) + utterance + utterance)
@@ -541,7 +579,8 @@ final class CaptionSessionTests: XCTestCase {
         let toEnglish = ImmediateTranslator()
         let session = CaptionSession(
             detecting: recognizer,
-            translators: [.english: toJapanese, .japanese: toEnglish]
+            translators: [.english: toJapanese, .japanese: toEnglish],
+            translationSettings: immediateTranslationSettings()
         )
 
         let utterance = audio(0.6) + audio(0.8, amplitude: 0)
@@ -653,6 +692,247 @@ final class CaptionSessionTests: XCTestCase {
         XCTAssertEqual(finalCaption?.stage, .final)
         XCTAssertLessThan(partial1?.revision ?? 0, partial2?.revision ?? 0)
         XCTAssertLessThan(partial2?.revision ?? 0, draftDone?.revision ?? 0)
+    }
+
+    func testNewerDraftCancelsRunningCooperativeDraftTranslation() async {
+        let finalText = "First draft complete."
+        let recognizer = SequenceRecognizer(
+            drafts: ["First draft.", "First draft continues."],
+            finalText: finalText
+        )
+        let translator = CancellationAwareTranslator()
+        let session = CaptionSession(
+            recognizer: recognizer,
+            translator: translator,
+            translationSettings: immediateTranslationSettings()
+        )
+        var events = session.events.makeAsyncIterator()
+
+        await session.append(audio(0.6))
+        let draft1 = caption(await events.next())
+        XCTAssertEqual(draft1?.source, "First draft.")
+        await translator.waitUntilStarted("First draft.")
+
+        await session.append(audio(0.6))
+        let draft2 = caption(await events.next())
+        XCTAssertEqual(draft2?.source, "First draft continues.")
+        await translator.waitUntilCancelled("First draft.")
+        await translator.waitUntilStarted("First draft continues.")
+
+        await translator.release("First draft continues.", translation: "最新の暫定訳")
+        let translated = caption(await events.next())
+        XCTAssertEqual(translated?.stage, .draft)
+        XCTAssertEqual(translated?.source, "First draft continues.")
+        XCTAssertEqual(translated?.translation, "最新の暫定訳")
+
+        await session.append(audio(0.2))
+        await session.finish()
+        let finalCaption = caption(await events.next())
+        XCTAssertEqual(finalCaption?.stage, .final)
+        await translator.waitUntilStarted(finalText)
+        await translator.release(finalText, translation: "確定訳")
+        let finalTranslated = caption(await events.next())
+        XCTAssertEqual(finalTranslated?.stage, .final)
+        XCTAssertEqual(finalTranslated?.translation, "確定訳")
+        let end = await events.next()
+        XCTAssertNil(end)
+        let cancelledSources = await translator.cancelled
+        XCTAssertEqual(cancelledSources, ["First draft."])
+    }
+
+    func testFinalClosingBlockCancelsRunningCooperativeDraftTranslation() async {
+        let recognizer = ScriptedRecognizer()
+        let translator = CancellationAwareTranslator()
+        let session = CaptionSession(
+            recognizer: recognizer,
+            translator: translator,
+            translationSettings: immediateTranslationSettings()
+        )
+
+        await session.append(audio(0.6))
+        await translator.waitUntilStarted("This is the draft.")
+        await session.append(audio(0.6) + audio(0.8, amplitude: 0))
+        await translator.waitUntilCancelled("This is the draft.")
+        await translator.waitUntilStarted("This is the corrected text.")
+        await translator.release("This is the corrected text.", translation: "確定訳")
+        await session.finish()
+
+        var finalTranslation: String?
+        for await event in session.events {
+            guard let caption = caption(event), caption.stage == .final else { continue }
+            if let translation = caption.translation {
+                finalTranslation = translation
+            }
+        }
+        let cancelledSources = await translator.cancelled
+        XCTAssertEqual(cancelledSources, ["This is the draft."])
+        XCTAssertEqual(finalTranslation, "確定訳")
+    }
+
+    func testFinalOnlyTranslationSkipsDraftRequests() async {
+        let finalText = "Final sentence."
+        let recognizer = SequenceRecognizer(drafts: ["Draft text"], finalText: finalText)
+        let translator = ImmediateTranslator()
+        let session = CaptionSession(
+            recognizer: recognizer,
+            translator: translator,
+            translationSettings: CaptionTranslationSettings(
+                translateDrafts: false,
+                draftThrottleInterval: 0,
+                draftMinimumCharacterDelta: 0,
+                partialPublishInterval: 0
+            )
+        )
+
+        await session.append(audio(0.6))
+        await session.append(audio(0.2))
+        await session.finish()
+        var draftHadTranslation = false
+        var finalTranslation: String?
+        for await event in session.events {
+            guard let caption = caption(event) else { continue }
+            if caption.stage == .draft, caption.translation != nil {
+                draftHadTranslation = true
+            }
+            if caption.stage == .final, let translation = caption.translation {
+                finalTranslation = translation
+            }
+        }
+
+        let calls = await translator.calls
+        XCTAssertEqual(calls.map(\.source), [finalText])
+        XCTAssertFalse(draftHadTranslation)
+        XCTAssertEqual(finalTranslation, "訳: \(finalText)")
+    }
+
+    func testDraftTranslationThrottleDefersMeaningfulReplacement() async {
+        let first = "First draft text"
+        let second = "First draft texts are longer"
+        let recognizer = SequenceRecognizer(drafts: [first, second], finalText: "Final text.")
+        let translator = ImmediateTranslator()
+        let session = CaptionSession(
+            recognizer: recognizer,
+            translator: translator,
+            translationSettings: CaptionTranslationSettings(
+                draftThrottleInterval: 0.15,
+                draftMinimumCharacterDelta: 1,
+                partialPublishInterval: 0
+            )
+        )
+        var events = session.events.makeAsyncIterator()
+
+        await session.append(audio(0.6))
+        let draft1 = caption(await events.next())
+        XCTAssertEqual(draft1?.source, first)
+        let translated1 = caption(await events.next())
+        XCTAssertEqual(translated1?.translation, "訳: \(first)")
+        let firstTranslationAt = ContinuousClock.now
+
+        await session.append(audio(0.6))
+        let draft2 = caption(await events.next())
+        XCTAssertEqual(draft2?.source, second)
+        let translated2 = caption(await events.next())
+        XCTAssertEqual(translated2?.translation, "訳: \(second)")
+        let elapsed = firstTranslationAt.duration(to: .now)
+        let elapsedSeconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) * 1e-18
+        XCTAssertGreaterThanOrEqual(elapsedSeconds, 0.1)
+
+        await session.finish()
+        while await events.next() != nil {}
+        let calls = await translator.calls
+        XCTAssertEqual(Array(calls.map(\.source).prefix(2)), [first, second])
+    }
+
+    func testDraftThrottleDoesNotCarryAcrossBlocks() async {
+        let recognizer = BlockDraftRecognizer()
+        let translator = ImmediateTranslator()
+        let session = CaptionSession(
+            recognizer: recognizer,
+            translator: translator,
+            translationSettings: CaptionTranslationSettings(
+                draftThrottleInterval: 60,
+                draftMinimumCharacterDelta: 100,
+                partialPublishInterval: 0
+            )
+        )
+
+        var events = session.events.makeAsyncIterator()
+        await session.append(audio(0.6))
+        let firstDraft = caption(await events.next())
+        XCTAssertEqual(firstDraft?.source, "First block draft")
+
+        await session.append(audio(0.6) + audio(0.8, amplitude: 0))
+        await session.append(audio(0.6))
+        var sawSecondDraft = false
+        while !sawSecondDraft {
+            let next = caption(await events.next())
+            sawSecondDraft = next?.stage == .draft && next?.source == "Second block draft"
+        }
+        await session.finish()
+        while await events.next() != nil {}
+
+        let calls = await translator.calls
+        let sources = calls.map(\.source)
+        XCTAssertTrue(sources.contains("First block draft"), "\(sources)")
+        XCTAssertTrue(sources.contains("Second block draft"), "\(sources)")
+    }
+
+    func testSmallDraftChangeDoesNotStartReplacementTranslation() async {
+        let first = "First draft text"
+        let second = "First draft texts"
+        let finalText = "Final text."
+        let recognizer = SequenceRecognizer(drafts: [first, second], finalText: finalText)
+        let translator = ImmediateTranslator()
+        let session = CaptionSession(
+            recognizer: recognizer,
+            translator: translator,
+            translationSettings: CaptionTranslationSettings(
+                draftThrottleInterval: 0,
+                draftMinimumCharacterDelta: 12,
+                partialPublishInterval: 0
+            )
+        )
+        var events = session.events.makeAsyncIterator()
+
+        await session.append(audio(0.6))
+        let firstCaption = caption(await events.next())
+        XCTAssertEqual(firstCaption?.source, first)
+        let firstTranslation = caption(await events.next())
+        XCTAssertEqual(firstTranslation?.translation, "訳: \(first)")
+        await session.append(audio(0.6))
+        let secondCaption = caption(await events.next())
+        XCTAssertEqual(secondCaption?.source, second)
+
+        await session.append(audio(0.2))
+        await session.finish()
+        while await events.next() != nil {}
+        let calls = await translator.calls
+        XCTAssertEqual(calls.map(\.source), [first, finalText])
+    }
+
+    func testTranslationPartialsAreLimitedToPublishInterval() async {
+        let session = CaptionSession(
+            recognizer: ScriptedRecognizer(),
+            translator: MockStreamingTranslator(),
+            translationSettings: CaptionTranslationSettings(
+                draftThrottleInterval: 0,
+                draftMinimumCharacterDelta: 0,
+                partialPublishInterval: 0.12
+            )
+        )
+        var events = session.events.makeAsyncIterator()
+
+        await session.append(audio(0.6))
+        let draft = caption(await events.next())
+        XCTAssertEqual(draft?.stage, .draft)
+        let partial = caption(await events.next())
+        XCTAssertEqual(partial?.translation, "暫定")
+        let completed = caption(await events.next())
+        XCTAssertEqual(completed?.stage, .draft)
+        XCTAssertEqual(completed?.translation, "暫定訳です")
+
+        await session.finish()
+        while await events.next() != nil {}
     }
 
     private func caption(_ event: CaptionEvent?) -> Caption? {
@@ -808,6 +1088,15 @@ private actor RecordingContextualRecognizer: ContextualSpeechRecognizer {
     }
 }
 
+private struct BlockDraftRecognizer: SpeechRecognizer {
+    func recognize(_ window: AudioWindow) async throws -> String {
+        if window.stage == .draft {
+            return window.block == 1 ? "First block draft" : "Second block draft"
+        }
+        return "Final block \(window.block)."
+    }
+}
+
 private actor SequenceRecognizer: SpeechRecognizer {
     private var drafts: [String]
     private let finalText: String
@@ -924,6 +1213,57 @@ private actor MockStreamingTranslator: StreamingCaptionTranslator {
         }
         await onPartial("確定")
         return "確定訳です"
+    }
+}
+
+private actor CancellationAwareTranslator: CooperativelyCancellableCaptionTranslator {
+    private(set) var started: [String] = []
+    private(set) var cancelled: [String] = []
+    private var released: [String: String] = [:]
+    private var startWaiters: [String: CheckedContinuation<Void, Never>] = [:]
+    private var cancellationWaiters: [String: CheckedContinuation<Void, Never>] = [:]
+
+    func translate(_ text: String, context: String) async throws -> String {
+        started.append(text)
+        startWaiters.removeValue(forKey: text)?.resume()
+        while true {
+            if Task.isCancelled {
+                cancelled.append(text)
+                cancellationWaiters.removeValue(forKey: text)?.resume()
+                throw CancellationError()
+            }
+            if let translation = released.removeValue(forKey: text) {
+                return translation
+            }
+            do {
+                try await Task.sleep(for: .milliseconds(1))
+            } catch {
+                if Task.isCancelled {
+                    cancelled.append(text)
+                    cancellationWaiters.removeValue(forKey: text)?.resume()
+                    throw CancellationError()
+                }
+                throw error
+            }
+        }
+    }
+
+    func release(_ text: String, translation: String) {
+        released[text] = translation
+    }
+
+    func waitUntilStarted(_ text: String) async {
+        if started.contains(text) { return }
+        await withCheckedContinuation { continuation in
+            startWaiters[text] = continuation
+        }
+    }
+
+    func waitUntilCancelled(_ text: String) async {
+        if cancelled.contains(text) { return }
+        await withCheckedContinuation { continuation in
+            cancellationWaiters[text] = continuation
+        }
     }
 }
 
