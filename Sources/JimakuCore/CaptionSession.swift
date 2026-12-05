@@ -4,6 +4,9 @@ public protocol SpeechRecognizer: Sendable {
     func recognize(_ window: AudioWindow) async throws -> String
 }
 
+/// Marks recognizers whose draft and final decode paths are equivalent for an identical window.
+public protocol DraftRecognitionReusable: SpeechRecognizer {}
+
 public enum CaptionLanguage: String, Codable, Sendable {
     case english = "en"
     case japanese = "ja"
@@ -21,6 +24,10 @@ public struct DetectedSpeech: Sendable {
 
 public protocol LanguageDetectingSpeechRecognizer: SpeechRecognizer {
     func recognizeWithLanguage(_ window: AudioWindow) async throws -> DetectedSpeech
+}
+
+public protocol LanguageDetectionResetting: Sendable {
+    func resetLanguageDetection() async
 }
 
 public protocol ContextualSpeechRecognizer: SpeechRecognizer {
@@ -47,13 +54,6 @@ public enum CaptionTextFilter {
         pattern: #"(?:\[[^\]]*(?:music|applause|laughter|silence|blank_audio|inaudible|音楽|拍手|笑|無音)[^\]]*\]|\([^)]*(?:music|applause|laughter|silence|音楽|拍手|笑|無音)[^)]*\)|（[^）]*(?:音楽|拍手|笑|無音)[^）]*）|[♪♫♬]+)"#,
         options: [.caseInsensitive]
     )
-
-    public static func isUnlikelyOutro(_ text: String, averageLogProbability: Double?) -> Bool {
-        // Use the worker's decoder log-probability threshold as a conservative cutoff.
-        guard let averageLogProbability, averageLogProbability < -1.0 else { return false }
-        let phrase = text.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
-        return phrase == "ご視聴ありがとうございます"
-    }
 
     public static func clean(_ raw: String) -> String {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -169,6 +169,27 @@ public protocol StreamingCaptionTranslator: CaptionTranslator {
     ) async throws -> String
 }
 
+public protocol CooperativelyCancellableCaptionTranslator: CaptionTranslator {}
+
+public struct CaptionTranslationSettings: Sendable {
+    public var translateDrafts: Bool
+    public var draftThrottleInterval: TimeInterval
+    public var draftMinimumCharacterDelta: Int
+    public var partialPublishInterval: TimeInterval
+
+    public init(
+        translateDrafts: Bool = true,
+        draftThrottleInterval: TimeInterval = 0.8,
+        draftMinimumCharacterDelta: Int = 12,
+        partialPublishInterval: TimeInterval = 0.12
+    ) {
+        self.translateDrafts = translateDrafts
+        self.draftThrottleInterval = draftThrottleInterval
+        self.draftMinimumCharacterDelta = draftMinimumCharacterDelta
+        self.partialPublishInterval = partialPublishInterval
+    }
+}
+
 public struct CaptionTiming: Sendable, Equatable {
     public enum Kind: String, Sendable, Equatable {
         case recognition
@@ -268,6 +289,7 @@ public actor CaptionSession {
     public nonisolated let events: AsyncStream<CaptionEvent>
 
     private static let maximumPendingFinals = 6
+    private static let languageRedetectionGap: Double = 12
 
     private struct Translation: Sendable {
         var caption: Caption
@@ -313,11 +335,13 @@ public actor CaptionSession {
     private let languageRecognizer: (any LanguageDetectingSpeechRecognizer)?
     private let translators: [CaptionLanguage: any CaptionTranslator]
     private let emitTranslationPartials: Bool
+    private let translationSettings: CaptionTranslationSettings
     private let onTiming: (@Sendable (CaptionTiming) -> Void)?
-    private var windows = AudioWindows()
+    private var windows: AudioWindows
     private var draft: AudioWindow?
     private var finals: [AudioWindow] = []
     private var translationDraft: Translation?
+    private var translationDraftReadyAt: ContinuousClock.Instant?
     private var translationFinals: [Translation] = []
     private var recognizing = false
     private var translating = false
@@ -337,8 +361,22 @@ public actor CaptionSession {
     private var activeTranslationID = 0
     private var activeTranslationEmittedPartial = false
     private var activeTranslationLastPartial: String?
+    private var activeTranslationTask: Task<Void, Never>?
+    private var activeTranslationWasCancelled = false
+    private var activeTranslationIsDraft = false
+    private var activeTranslationIsCooperativelyCancellable = false
+    private var activeTranslationSource: String?
+    private var activeTranslationSourceLanguage: CaptionLanguage?
+    private var lastTranslationPartialEmittedAt: ContinuousClock.Instant?
+    private var lastDraftTranslationSubmittedAt: ContinuousClock.Instant?
+    private var lastDraftTranslationSubmittedCharacterCount: Int?
+    private var lastDraftTranslationSubmittedBlock = 0
+    private var draftTranslationTimer: Task<Void, Never>?
+    private var draftTranslationTimerGeneration = 0
     private var lastRecognition: RecognitionCache?
     private var lastTranslation: Translation?
+    private var lockedSourceLanguage: CaptionLanguage?
+    private var lastSpeechEnd: Double?
     private var asrContext = ""
     private var translationContexts: [CaptionLanguage?: TranslationContext] = [:]
 
@@ -346,6 +384,8 @@ public actor CaptionSession {
         recognizer: any SpeechRecognizer,
         translator: (any CaptionTranslator)?,
         emitTranslationPartials: Bool = true,
+        enableDrafts: Bool = true,
+        translationSettings: CaptionTranslationSettings = CaptionTranslationSettings(),
         onTiming: (@Sendable (CaptionTiming) -> Void)? = nil
     ) {
         self.recognizer = recognizer
@@ -353,7 +393,9 @@ public actor CaptionSession {
         self.languageRecognizer = nil
         self.translators = [:]
         self.emitTranslationPartials = emitTranslationPartials
+        self.translationSettings = translationSettings
         self.onTiming = onTiming
+        self.windows = AudioWindows(enableDrafts: enableDrafts)
         (events, eventSink) = AsyncStream.makeStream(of: CaptionEvent.self)
     }
 
@@ -361,6 +403,8 @@ public actor CaptionSession {
         detecting recognizer: any LanguageDetectingSpeechRecognizer,
         translators: [CaptionLanguage: any CaptionTranslator],
         emitTranslationPartials: Bool = true,
+        enableDrafts: Bool = true,
+        translationSettings: CaptionTranslationSettings = CaptionTranslationSettings(),
         onTiming: (@Sendable (CaptionTiming) -> Void)? = nil
     ) {
         self.recognizer = recognizer
@@ -368,7 +412,9 @@ public actor CaptionSession {
         self.languageRecognizer = recognizer
         self.translators = translators
         self.emitTranslationPartials = emitTranslationPartials
+        self.translationSettings = translationSettings
         self.onTiming = onTiming
+        self.windows = AudioWindows(enableDrafts: enableDrafts)
         (events, eventSink) = AsyncStream.makeStream(of: CaptionEvent.self)
     }
 
@@ -402,7 +448,12 @@ public actor CaptionSession {
             case .final:
                 closedThrough = job.block
                 if let pending = draft, pending.block <= job.block { draft = nil }
-                if let pending = translationDraft, pending.caption.block <= job.block { translationDraft = nil }
+                cancelActiveDraftTranslation()
+                if let pending = translationDraft, pending.caption.block <= job.block {
+                    translationDraft = nil
+                    translationDraftReadyAt = nil
+                    cancelDraftTranslationTimer()
+                }
                 finals.append(job)
             }
         }
@@ -429,16 +480,26 @@ public actor CaptionSession {
         activeRecognitionID += 1
         let recognitionID = activeRecognitionID
         activeRecognitionLastPartial = nil
-        if job.stage == .final, let cached = lastRecognition,
+        if job.stage == .final, recognizer is any DraftRecognitionReusable, let cached = lastRecognition,
            cached.window.block == job.block, cached.window.span == job.span,
            cached.window.audioStart == job.audioStart, cached.window.audioEnd == job.audioEnd {
             recognized(job, text: cached.text, language: cached.language, elapsedSeconds: nil)
             return
         }
+        let languageResetter: (any LanguageDetectionResetting)?
+        if shouldResetLanguageDetection(for: job) {
+            languageResetter = languageRecognizer as? any LanguageDetectionResetting
+            if languageResetter != nil { lockedSourceLanguage = nil }
+        } else {
+            languageResetter = nil
+        }
         let currentPrompt = asrContext
         Task {
             let started = ContinuousClock.now
             do {
+                if let languageResetter {
+                    await languageResetter.resetLanguageDetection()
+                }
                 if let languageRecognizer {
                     let result = try await languageRecognizer.recognizeWithLanguage(job)
                     recognized(job, text: result.text, language: result.language, elapsedSeconds: Self.seconds(since: started))
@@ -463,6 +524,12 @@ public actor CaptionSession {
                 fail("音声認識に失敗した．\(error.localizedDescription)")
             }
         }
+    }
+
+    private func shouldResetLanguageDetection(for job: AudioWindow) -> Bool {
+        guard languageRecognizer != nil, let lastSpeechEnd else { return false }
+        let start = Double(job.span.lowerBound) / Double(AudioWindows.sampleRate)
+        return start - lastSpeechEnd >= Self.languageRedetectionGap
     }
 
     private func recognizedPartial(_ job: AudioWindow, id: Int, text: String) {
@@ -500,16 +567,31 @@ public actor CaptionSession {
             ))
         }
         let source = CaptionTextFilter.clean(text)
-        lastRecognition = RecognitionCache(window: job, text: source, language: language)
+        var effectiveLanguage = language
+        if languageRecognizer != nil {
+            if let lockedSourceLanguage {
+                effectiveLanguage = lockedSourceLanguage
+            } else if let language {
+                lockedSourceLanguage = language
+            }
+        }
+        let jobEnd = Double(job.span.upperBound) / Double(AudioWindows.sampleRate)
+        lastSpeechEnd = max(lastSpeechEnd ?? jobEnd, jobEnd)
+
+        lastRecognition = RecognitionCache(window: job, text: source, language: effectiveLanguage)
         if job.stage == .final || (job.block > closedThrough && !source.isEmpty) {
             revision += 1
-            let caption = Caption(window: job, revision: revision, source: source, sourceLanguage: language)
+            let caption = Caption(window: job, revision: revision, source: source, sourceLanguage: effectiveLanguage)
             if job.stage == .draft {
                 latestDraftRevision = revision
                 lastDraftSourceBlock = job.block
                 lastDraftSourceText = source
-                lastDraftSourceLanguage = language
-                if translationDraft?.caption.sourceLanguage != language { translationDraft = nil }
+                lastDraftSourceLanguage = effectiveLanguage
+                if translationDraft?.caption.sourceLanguage != effectiveLanguage {
+                    translationDraft = nil
+                    translationDraftReadyAt = nil
+                    cancelDraftTranslationTimer()
+                }
             } else if languageRecognizer == nil, !source.isEmpty {
                 let joined = asrContext.isEmpty ? source : "\(asrContext) \(source)"
                 asrContext = String(joined.suffix(180))
@@ -518,15 +600,15 @@ public actor CaptionSession {
             let hasWords = source.contains(where: { $0.isLetter || $0.isNumber })
             let endsPhrase = source.last.map { ".!?。！？、,".contains($0) } ?? false
             let readyToTranslate = job.stage == .final || source.count >= 6 || endsPhrase
-            let selectedTranslator = language.flatMap { translators[$0] } ?? translator
+            let selectedTranslator = effectiveLanguage.flatMap { translators[$0] } ?? translator
             if let selectedTranslator, hasWords, readyToTranslate {
-                let context = translationContexts[language, default: TranslationContext()].reference(startingAt: caption.start)
+                let context = translationContexts[effectiveLanguage, default: TranslationContext()].reference(startingAt: caption.start)
                 let request = Translation(caption: caption, context: context, translator: selectedTranslator)
                 if job.stage == .final {
                     translationFinals.append(request)
-                    translationContexts[language, default: TranslationContext()].remember(caption)
+                    translationContexts[effectiveLanguage, default: TranslationContext()].remember(caption)
                 } else {
-                    translationDraft = request
+                    scheduleDraftTranslation(request)
                 }
             }
         }
@@ -538,14 +620,119 @@ public actor CaptionSession {
         recognizeNext()
     }
 
+    private func scheduleDraftTranslation(_ request: Translation) {
+        guard translationSettings.translateDrafts else { return }
+        if translating, activeTranslationIsDraft,
+           activeTranslationSource == request.caption.source,
+           activeTranslationSourceLanguage == request.caption.sourceLanguage {
+            return
+        }
+        let source = request.caption.source
+        let endsPhrase = source.last.map { ".!?。！？、,".contains($0) } ?? false
+        let continuesSameBlock = request.caption.block == lastDraftTranslationSubmittedBlock
+        if continuesSameBlock,
+           let lastCount = lastDraftTranslationSubmittedCharacterCount,
+           abs(source.count - lastCount) < translationSettings.draftMinimumCharacterDelta,
+           !endsPhrase {
+            return
+        }
+
+        cancelActiveDraftTranslation()
+        var delay = 0.0
+        if continuesSameBlock, let lastSubmittedAt = lastDraftTranslationSubmittedAt {
+            let elapsed = Self.seconds(lastSubmittedAt.duration(to: .now))
+            delay = max(0, translationSettings.draftThrottleInterval - elapsed)
+        }
+        translationDraft = request
+        if delay > 0 {
+            let milliseconds = max(1, Int((delay * 1000).rounded(.up)))
+            translationDraftReadyAt = ContinuousClock.now.advanced(by: .milliseconds(milliseconds))
+        } else {
+            translationDraftReadyAt = nil
+        }
+        scheduleDraftTranslationTimerIfNeeded()
+    }
+
+    private func scheduleDraftTranslationTimerIfNeeded() {
+        cancelDraftTranslationTimer()
+        guard translationDraft != nil else { return }
+        guard let readyAt = translationDraftReadyAt else {
+            translateNext()
+            return
+        }
+        let delay = Self.seconds(ContinuousClock.now.duration(to: readyAt))
+        guard delay > 0 else {
+            translateNext()
+            return
+        }
+
+        draftTranslationTimerGeneration += 1
+        let generation = draftTranslationTimerGeneration
+        let milliseconds = max(1, Int((delay * 1000).rounded(.up)))
+        draftTranslationTimer = Task {
+            do {
+                try await Task.sleep(for: .milliseconds(milliseconds))
+            } catch {
+                return
+            }
+            draftTranslationTimerFired(generation: generation)
+        }
+    }
+
+    private func draftTranslationTimerFired(generation: Int) {
+        guard generation == draftTranslationTimerGeneration else { return }
+        draftTranslationTimer = nil
+        translateNext()
+    }
+
+    private func cancelDraftTranslationTimer() {
+        draftTranslationTimerGeneration += 1
+        draftTranslationTimer?.cancel()
+        draftTranslationTimer = nil
+    }
+
+    private func cancelActiveDraftTranslation() {
+        guard translating, activeTranslationIsDraft, activeTranslationIsCooperativelyCancellable,
+              !activeTranslationWasCancelled else { return }
+        activeTranslationWasCancelled = true
+        activeTranslationTask?.cancel()
+    }
+
+    private func clearActiveTranslationState() {
+        activeTranslationTask = nil
+        activeTranslationWasCancelled = false
+        activeTranslationIsDraft = false
+        activeTranslationIsCooperativelyCancellable = false
+        activeTranslationSource = nil
+        activeTranslationSourceLanguage = nil
+        activeTranslationEmittedPartial = false
+        activeTranslationLastPartial = nil
+        lastTranslationPartialEmittedAt = nil
+    }
+
+    private func translationCancelled(id: Int) {
+        guard id == activeTranslationID else { return }
+        translating = false
+        clearActiveTranslationState()
+        translateNext()
+        finishEventsIfReady()
+    }
+
     private func translateNext() {
         guard !translating, !failed else { return }
         let request: Translation
         if !translationFinals.isEmpty {
             request = translationFinals.removeFirst()
         } else if let pending = translationDraft {
+            if let readyAt = translationDraftReadyAt,
+               Self.seconds(ContinuousClock.now.duration(to: readyAt)) > 0 {
+                finishEventsIfReady()
+                return
+            }
             request = pending
             translationDraft = nil
+            translationDraftReadyAt = nil
+            cancelDraftTranslationTimer()
         } else {
             finishEventsIfReady()
             return
@@ -555,6 +742,17 @@ public actor CaptionSession {
         let translationID = activeTranslationID
         activeTranslationEmittedPartial = false
         activeTranslationLastPartial = nil
+        activeTranslationWasCancelled = false
+        activeTranslationIsDraft = request.caption.stage == .draft
+        activeTranslationIsCooperativelyCancellable = request.translator is any CooperativelyCancellableCaptionTranslator
+        activeTranslationSource = request.caption.source
+        activeTranslationSourceLanguage = request.caption.sourceLanguage
+        lastTranslationPartialEmittedAt = nil
+        if activeTranslationIsDraft {
+            lastDraftTranslationSubmittedAt = .now
+            lastDraftTranslationSubmittedCharacterCount = request.caption.source.count
+            lastDraftTranslationSubmittedBlock = request.caption.block
+        }
 
         if let cached = lastTranslation, cached.caption.source == request.caption.source,
            cached.caption.sourceLanguage == request.caption.sourceLanguage,
@@ -562,11 +760,11 @@ public actor CaptionSession {
             translated(request, id: translationID, text: translation, elapsedSeconds: nil)
             return
         }
-        Task {
+        let task = Task {
             let started = ContinuousClock.now
             do {
                 let text: String
-                if let streaming = request.translator as? any StreamingCaptionTranslator {
+                if emitTranslationPartials, let streaming = request.translator as? any StreamingCaptionTranslator {
                     text = try await streaming.translateStreaming(
                         request.caption.source,
                         context: request.context
@@ -577,10 +775,17 @@ public actor CaptionSession {
                     text = try await request.translator.translate(request.caption.source, context: request.context)
                 }
                 translated(request, id: translationID, text: text, elapsedSeconds: Self.seconds(since: started))
+            } catch is CancellationError {
+                translationCancelled(id: translationID)
             } catch {
-                fail("翻訳に失敗した．\(error.localizedDescription)")
+                if activeTranslationWasCancelled || Task.isCancelled {
+                    translationCancelled(id: translationID)
+                } else {
+                    fail("翻訳に失敗した．\(error.localizedDescription)")
+                }
             }
         }
+        activeTranslationTask = task
     }
 
     private func canDeliverDraftTranslation(_ caption: Caption) -> Bool {
@@ -597,15 +802,22 @@ public actor CaptionSession {
     }
 
     private func translatedPartial(_ request: Translation, id: Int, text: String) {
-        guard emitTranslationPartials, !failed, id == activeTranslationID else { return }
+        guard emitTranslationPartials, !failed, id == activeTranslationID, !activeTranslationWasCancelled else { return }
         let partial = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !partial.isEmpty, partial != activeTranslationLastPartial else { return }
+        let now = ContinuousClock.now
+        if translationSettings.partialPublishInterval > 0,
+           let lastEmittedAt = lastTranslationPartialEmittedAt,
+           Self.seconds(lastEmittedAt.duration(to: now)) < translationSettings.partialPublishInterval {
+            return
+        }
         let caption = request.caption
         if caption.stage == .draft {
             guard canDeliverDraftTranslation(caption) else { return }
         }
         activeTranslationLastPartial = partial
         activeTranslationEmittedPartial = true
+        lastTranslationPartialEmittedAt = now
         revision += 1
         if caption.stage == .draft {
             latestDraftRevision = revision
@@ -616,8 +828,17 @@ public actor CaptionSession {
     }
 
     private func translated(_ request: Translation, id: Int, text: String, elapsedSeconds: Double?) {
+        let isCurrent = id == activeTranslationID
+        let wasCancelled = isCurrent && activeTranslationWasCancelled
+        let hadPartial = isCurrent && activeTranslationEmittedPartial
         translating = false
+        clearActiveTranslationState()
         guard !failed else { return }
+        if wasCancelled {
+            translateNext()
+            finishEventsIfReady()
+            return
+        }
         if let elapsedSeconds {
             onTiming?(CaptionTiming(
                 stage: request.caption.stage,
@@ -627,9 +848,6 @@ public actor CaptionSession {
                 elapsedSeconds: elapsedSeconds
             ))
         }
-        let hadPartial = (id == activeTranslationID) && activeTranslationEmittedPartial
-        activeTranslationEmittedPartial = false
-        activeTranslationLastPartial = nil
 
         var response = request
         response.caption.translation = text
@@ -674,8 +892,11 @@ public actor CaptionSession {
         eventSink.finish()
     }
 
+    private static func seconds(_ duration: Duration) -> Double {
+        Double(duration.components.seconds) + Double(duration.components.attoseconds) * 1e-18
+    }
+
     private static func seconds(since start: ContinuousClock.Instant) -> Double {
-        let duration = start.duration(to: .now)
-        return Double(duration.components.seconds) + Double(duration.components.attoseconds) * 1e-18
+        seconds(start.duration(to: .now))
     }
 }

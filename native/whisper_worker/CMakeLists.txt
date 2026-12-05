@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(stt_whisper_worker C CXX)
+project(jimaku_whisper_worker C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -11,8 +11,8 @@ target_include_directories(test_whisper_worker_protocol PRIVATE
 target_compile_options(test_whisper_worker_protocol PRIVATE -UNDEBUG)
 add_test(NAME protocol COMMAND test_whisper_worker_protocol)
 
-option(STT_PROTOCOL_TESTS_ONLY "Build the protocol test without whisper.cpp" OFF)
-if(STT_PROTOCOL_TESTS_ONLY)
+option(JIMAKU_PROTOCOL_TESTS_ONLY "Build the protocol test without whisper.cpp" OFF)
+if(JIMAKU_PROTOCOL_TESTS_ONLY)
     return()
 endif()
 

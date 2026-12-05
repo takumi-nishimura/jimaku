@@ -1,13 +1,8 @@
 import Foundation
-import STTCore
+import JimakuCore
 
-actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechRecognizer {
+actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechRecognizer, LanguageDetectionResetting {
     private struct Event: Decodable {
-        struct Diagnostics: Decodable {
-            let avg_logprob: Double?
-        }
-
-        let diagnostics: Diagnostics?
         let type: String
         let vad_loaded: Bool?
         let raw_text: String?
@@ -18,6 +13,7 @@ actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechR
     private static let flagDraft: UInt32 = 1 << 0
     private static let flagBoundaryContext: UInt32 = 1 << 1
     private static let flagUseVad: UInt32 = 1 << 2
+    private static let flagRedetectLanguage: UInt32 = 1 << 3
     private static let maxPromptBytes = 4096
 
     private let process: Process
@@ -25,6 +21,7 @@ actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechR
     private var lines: AsyncLineSequence<FileHandle.AsyncBytes>.AsyncIterator
     private var nextJobID: UInt32 = 1
     private var useVad: Bool
+    private var redetectLanguage = false
     private var stopped = false
 
     static func defaultModelURL(in models: URL) -> URL {
@@ -41,6 +38,39 @@ actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechR
         return nil
     }
 
+    static func resolveDraftModelURL(_ specification: String, in models: URL) throws -> URL {
+        let direct = URL(fileURLWithPath: specification)
+        var directIsDirectory = ObjCBool(false)
+        if FileManager.default.fileExists(atPath: direct.path, isDirectory: &directIsDirectory),
+           !directIsDirectory.boolValue {
+            return direct
+        }
+        guard !specification.contains("/") else {
+            throw JimakuError("ドラフトモデルが見つからない: \(specification)")
+        }
+        let filename: String
+        switch specification {
+        case "tiny", "tiny-q5_1": filename = "ggml-tiny-q5_1.bin"
+        case "base", "base-q5_1": filename = "ggml-base-q5_1.bin"
+        case "small", "small-q5_1": filename = "ggml-small-q5_1.bin"
+        default:
+            guard specification.hasSuffix(".bin") else {
+                throw JimakuError("ドラフトモデル名は tiny・base・small，または .bin ファイル名・パスを指定する．")
+            }
+            filename = specification
+        }
+        let candidate = models.appendingPathComponent(filename)
+        var candidateIsDirectory = ObjCBool(false)
+        guard FileManager.default.fileExists(atPath: candidate.path, isDirectory: &candidateIsDirectory),
+              !candidateIsDirectory.boolValue else {
+            let remedy = filename == "ggml-base-q5_1.bin"
+                ? "./jimaku setup を実行する．"
+                : "対応するモデルファイルを配置するか，モデルファイルへのパスを指定する．"
+            throw JimakuError("ドラフトモデル \(filename) が \(models.path) に見つからない．\(remedy)")
+        }
+        return candidate
+    }
+
     static func resolveExecutable(state: URL) -> URL? {
         let candidates = [
             Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/jimaku-whisper-worker"),
@@ -50,16 +80,24 @@ actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechR
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0.path) }
     }
 
-    init(state: URL, models: URL, language: String, enableVad: Bool = true) throws {
+    init(state: URL, models: URL, language: String, enableVad: Bool = true, draftModel: String? = nil) throws {
         guard let workerURL = Self.resolveExecutable(state: state) else {
-            throw STTError("The whisper.cpp worker is missing. Run ./jimaku setup from the source directory.")
+            throw JimakuError("The whisper.cpp worker is missing. Run ./jimaku setup from the source directory.")
         }
         let modelURL = Self.defaultModelURL(in: models)
         guard FileManager.default.fileExists(atPath: modelURL.path) else {
-            throw STTError("Missing GGML model \(modelURL.lastPathComponent). Run ./jimaku setup from the source directory.")
+            throw JimakuError("Missing GGML model \(modelURL.lastPathComponent). Run ./jimaku setup from the source directory.")
         }
         var args = ["--model", modelURL.path, "--language", language]
-        let vadURL = enableVad ? Self.defaultVadModelURL(in: models) : nil
+        if let draftModel {
+            let draftURL = try Self.resolveDraftModelURL(draftModel, in: models)
+            if draftURL.resolvingSymlinksInPath().path != modelURL.resolvingSymlinksInPath().path {
+                args += ["--draft-model", draftURL.path]
+            }
+        }
+        // Even when internal VAD segmentation is disabled, pass the model to the
+        // worker so it can use speech activity as hallucination evidence.
+        let vadURL = Self.defaultVadModelURL(in: models)
         if let vadURL {
             args += ["--vad-model", vadURL.path]
         }
@@ -76,13 +114,13 @@ actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechR
         self.process = child
         self.input = requests.fileHandleForWriting
         self.lines = replies.fileHandleForReading.bytes.lines.makeAsyncIterator()
-        self.useVad = vadURL != nil
+        self.useVad = enableVad && vadURL != nil
     }
 
     func waitUntilReady() async throws {
         let event = try await readEvent()
         guard event.type == "ready" else {
-            throw STTError("whisper.cpp ワーカーの初期化応答が不正だった．")
+            throw JimakuError("whisper.cpp ワーカーの初期化応答が不正だった．")
         }
         if event.vad_loaded == false {
             useVad = false
@@ -101,6 +139,10 @@ actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechR
         try await transcribe(window, prompt: "")
     }
 
+    func resetLanguageDetection() {
+        redetectLanguage = true
+    }
+
     private func transcribe(_ window: AudioWindow, prompt: String) async throws -> DetectedSpeech {
         let jobID = nextJobID
         nextJobID &+= 1
@@ -113,6 +155,10 @@ actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechR
         if window.stage == .draft { flags |= Self.flagDraft }
         if window.hasBoundaryContext { flags |= Self.flagBoundaryContext }
         if useVad { flags |= Self.flagUseVad }
+        if redetectLanguage {
+            flags |= Self.flagRedetectLanguage
+            redetectLanguage = false
+        }
 
         let rate = Double(AudioWindows.sampleRate)
         let spanStartMs: UInt32
@@ -160,8 +206,7 @@ actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechR
         while true {
             let event = try await readEvent()
             if event.type == "segment" {
-                if let text = event.raw_text, !text.isEmpty,
-                   !CaptionTextFilter.isUnlikelyOutro(text, averageLogProbability: event.diagnostics?.avg_logprob) {
+                if let text = event.raw_text, !text.isEmpty {
                     texts.append(text)
                 }
                 continue
@@ -189,7 +234,7 @@ actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechR
     private func readEvent() async throws -> Event {
         var reader = lines
         guard let line = try await reader.next() else {
-            throw STTError("whisper.cpp ワーカーのプロセスが終了した．")
+            throw JimakuError("whisper.cpp ワーカーのプロセスが終了した．")
         }
         lines = reader
         return try JSONDecoder().decode(Event.self, from: Data(line.utf8))
@@ -216,7 +261,7 @@ actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechR
     }
 }
 
-struct MLXCaptionTranslator: StreamingCaptionTranslator {
+struct MLXCaptionTranslator: StreamingCaptionTranslator, CooperativelyCancellableCaptionTranslator {
     let worker: MLXTranslator
     let sourceLanguage: CaptionLanguage
     let targetLanguage: CaptionLanguage
@@ -236,6 +281,7 @@ struct MLXCaptionTranslator: StreamingCaptionTranslator {
 
 actor MLXTranslator {
     private struct Request: Encodable {
+        let requestId: Int
         let source: String
         let context: String
         let sourceLanguage: CaptionLanguage
@@ -243,26 +289,34 @@ actor MLXTranslator {
         let stream: Bool
     }
 
+    private struct CancellationRequest: Encodable {
+        let cancel = true
+        let requestId: Int
+    }
+
     private struct Reply: Decodable {
         let ready: Bool?
+        let requestId: Int?
         let partial: String?
         let translation: String?
+        let cancelled: Bool?
         let error: String?
     }
 
     private let process: Process
     private let input: FileHandle
     private var lines: AsyncLineSequence<FileHandle.AsyncBytes>.AsyncIterator
+    private var nextRequestID = 1
 
     init(state: URL, models: URL) throws {
         let executable = state.appendingPathComponent("python/bin/python")
         let model = models.appendingPathComponent("plamo")
         guard FileManager.default.isExecutableFile(atPath: executable.path),
               FileManager.default.fileExists(atPath: model.appendingPathComponent("config.json").path) else {
-            throw STTError("Run ./jimaku setup to prepare the PLaMo translation runtime.")
+            throw JimakuError("Run ./jimaku setup to prepare the PLaMo translation runtime.")
         }
         guard let worker = Bundle.main.url(forResource: "translate", withExtension: "py") else {
-            throw STTError("The translation worker is missing. Run ./jimaku setup to rebuild the app.")
+            throw JimakuError("The translation worker is missing. Run ./jimaku setup to rebuild the app.")
         }
         let requests = Pipe()
         let replies = Pipe()
@@ -284,7 +338,7 @@ actor MLXTranslator {
 
     func waitUntilReady() async throws {
         let reply = try await read()
-        guard reply.ready == true else { throw STTError("PLaMo を初期化できなかった．") }
+        guard reply.ready == true else { throw JimakuError("PLaMo を初期化できなかった．") }
     }
 
     func translate(
@@ -294,12 +348,41 @@ actor MLXTranslator {
         to targetLanguage: CaptionLanguage,
         onPartial: (@Sendable (String) async -> Void)? = nil
     ) async throws -> String {
-        try writeRequest(Request(
+        let requestID = nextRequestID
+        nextRequestID += 1
+        return try await withTaskCancellationHandler {
+            try await performTranslation(
+                requestID,
+                text: text,
+                context: context,
+                from: sourceLanguage,
+                to: targetLanguage,
+                onPartial: onPartial
+            )
+        } onCancel: {
+            Task { await self.cancelRequest(requestID) }
+        }
+    }
+
+    private func performTranslation(
+        _ requestID: Int,
+        text: String,
+        context: String,
+        from sourceLanguage: CaptionLanguage,
+        to targetLanguage: CaptionLanguage,
+        onPartial: (@Sendable (String) async -> Void)?
+    ) async throws -> String {
+        try writeMessage(Request(
+            requestId: requestID,
             source: text, context: context, sourceLanguage: sourceLanguage,
             targetLanguage: targetLanguage, stream: onPartial != nil
         ))
         while true {
             let reply = try await read()
+            guard reply.requestId == requestID else { continue }
+            if reply.cancelled == true {
+                throw CancellationError()
+            }
             if let partial = reply.partial {
                 await onPartial?(partial)
                 continue
@@ -307,12 +390,16 @@ actor MLXTranslator {
             if let translation = reply.translation {
                 return translation
             }
-            throw STTError("PLaMo から訳文が返らなかった．")
+            throw JimakuError("PLaMo から訳文が返らなかった．")
         }
     }
 
-    private func writeRequest(_ request: Request) throws {
-        var body = try JSONEncoder().encode(request)
+    private func cancelRequest(_ requestID: Int) {
+        try? writeMessage(CancellationRequest(requestId: requestID))
+    }
+
+    private func writeMessage(_ message: some Encodable) throws {
+        var body = try JSONEncoder().encode(message)
         body.append(10)
         try input.write(contentsOf: body)
     }
@@ -320,11 +407,11 @@ actor MLXTranslator {
     private func read() async throws -> Reply {
         var reader = lines
         guard let line = try await reader.next() else {
-            throw STTError("PLaMo のプロセスが終了した．")
+            throw JimakuError("PLaMo のプロセスが終了した．")
         }
         lines = reader
         let reply = try JSONDecoder().decode(Reply.self, from: Data(line.utf8))
-        if let error = reply.error { throw STTError(error) }
+        if let error = reply.error { throw JimakuError(error) }
         return reply
     }
 

@@ -31,7 +31,8 @@ usage() {
 Live captions and two-way English–Japanese translation for macOS
 
 jimaku [--mic] [--from auto|en|ja] [--to auto|en|ja|off] [--no-vad]
-       [--file PATH] [--headless] [--json] [--timing] [--check-audio]
+       [--draft-model MODEL] [--file PATH] [--headless] [--drafts] [--no-drafts]
+       [--json] [--timing] [--check-audio] [--translate-final-only]
        [--save [DIRECTORY] [--record] [--speakers]]
 
 jimaku open     Open the default session directory in Finder
@@ -46,7 +47,7 @@ jimaku worker   Run the ASR worker (binary input, JSONL output)
 jimaku doctor   Show installation and model status as JSON
 jimaku check    Run tests without downloading models
 
-jimaku worker [--language ja|en|auto] [--model GGML_MODEL]
+jimaku worker [--language ja|en|auto] [--model GGML_MODEL] [--draft-model MODEL]
 Stop with Ctrl+C or the menu bar's Quit (終了) action.
 USAGE
 }
@@ -107,6 +108,20 @@ missing_plamo_files() (
     done
 )
 
+apply_whisper_patches() (
+    source_dir=$1
+    patch_file="$script_dir/native/whisper_worker/patches/whisper.cpp-no-speech-prob.patch"
+    if git -C "$source_dir" apply --check "$patch_file" >/dev/null 2>&1; then
+        git -C "$source_dir" apply "$patch_file"
+        return 0
+    fi
+    if git -C "$source_dir" apply --reverse --check "$patch_file" >/dev/null 2>&1; then
+        return 0
+    fi
+    printf '%s\n' "jimaku: Cannot apply $patch_file to the pinned whisper.cpp source." >&2
+    exit 1
+)
+
 write_receipt() (
     python3 - "$1" "$(missing_plamo_files "$1")" <<'PY'
 import hashlib
@@ -123,6 +138,7 @@ helper_bin = state / "jimaku.app" / "Contents" / "Helpers" / "jimaku-whisper-wor
 worker_cmd = state / "jimaku-asr-worker"
 models = state / "models"
 ggml_model = models / "ggml-large-v3-turbo-q5_0.bin"
+ggml_draft_model = models / "ggml-base-q5_1.bin"
 vad_models = ("ggml-silero-v6.2.0.bin", "ggml-silero-v5.1.2.bin", "silero-vad.bin")
 vad_model = next((models / name for name in vad_models if (models / name).is_file()), models / vad_models[0])
 plamo_dir = (models / "plamo").resolve()
@@ -150,6 +166,9 @@ receipt = {
         "ggml_whisper": str(ggml_model),
         "ggml_whisper_ready": ggml_model.is_file(),
         "ggml_whisper_sha256": sha256(ggml_model) if ggml_model.is_file() else None,
+        "ggml_whisper_draft": str(ggml_draft_model),
+        "ggml_whisper_draft_ready": ggml_draft_model.is_file(),
+        "ggml_whisper_draft_sha256": sha256(ggml_draft_model) if ggml_draft_model.is_file() else None,
         "silero_vad": str(vad_model),
         "silero_vad_ready": vad_model.is_file(),
         "plamo": str(plamo_dir),
@@ -230,6 +249,7 @@ build_app() (
         exit 1
     fi
     whisper_src=$(realpath "$whisper_src")
+    apply_whisper_patches "$whisper_src"
     build_root="$target_cache/builds/$(checkout_key)"
     mkdir -p "$target_state" "$build_root/modules"
     build_root=$(realpath "$build_root")
@@ -254,7 +274,7 @@ reuse_local_models() (
     to_state=$2
     [ "$from_state" != "$to_state" ] && [ -d "$from_state/models" ] || return 0
     mkdir -p "$to_state/models"
-    for model in ggml-large-v3-turbo-q5_0.bin ggml-silero-v6.2.0.bin plamo; do
+    for model in ggml-large-v3-turbo-q5_0.bin ggml-base-q5_1.bin ggml-silero-v6.2.0.bin plamo; do
         src="$from_state/models/$model"
         dst="$to_state/models/$model"
         if [ -e "$src" ] && [ ! -e "$dst" ]; then
@@ -267,6 +287,7 @@ runtime_prepared() (
     whisper_source_ready "$2/$whisper_source_path" &&
         [ -x "$1/python/bin/python" ] &&
         [ -f "$1/models/ggml-large-v3-turbo-q5_0.bin" ] &&
+        [ -f "$1/models/ggml-base-q5_1.bin" ] &&
         [ -f "$1/models/ggml-silero-v6.2.0.bin" ] &&
         [ -z "$(missing_plamo_files "$1")" ]
 )
@@ -287,6 +308,8 @@ case "${1:-}" in
         require_source_repo check
         require_command cmake
         sh "$script_dir/Tests/cli.sh"
+        python3 -m py_compile "$script_dir/runtime/translate.py" "$script_dir/Tests/test_translate.py"
+        python3 -m unittest discover -s "$script_dir/Tests" -p 'test_*.py'
         check_cache="${JIMAKU_CHECK_CACHE:-$cache_dir/check/$(checkout_key)}"
         mkdir -p "$check_cache/module-cache"
         CLANG_MODULE_CACHE_PATH="$check_cache/module-cache" \
@@ -294,7 +317,7 @@ case "${1:-}" in
             swift test --disable-sandbox --package-path "$script_dir" --scratch-path "$check_cache/swift"
         test_bin=$(swift build --disable-sandbox --package-path "$script_dir" --scratch-path "$check_cache/swift" --show-bin-path)
         python3 -B "$script_dir/Tests/session_runtime.py" "$test_bin/jimaku"
-        cmake -S "$script_dir/native/whisper_worker" -B "$check_cache/protocol" -DSTT_PROTOCOL_TESTS_ONLY=ON
+        cmake -S "$script_dir/native/whisper_worker" -B "$check_cache/protocol" -DJIMAKU_PROTOCOL_TESTS_ONLY=ON
         cmake --build "$check_cache/protocol" --parallel 4
         ctest --test-dir "$check_cache/protocol" --output-on-failure
         ;;
@@ -362,6 +385,7 @@ app_bin = Path(sys.argv[2])
 helper_bin = app_bin.parent.parent / "Helpers" / "jimaku-whisper-worker"
 models = state / "models"
 ggml_ready = (models / "ggml-large-v3-turbo-q5_0.bin").is_file()
+ggml_draft_ready = (models / "ggml-base-q5_1.bin").is_file()
 vad_ready = any((models / name).is_file() for name in (
     "ggml-silero-v6.2.0.bin", "ggml-silero-v5.1.2.bin", "silero-vad.bin"
 ))
@@ -385,6 +409,7 @@ report = {
     "worker_command": [str(state / "jimaku-asr-worker")],
     "models": {
         "ggml_whisper": ggml_ready,
+        "ggml_whisper_draft": ggml_draft_ready,
         "silero_vad": vad_ready,
         "plamo": plamo_ready,
     },

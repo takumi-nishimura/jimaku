@@ -21,7 +21,11 @@ public struct AudioWindows {
     public static let sampleRate = 16_000
 
     private static let frame = 320
-    private static let previewHop = 6_400
+    private static let initialPreviewHop = 9_600
+    private static let mediumPreviewHop = 16_000
+    private static let longPreviewHop = 24_000
+    private static let mediumPreviewElapsed = 32_000
+    private static let longPreviewElapsed = 80_000
     private static let softMaximumAudio = 56_000
     private static let softClosingSilence = 4_160
     private static let maximumAudio = 144_000
@@ -45,6 +49,7 @@ public struct AudioWindows {
         let id: Int
         let start: Int
         let audioStart: Int
+        let speechStart: Int
         var samples: [Float]
         var lastSpeechEnd: Int
         var speechSamples: Int
@@ -58,8 +63,11 @@ public struct AudioWindows {
     private var remainder: [Float] = []
     private var noiseFloor: Float = 0
     private var hangover = 0
+    private let enableDrafts: Bool
 
-    public init() {}
+    public init(enableDrafts: Bool = true) {
+        self.enableDrafts = enableDrafts
+    }
 
     public mutating func append(_ samples: [Float]) -> [AudioWindow] {
         remainder.append(contentsOf: samples)
@@ -112,7 +120,7 @@ public struct AudioWindows {
             }
             let paddedStart = start - preRoll.count
             block = Block(
-                id: nextID, start: paddedStart, audioStart: paddedStart, samples: preRoll,
+                id: nextID, start: paddedStart, audioStart: paddedStart, speechStart: start, samples: preRoll,
                 lastSpeechEnd: start, speechSamples: 0, newSpeech: 0
             )
             nextID += 1
@@ -139,12 +147,12 @@ public struct AudioWindows {
             events.append(window(active, stage: .final, span: active.start..<boundary, retainsTail: true))
             let contextStart = boundary - Self.boundaryContext
             block = Block(
-                id: nextID, start: boundary, audioStart: contextStart,
+                id: nextID, start: boundary, audioStart: contextStart, speechStart: active.speechStart,
                 samples: Array(active.samples[(contextStart - active.audioStart)...]),
                 lastSpeechEnd: active.lastSpeechEnd, speechSamples: Self.minimumSpeech, newSpeech: 0
             )
             nextID += 1
-        } else if active.newSpeech >= Self.previewHop {
+        } else if enableDrafts && active.newSpeech >= Self.previewHop(speechElapsed: position - active.speechStart) {
             let first = max(active.start, position - Self.previewLength)
             let samples = Array(active.samples[(first - active.audioStart)...])
             events.append(AudioWindow(
@@ -153,6 +161,12 @@ public struct AudioWindows {
             ))
             block?.newSpeech = 0
         }
+    }
+
+    private static func previewHop(speechElapsed: Int) -> Int {
+        if speechElapsed >= longPreviewElapsed { return longPreviewHop }
+        if speechElapsed >= mediumPreviewElapsed { return mediumPreviewHop }
+        return initialPreviewHop
     }
 
     private mutating func updateNoiseFloor(energy: Float, rawVoiced: Bool) {

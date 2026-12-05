@@ -7,36 +7,46 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <vector>
 
 #include "protocol.hpp"
 
 namespace {
 
-using stt_whisper::LiveMetadata;
-using stt_whisper::RequestHeader;
-using stt_whisper::RequestKind;
-using stt_whisper::VocabMetadata;
-using stt_whisper::build_chunk_done;
-using stt_whisper::build_decoder_policy_json;
-using stt_whisper::build_ready_event;
-using stt_whisper::build_segment_event;
-using stt_whisper::compute_draft_audio_ctx;
-using stt_whisper::json_escape;
-using stt_whisper::kHeaderSize;
-using stt_whisper::kLiveFlagBoundaryContext;
-using stt_whisper::kLiveFlagDraft;
-using stt_whisper::kLiveFlagUseVad;
-using stt_whisper::kLiveMetadataSize;
-using stt_whisper::kMaxPromptBytes;
-using stt_whisper::kMaxSamples;
-using stt_whisper::kVocabMetadataSize;
-using stt_whisper::midpoint_in_span_ms;
-using stt_whisper::parse_live_metadata;
-using stt_whisper::parse_request_header;
-using stt_whisper::parse_vocab_metadata;
-using stt_whisper::valid_language;
-using stt_whisper::validate_prompt_bytes;
-using stt_whisper::validate_sample_count;
+using jimaku_whisper::LiveMetadata;
+using jimaku_whisper::RequestHeader;
+using jimaku_whisper::RequestKind;
+using jimaku_whisper::VocabMetadata;
+using jimaku_whisper::build_chunk_done;
+using jimaku_whisper::build_decoder_policy_json;
+using jimaku_whisper::build_ready_event;
+using jimaku_whisper::build_segment_event;
+using jimaku_whisper::canonical_draft_model_filename;
+using jimaku_whisper::compute_audio_ctx;
+using jimaku_whisper::compute_draft_audio_ctx;
+using jimaku_whisper::json_escape;
+using jimaku_whisper::kHeaderSize;
+using jimaku_whisper::kLiveFlagBoundaryContext;
+using jimaku_whisper::kLiveFlagDraft;
+using jimaku_whisper::kLiveFlagUseVad;
+using jimaku_whisper::kLiveFlagRedetectLanguage;
+using jimaku_whisper::kLiveMetadataSize;
+using jimaku_whisper::kMaxPromptBytes;
+using jimaku_whisper::kMaxSamples;
+using jimaku_whisper::kVocabMetadataSize;
+using jimaku_whisper::should_suppress_non_speech_segment;
+using jimaku_whisper::should_use_draft_model;
+using jimaku_whisper::NonSpeechEvidence;
+using jimaku_whisper::midpoint_in_span_ms;
+using jimaku_whisper::non_speech_evidence_for_segment;
+using jimaku_whisper::sibling_model_path;
+using jimaku_whisper::SpeechActivityInterval;
+using jimaku_whisper::parse_live_metadata;
+using jimaku_whisper::parse_request_header;
+using jimaku_whisper::parse_vocab_metadata;
+using jimaku_whisper::valid_language;
+using jimaku_whisper::validate_prompt_bytes;
+using jimaku_whisper::validate_sample_count;
 
 int failures = 0;
 
@@ -140,7 +150,7 @@ void test_vocab_and_live_metadata() {
 
     // LiveMetadata (24 bytes LE)
     uint8_t live_buf[24] = {};
-    const uint32_t flags = kLiveFlagDraft | kLiveFlagBoundaryContext | kLiveFlagUseVad;
+    const uint32_t flags = kLiveFlagDraft | kLiveFlagBoundaryContext | kLiveFlagUseVad | kLiveFlagRedetectLanguage;
     write_u32_le(live_buf, 0, flags);
     write_u32_le(live_buf, 4, 512);
     write_u32_le(live_buf, 8, 1200);
@@ -154,11 +164,16 @@ void test_vocab_and_live_metadata() {
     CHECK(lm.is_draft());
     CHECK(lm.has_boundary_context());
     CHECK(lm.use_vad());
+    CHECK(lm.redetect_language());
     CHECK(lm.audio_ctx_hint == 512);
     CHECK(lm.span_start_ms == 1200);
     CHECK(lm.span_end_ms == 6400);
     CHECK(lm.prompt_len == 64);
     CHECK(lm.reserved == 0);
+    CHECK(should_use_draft_model(RequestKind::Opal, lm, true));
+    CHECK(!should_use_draft_model(RequestKind::Opal, lm, false));
+    CHECK(!should_use_draft_model(RequestKind::Opat, lm, true));
+    CHECK(!should_use_draft_model(RequestKind::Opas, lm, true));
 
     // Non-draft without VAD
     write_u32_le(live_buf, 0, kLiveFlagBoundaryContext);
@@ -166,6 +181,8 @@ void test_vocab_and_live_metadata() {
     CHECK(!lm.is_draft());
     CHECK(lm.has_boundary_context());
     CHECK(!lm.use_vad());
+    CHECK(!lm.redetect_language());
+    CHECK(!should_use_draft_model(RequestKind::Opal, lm, true));
 
     // Over max prompt length rejected
     write_u32_le(live_buf, 16, kMaxPromptBytes + 1);
@@ -179,6 +196,23 @@ void test_vocab_and_live_metadata() {
     CHECK(!validate_prompt_bytes(with_nul));
     CHECK(validate_prompt_bytes(std::string(kMaxPromptBytes, 'a')));
     CHECK(!validate_prompt_bytes(std::string(kMaxPromptBytes + 1, 'a')));
+}
+
+void test_draft_model_resolution() {
+    CHECK(canonical_draft_model_filename("tiny") == "ggml-tiny-q5_1.bin");
+    CHECK(canonical_draft_model_filename("tiny-q5_1") == "ggml-tiny-q5_1.bin");
+    CHECK(canonical_draft_model_filename("base") == "ggml-base-q5_1.bin");
+    CHECK(canonical_draft_model_filename("base-q5_1") == "ggml-base-q5_1.bin");
+    CHECK(canonical_draft_model_filename("small") == "ggml-small-q5_1.bin");
+    CHECK(canonical_draft_model_filename("small-q5_1") == "ggml-small-q5_1.bin");
+    CHECK(canonical_draft_model_filename("custom.bin") == "custom.bin");
+    CHECK(canonical_draft_model_filename("unknown") == "");
+    CHECK(canonical_draft_model_filename("models/base.bin") == "");
+
+    CHECK(sibling_model_path("/models/ggml-large.bin", "ggml-base-q5_1.bin") ==
+          "/models/ggml-base-q5_1.bin");
+    CHECK(sibling_model_path("ggml-large.bin", "ggml-base-q5_1.bin") == "ggml-base-q5_1.bin");
+    CHECK(sibling_model_path("/models/", "custom.bin") == "/models/custom.bin");
 }
 
 void test_compute_draft_audio_ctx() {
@@ -207,6 +241,13 @@ void test_compute_draft_audio_ctx() {
     CHECK(compute_draft_audio_ctx(448000, 0) == 0);
     // 30.0s -> ceil(1500) + 96 = 1596 -> round64 = 1600 (>= 1500 -> 0)
     CHECK(compute_draft_audio_ctx(480000, 0) == 0);
+
+    // Effective policy: drafts use the dynamic context, finals always use full context.
+    CHECK(compute_audio_ctx(64000, 0, true) == 320);
+    CHECK(compute_audio_ctx(64000, 512, true) == 512);
+    CHECK(compute_audio_ctx(64000, 0, false) == 0);
+    CHECK(compute_audio_ctx(64000, 512, false) == 0);
+    CHECK(compute_audio_ctx(480000, 0, false) == 0);
 }
 
 void test_boundary_midpoint() {
@@ -216,6 +257,87 @@ void test_boundary_midpoint() {
     CHECK(midpoint_in_span_ms(100, 200, 1000, 1500));
     CHECK(!midpoint_in_span_ms(100, 200, 1501, 2000));
     CHECK(!midpoint_in_span_ms(100, 200, 500, 1499));
+}
+
+
+void test_segment_scoped_vad_evidence() {
+    const auto nearly = [](double actual, double expected) {
+        return std::abs(actual - expected) < 1e-9;
+    };
+
+    // A genuine two-second closing phrase inside a longer request is judged
+    // against its own candidate span, not diluted by the surrounding request.
+    const std::vector<SpeechActivityInterval> genuine_activity{{600, 800}};
+    const NonSpeechEvidence genuine = non_speech_evidence_for_segment(
+        0.0f, true, genuine_activity, 600, 800);
+    CHECK(nearly(genuine.vad_speech_coverage, 1.0));
+    CHECK(nearly(genuine.vad_max_contiguous_speech_s, 2.0));
+    CHECK(!should_suppress_non_speech_segment("ご視聴ありがとうございました", genuine));
+
+    // Strong speech elsewhere in the request must not protect a hallucinated
+    // candidate segment whose own span has no overlapping speech activity.
+    const std::vector<SpeechActivityInterval> elsewhere_activity{{0, 500}};
+    const NonSpeechEvidence hallucination = non_speech_evidence_for_segment(
+        0.0f, true, elsewhere_activity, 800, 900);
+    CHECK(nearly(hallucination.vad_speech_coverage, 0.0));
+    CHECK(nearly(hallucination.vad_max_contiguous_speech_s, 0.0));
+    CHECK(should_suppress_non_speech_segment("ご視聴ありがとうございました", hallucination));
+
+    // Overlaps are clipped to the candidate span.
+    const std::vector<SpeechActivityInterval> partial_activity{{550, 700}};
+    const NonSpeechEvidence partial = non_speech_evidence_for_segment(
+        0.0f, true, partial_activity, 600, 800);
+    CHECK(nearly(partial.vad_speech_coverage, 0.5));
+    CHECK(nearly(partial.vad_max_contiguous_speech_s, 1.0));
+    CHECK(!should_suppress_non_speech_segment("ご視聴ありがとうございました", partial));
+
+    // Overlapping VAD intervals form one contiguous support interval without
+    // double-counting coverage.
+    const std::vector<SpeechActivityInterval> overlapping_activity{{0, 150}, {100, 200}};
+    const NonSpeechEvidence overlapping = non_speech_evidence_for_segment(
+        0.0f, true, overlapping_activity, 0, 200);
+    CHECK(nearly(overlapping.vad_speech_coverage, 1.0));
+    CHECK(nearly(overlapping.vad_max_contiguous_speech_s, 2.0));
+}
+
+void test_non_speech_segment_suppression() {
+    // Strong decoder no-speech evidence suppresses hallucinated text generically.
+    // The text itself is never sufficient evidence; the same words during actual
+    // speech must remain visible.
+    CHECK(should_suppress_non_speech_segment("ご視聴ありがとうございました", 0.95f));
+    CHECK(should_suppress_non_speech_segment("はい", 0.95f));
+    CHECK(should_suppress_non_speech_segment(
+        "ご視聴ありがとうございました。次回も見てください", 0.95f));
+    CHECK(!should_suppress_non_speech_segment("ご視聴ありがとうございました", 0.20f));
+    CHECK(!should_suppress_non_speech_segment("はい", 0.20f));
+    CHECK(should_suppress_non_speech_segment("ん", 0.90f));
+    CHECK(!should_suppress_non_speech_segment("ん", 0.50f));
+
+    // large-v3-turbo does not produce useful no_speech_prob values. For a small
+    // set of whole-segment canned closing phrases, use independent Silero speech
+    // activity as evidence: sparse or very short speech-like activity means the
+    // confident canned phrase is a noise hallucination.
+    NonSpeechEvidence no_speech_activity{0.0f, true, 0.0, 0.0};
+    CHECK(should_suppress_non_speech_segment("はい", no_speech_activity));
+    CHECK(should_suppress_non_speech_segment("こんにちは", no_speech_activity));
+
+    NonSpeechEvidence weak_noise{0.0f, true, 0.04, 0.18};
+    CHECK(should_suppress_non_speech_segment("ご視聴ありがとうございました", weak_noise));
+    CHECK(should_suppress_non_speech_segment(" ご視聴ありがとうございました。\n", weak_noise));
+    CHECK(should_suppress_non_speech_segment("ご清聴ありがとうございます", weak_noise));
+
+    // Continuous speech evidence preserves the same sentence when somebody really
+    // says it, and embedded uses are never removed.
+    NonSpeechEvidence continuous_speech{0.0f, true, 0.72, 2.40};
+    CHECK(!should_suppress_non_speech_segment("ご視聴ありがとうございました", continuous_speech));
+    CHECK(!should_suppress_non_speech_segment(
+        "ご視聴ありがとうございました。次回も見てください", weak_noise));
+    CHECK(!should_suppress_non_speech_segment("こんにちは", weak_noise));
+
+    // Without independent speech activity, do not use the canned phrase as a
+    // standalone blacklist entry.
+    NonSpeechEvidence no_vad{0.0f, false, 0.0, 0.0};
+    CHECK(!should_suppress_non_speech_segment("ご視聴ありがとうございました", no_vad));
 }
 
 void test_json_escaping_and_events() {
@@ -244,19 +366,21 @@ void test_json_escaping_and_events() {
     CHECK(ready.find("\"live_protocol\":1") != std::string::npos);
     CHECK(ready.find("\"backend\":\"whisper.cpp\"") != std::string::npos);
     CHECK(ready.find("\"vad_loaded\":true") != std::string::npos);
+    CHECK(ready.find("\"draft_model_loaded\":false") != std::string::npos);
     CHECK(ready.find("\"decoder_policy\":{") != std::string::npos);
     CHECK(ready.find("\"flash_attn\":true") != std::string::npos);
 
     const std::string ready_cpu =
-        build_ready_event(false, false, build_decoder_policy_json("en", false, false));
+        build_ready_event(false, false, build_decoder_policy_json("en", false, false), true);
     CHECK(ready_cpu.find("\"gpu\":false") != std::string::npos);
     CHECK(ready_cpu.find("\"vad_loaded\":false") != std::string::npos);
+    CHECK(ready_cpu.find("\"draft_model_loaded\":true") != std::string::npos);
     CHECK(ready_cpu.find("\"language\":\"en\"") != std::string::npos);
     CHECK(ready_cpu.find("\"flash_attn\":false") != std::string::npos);
 
     // Segment event with timestamp clamping
     const std::string clipped =
-        build_segment_event(4, 2, -0.25, 29.98, "hello \"world\"\n\xe3\x81\x82", -0.25, 464000, 9, 12, true);
+        build_segment_event(4, 2, -0.25, 29.98, "hello \"world\"\n\xe3\x81\x82", -0.25, 464000, 9, 12, true, 0.9165);
     CHECK(clipped.find("\"type\":\"segment\"") != std::string::npos);
     CHECK(clipped.find("\"job_id\":4") != std::string::npos);
     CHECK(clipped.find("\"epoch\":2") != std::string::npos);
@@ -264,6 +388,7 @@ void test_json_escaping_and_events() {
     CHECK(clipped.find("\"end_s\":29.000000") != std::string::npos);
     CHECK(clipped.find("\"raw_text\":\"hello \\\"world\\\"\\n\xe3\x81\x82\"") != std::string::npos);
     CHECK(clipped.find("\"avg_logprob\":-0.2500") != std::string::npos);
+    CHECK(clipped.find("\"no_speech_prob\":0.9165") != std::string::npos);
     CHECK(clipped.find("\"worker_raw_start_s\":-0.250000") != std::string::npos);
     CHECK(clipped.find("\"worker_raw_end_s\":29.980000") != std::string::npos);
     CHECK(clipped.find("\"chunk_duration_s\":29.000000") != std::string::npos);
@@ -311,8 +436,11 @@ static_assert(kLiveMetadataSize == 24, "OPAL metadata must be exactly 24 bytes")
 int main() {
     test_headers();
     test_vocab_and_live_metadata();
+    test_draft_model_resolution();
     test_compute_draft_audio_ctx();
     test_boundary_midpoint();
+    test_segment_scoped_vad_evidence();
+    test_non_speech_segment_suppression();
     test_json_escaping_and_events();
 
     if (failures == 0) {

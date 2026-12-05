@@ -1,6 +1,6 @@
 import Darwin
 import Foundation
-import STTCore
+import JimakuCore
 
 private final class SpeakerWorker {
     struct Reply: Decodable {
@@ -20,7 +20,7 @@ private final class SpeakerWorker {
         guard FileManager.default.isExecutableFile(atPath: python.path),
               FileManager.default.isReadableFile(atPath: model.appendingPathComponent("model.safetensors").path),
               let script = Bundle.main.url(forResource: "speakers", withExtension: "py") else {
-            throw STTError("Run ./jimaku setup-speakers to prepare anonymous speaker labels.")
+            throw JimakuError("Run ./jimaku setup-speakers to prepare anonymous speaker labels.")
         }
         let requests = Pipe()
         let replies = Pipe()
@@ -42,7 +42,7 @@ private final class SpeakerWorker {
     }
 
     func waitUntilReady() async throws {
-        guard try await exchange(nil).ready == true else { throw STTError("Speaker worker not ready.") }
+        guard try await exchange(nil).ready == true else { throw JimakuError("Speaker worker not ready.") }
     }
 
     func analyze(_ samples: [Float], from: Double, through: Double) async throws -> Reply {
@@ -53,13 +53,13 @@ private final class SpeakerWorker {
         guard let start = response.start, let end = response.end,
               abs(start - from) < 0.000001, start <= end, end <= through + 0.000001,
               let turns = response.turns, turns.count <= 512 else {
-            throw STTError("Missing speaker intervals.")
+            throw JimakuError("Missing speaker intervals.")
         }
         var previousEnd = start
         for turn in turns {
             guard previousEnd <= turn.start, turn.start < turn.end, turn.end <= end,
                   turn.speaker.map({ (1...8).contains($0) }) ?? true else {
-                throw STTError("Invalid speaker interval.")
+                throw JimakuError("Invalid speaker interval.")
             }
             previousEnd = turn.end
         }
@@ -84,7 +84,7 @@ private final class SpeakerWorker {
                 }
             }
         }
-        guard let line = try await lines.next() else { throw STTError("Speaker worker stopped responding.") }
+        guard let line = try await lines.next() else { throw JimakuError("Speaker worker stopped responding.") }
         return try JSONDecoder().decode(Reply.self, from: Data(line.utf8))
     }
 }
@@ -168,7 +168,7 @@ final class SpeakerAnalysis {
                     try await launched.waitUntilReady()
                     worker = launched
                 }
-                guard let worker else { throw STTError("Speaker worker unavailable.") }
+                guard let worker else { throw JimakuError("Speaker worker unavailable.") }
                 let end = Double(window.start + window.samples.count) / Double(AudioWindows.sampleRate)
                 await analyze(window.samples, through: end, with: worker)
                 if unavailable { return }
