@@ -108,6 +108,20 @@ missing_plamo_files() (
     done
 )
 
+apply_whisper_patches() (
+    source_dir=$1
+    patch_file="$script_dir/native/whisper_worker/patches/whisper.cpp-no-speech-prob.patch"
+    if git -C "$source_dir" apply --check "$patch_file" >/dev/null 2>&1; then
+        git -C "$source_dir" apply "$patch_file"
+        return 0
+    fi
+    if git -C "$source_dir" apply --reverse --check "$patch_file" >/dev/null 2>&1; then
+        return 0
+    fi
+    printf '%s\n' "jimaku: Cannot apply $patch_file to the pinned whisper.cpp source." >&2
+    exit 1
+)
+
 write_receipt() (
     python3 - "$1" "$(missing_plamo_files "$1")" <<'PY'
 import hashlib
@@ -235,6 +249,7 @@ build_app() (
         exit 1
     fi
     whisper_src=$(realpath "$whisper_src")
+    apply_whisper_patches "$whisper_src"
     build_root="$target_cache/builds/$(checkout_key)"
     mkdir -p "$target_state" "$build_root/modules"
     build_root=$(realpath "$build_root")
