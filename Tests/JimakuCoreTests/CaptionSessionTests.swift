@@ -517,7 +517,7 @@ final class CaptionSessionTests: XCTestCase {
         XCTAssertEqual(calls.map(\.context), ["", "", "The show is starting."])
     }
 
-    func testAutomaticTranslationFollowsEachBlocksLanguage() async {
+    func testAutomaticTranslationPinsFirstDetectedLanguageDuringContinuousSpeech() async {
         let recognizer = BilingualRecognizer()
         let toJapanese = ImmediateTranslator()
         let toEnglish = ImmediateTranslator()
@@ -538,44 +538,78 @@ final class CaptionSessionTests: XCTestCase {
 
         let english = await toJapanese.calls
         let japanese = await toEnglish.calls
-        XCTAssertEqual(english.map(\.source), ["The meeting is starting.", "Please take a seat."])
-        XCTAssertEqual(english.map(\.context), ["", "The meeting is starting."])
-        XCTAssertEqual(japanese.map(\.source), ["資料を配ります。"])
-        XCTAssertEqual(japanese.map(\.context), [""])
+        let sources = [
+            "The meeting is starting.",
+            "資料を配ります。",
+            "Please take a seat.",
+            "Bonjour.",
+        ]
+        XCTAssertEqual(english.map(\.source), sources)
+        XCTAssertEqual(english.map(\.context), [
+            "",
+            sources[0],
+            "\(sources[0])\n\(sources[1])",
+            "\(sources[0])\n\(sources[1])\n\(sources[2])",
+        ])
+        XCTAssertTrue(japanese.isEmpty)
         XCTAssertEqual(finals[1]?.sourceLanguage, .english)
-        XCTAssertEqual(finals[2]?.sourceLanguage, .japanese)
-        XCTAssertEqual(finals[3]?.translation, "訳: Please take a seat.")
-        XCTAssertEqual(finals[4]?.source, "Bonjour.")
-        XCTAssertNil(finals[4]?.translation)
+        XCTAssertEqual(finals[2]?.sourceLanguage, .english)
+        XCTAssertEqual(finals[3]?.sourceLanguage, .english)
+        XCTAssertEqual(finals[4]?.sourceLanguage, .english)
+        XCTAssertEqual(finals[4]?.translation, "訳: Bonjour.")
     }
 
-    func testAutomaticTranslationIgnoresDraftFromAnEarlierLanguageGuess() async {
+    func testAutomaticTranslationKeepsPinnedLanguageForGrowingDraft() async {
         let recognizer = BilingualRecognizer { window in
             if window.span.count < Int(0.8 * Double(AudioWindows.sampleRate)) {
                 return DetectedSpeech(text: "Early English guess.", language: .english)
             }
             return DetectedSpeech(text: "資料を配ります。", language: .japanese)
         }
-        let toJapanese = GatedDraftTranslator()
-        let toEnglish = ImmediateTranslator()
-        let session = CaptionSession(detecting: recognizer, translators: [.english: toJapanese, .japanese: toEnglish])
+        let session = CaptionSession(detecting: recognizer, translators: [:])
         var events = session.events.makeAsyncIterator()
 
         await session.append(audio(0.6))
         let first = caption(await events.next())
-        XCTAssertEqual(first?.sourceLanguage, .english)
-        await toJapanese.waitUntilStarted("Early English guess.")
-
         await session.append(audio(0.6))
         let second = caption(await events.next())
-        XCTAssertEqual(second?.sourceLanguage, .japanese)
-        await toJapanese.release("Early English guess.", translation: "古い推定の訳")
-        let translated = caption(await events.next())
-        XCTAssertEqual(translated?.sourceLanguage, .japanese)
-        XCTAssertEqual(translated?.translation, "訳: 資料を配ります。")
-
         await session.finish()
         while await events.next() != nil {}
+
+        XCTAssertEqual(first?.source, "Early English guess.")
+        XCTAssertEqual(first?.sourceLanguage, .english)
+        XCTAssertEqual(second?.source, "資料を配ります。")
+        XCTAssertEqual(second?.sourceLanguage, .english)
+    }
+
+    func testAutomaticTranslationRedetectsLanguageAfterLongSilence() async {
+        let recognizer = ResettableBilingualRecognizer()
+        let toJapanese = ImmediateTranslator()
+        let toEnglish = ImmediateTranslator()
+        let session = CaptionSession(
+            detecting: recognizer,
+            translators: [.english: toJapanese, .japanese: toEnglish]
+        )
+
+        let utterance = audio(0.6) + audio(0.8, amplitude: 0)
+        await session.append(utterance + audio(14, amplitude: 0) + utterance + utterance)
+        await session.finish()
+        var finals: [Int: Caption] = [:]
+        for await event in session.events {
+            if case let .caption(caption) = event, caption.stage == .final {
+                finals[caption.block] = caption
+            }
+        }
+
+        let resetCount = await recognizer.resetCount
+        XCTAssertEqual(resetCount, 1)
+        XCTAssertEqual(finals[1]?.sourceLanguage, .english)
+        XCTAssertEqual(finals[2]?.sourceLanguage, .japanese)
+        XCTAssertEqual(finals[3]?.sourceLanguage, .japanese)
+        let english = await toJapanese.calls
+        let japanese = await toEnglish.calls
+        XCTAssertEqual(english.map(\.source), ["The meeting is starting."])
+        XCTAssertEqual(japanese.map(\.source), ["資料を配ります。", "次の資料を確認します。"])
     }
 
     func testStreamingRecognizerEmitsDraftPartialsWithMonotonicRevisions() async {
@@ -677,6 +711,23 @@ private actor FirstDraftGatedRecognizer: SpeechRecognizer {
     func waitUntilSecondDraft() async {
         if secondDraftStarted { return }
         await withCheckedContinuation { secondDraftWaiter = $0 }
+private actor ResettableBilingualRecognizer: LanguageDetectingSpeechRecognizer, LanguageDetectionResetting {
+    private(set) var resetCount = 0
+
+    func resetLanguageDetection() {
+        resetCount += 1
+    }
+
+    func recognize(_ window: AudioWindow) async throws -> String {
+        try await recognizeWithLanguage(window).text
+    }
+
+    func recognizeWithLanguage(_ window: AudioWindow) async throws -> DetectedSpeech {
+        switch window.block {
+        case 1: return DetectedSpeech(text: "The meeting is starting.", language: .english)
+        case 2: return DetectedSpeech(text: "資料を配ります。", language: .japanese)
+        default: return DetectedSpeech(text: "次の資料を確認します。", language: .japanese)
+        }
     }
 }
 

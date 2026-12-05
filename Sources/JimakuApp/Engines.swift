@@ -1,7 +1,7 @@
 import Foundation
 import JimakuCore
 
-actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechRecognizer {
+actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechRecognizer, LanguageDetectionResetting {
     private struct Event: Decodable {
         struct Diagnostics: Decodable {
             let avg_logprob: Double?
@@ -18,6 +18,7 @@ actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechR
     private static let flagDraft: UInt32 = 1 << 0
     private static let flagBoundaryContext: UInt32 = 1 << 1
     private static let flagUseVad: UInt32 = 1 << 2
+    private static let flagRedetectLanguage: UInt32 = 1 << 3
     private static let maxPromptBytes = 4096
 
     private let process: Process
@@ -25,6 +26,7 @@ actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechR
     private var lines: AsyncLineSequence<FileHandle.AsyncBytes>.AsyncIterator
     private var nextJobID: UInt32 = 1
     private var useVad: Bool
+    private var redetectLanguage = false
     private var stopped = false
 
     static func defaultModelURL(in models: URL) -> URL {
@@ -101,6 +103,10 @@ actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechR
         try await transcribe(window, prompt: "")
     }
 
+    func resetLanguageDetection() {
+        redetectLanguage = true
+    }
+
     private func transcribe(_ window: AudioWindow, prompt: String) async throws -> DetectedSpeech {
         let jobID = nextJobID
         nextJobID &+= 1
@@ -113,6 +119,10 @@ actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechR
         if window.stage == .draft { flags |= Self.flagDraft }
         if window.hasBoundaryContext { flags |= Self.flagBoundaryContext }
         if useVad { flags |= Self.flagUseVad }
+        if redetectLanguage {
+            flags |= Self.flagRedetectLanguage
+            redetectLanguage = false
+        }
 
         let rate = Double(AudioWindows.sampleRate)
         let spanStartMs: UInt32

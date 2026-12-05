@@ -215,6 +215,7 @@ int main(int argc, char** argv) {
     std::vector<uint8_t> header_buf(kHeaderSize);
     std::vector<float> pcm(kMaxSamples);
     bool used_vad_on_default_state = false;
+    std::string cached_auto_language;
 
     while (true) {
         const size_t header_bytes = std::fread(header_buf.data(), 1, kHeaderSize, stdin);
@@ -287,7 +288,18 @@ int main(int argc, char** argv) {
             return 6;
         }
 
-        whisper_full_params params = make_base_params(language);
+        const bool redetect_language =
+            req.kind == RequestKind::Opal && live_meta.redetect_language();
+        if (redetect_language) {
+            cached_auto_language.clear();
+        }
+        const bool uses_auto_detection = language == "auto" && cached_auto_language.empty();
+        std::string request_language = language;
+        if (language == "auto" && !cached_auto_language.empty()) {
+            request_language = cached_auto_language;
+        }
+
+        whisper_full_params params = make_base_params(request_language);
         if (req.kind == RequestKind::Opal) {
             const double duration_s =
                 static_cast<double>(req.sample_count) / static_cast<double>(jimaku_whisper::kSampleRate);
@@ -463,14 +475,19 @@ int main(int argc, char** argv) {
             ++emitted_segments;
         }
 
-        const char* detected = nullptr;
-        if (req.kind == RequestKind::Opal && language == "auto" && emitted_segments > 0) {
+        const char* detected_lang = nullptr;
+        if (language == "auto") {
             const int lang_id = active_state
                 ? whisper_full_lang_id_from_state(active_state)
                 : whisper_full_lang_id(res.ctx);
-            detected = whisper_lang_str(lang_id);
+            detected_lang = whisper_lang_str(lang_id);
+            if (uses_auto_detection && emitted_segments > 0 && detected_lang && detected_lang[0] != '\0') {
+                cached_auto_language = detected_lang;
+            }
         }
-        emit_event(jimaku_whisper::build_chunk_done(req.job_id, emitted_segments, detected ? detected : ""));
+        const char* reported_lang =
+            req.kind == RequestKind::Opal && emitted_segments > 0 ? detected_lang : nullptr;
+        emit_event(jimaku_whisper::build_chunk_done(req.job_id, emitted_segments, reported_lang ? reported_lang : ""));
     }
 
     return 0;

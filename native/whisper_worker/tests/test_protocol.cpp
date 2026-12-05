@@ -27,6 +27,7 @@ using jimaku_whisper::kHeaderSize;
 using jimaku_whisper::kLiveFlagBoundaryContext;
 using jimaku_whisper::kLiveFlagDraft;
 using jimaku_whisper::kLiveFlagUseVad;
+using jimaku_whisper::kLiveFlagRedetectLanguage;
 using jimaku_whisper::kLiveMetadataSize;
 using jimaku_whisper::kMaxPromptBytes;
 using jimaku_whisper::kMaxSamples;
@@ -141,7 +142,7 @@ void test_vocab_and_live_metadata() {
 
     // LiveMetadata (24 bytes LE)
     uint8_t live_buf[24] = {};
-    const uint32_t flags = kLiveFlagDraft | kLiveFlagBoundaryContext | kLiveFlagUseVad;
+    const uint32_t flags = kLiveFlagDraft | kLiveFlagBoundaryContext | kLiveFlagUseVad | kLiveFlagRedetectLanguage;
     write_u32_le(live_buf, 0, flags);
     write_u32_le(live_buf, 4, 512);
     write_u32_le(live_buf, 8, 1200);
@@ -155,6 +156,7 @@ void test_vocab_and_live_metadata() {
     CHECK(lm.is_draft());
     CHECK(lm.has_boundary_context());
     CHECK(lm.use_vad());
+    CHECK(lm.redetect_language());
     CHECK(lm.audio_ctx_hint == 512);
     CHECK(lm.span_start_ms == 1200);
     CHECK(lm.span_end_ms == 6400);
@@ -167,6 +169,7 @@ void test_vocab_and_live_metadata() {
     CHECK(!lm.is_draft());
     CHECK(lm.has_boundary_context());
     CHECK(!lm.use_vad());
+    CHECK(!lm.redetect_language());
 
     // Over max prompt length rejected
     write_u32_le(live_buf, 16, kMaxPromptBytes + 1);

@@ -41,6 +41,7 @@ inline constexpr size_t kLiveMetadataSize = 24;   // '<IIIIII'
 inline constexpr uint32_t kLiveFlagDraft = 1u << 0;
 inline constexpr uint32_t kLiveFlagBoundaryContext = 1u << 1;
 inline constexpr uint32_t kLiveFlagUseVad = 1u << 2;
+inline constexpr uint32_t kLiveFlagRedetectLanguage = 1u << 3;
 
 inline constexpr uint32_t kMinAudioCtx = 256;
 inline constexpr uint32_t kMaxAudioCtx = 1500;
@@ -78,6 +79,7 @@ struct LiveMetadata {
     bool is_draft() const { return (flags & kLiveFlagDraft) != 0; }
     bool has_boundary_context() const { return (flags & kLiveFlagBoundaryContext) != 0; }
     bool use_vad() const { return (flags & kLiveFlagUseVad) != 0; }
+    bool redetect_language() const { return (flags & kLiveFlagRedetectLanguage) != 0; }
 };
 
 inline uint32_t read_u32_le(const uint8_t* buf, size_t off) {

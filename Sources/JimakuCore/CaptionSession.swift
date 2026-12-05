@@ -23,6 +23,10 @@ public protocol LanguageDetectingSpeechRecognizer: SpeechRecognizer {
     func recognizeWithLanguage(_ window: AudioWindow) async throws -> DetectedSpeech
 }
 
+public protocol LanguageDetectionResetting: Sendable {
+    func resetLanguageDetection() async
+}
+
 public protocol ContextualSpeechRecognizer: SpeechRecognizer {
     func recognize(_ window: AudioWindow, prompt: String) async throws -> String
 }
@@ -268,6 +272,7 @@ public actor CaptionSession {
     public nonisolated let events: AsyncStream<CaptionEvent>
 
     private static let maximumPendingFinals = 6
+    private static let languageRedetectionGap: Double = 12
 
     private struct Translation: Sendable {
         var caption: Caption
@@ -339,6 +344,8 @@ public actor CaptionSession {
     private var activeTranslationLastPartial: String?
     private var lastRecognition: RecognitionCache?
     private var lastTranslation: Translation?
+    private var lockedSourceLanguage: CaptionLanguage?
+    private var lastSpeechEnd: Double?
     private var asrContext = ""
     private var translationContexts: [CaptionLanguage?: TranslationContext] = [:]
 
@@ -439,10 +446,20 @@ public actor CaptionSession {
             recognized(job, text: cached.text, language: cached.language, elapsedSeconds: nil)
             return
         }
+        let languageResetter: (any LanguageDetectionResetting)?
+        if shouldResetLanguageDetection(for: job) {
+            languageResetter = languageRecognizer as? any LanguageDetectionResetting
+            if languageResetter != nil { lockedSourceLanguage = nil }
+        } else {
+            languageResetter = nil
+        }
         let currentPrompt = asrContext
         Task {
             let started = ContinuousClock.now
             do {
+                if let languageResetter {
+                    await languageResetter.resetLanguageDetection()
+                }
                 if let languageRecognizer {
                     let result = try await languageRecognizer.recognizeWithLanguage(job)
                     recognized(job, text: result.text, language: result.language, elapsedSeconds: Self.seconds(since: started))
@@ -467,6 +484,12 @@ public actor CaptionSession {
                 fail("音声認識に失敗した．\(error.localizedDescription)")
             }
         }
+    }
+
+    private func shouldResetLanguageDetection(for job: AudioWindow) -> Bool {
+        guard languageRecognizer != nil, let lastSpeechEnd else { return false }
+        let start = Double(job.span.lowerBound) / Double(AudioWindows.sampleRate)
+        return start - lastSpeechEnd >= Self.languageRedetectionGap
     }
 
     private func recognizedPartial(_ job: AudioWindow, id: Int, text: String) {
@@ -504,16 +527,27 @@ public actor CaptionSession {
             ))
         }
         let source = CaptionTextFilter.clean(text)
-        lastRecognition = RecognitionCache(window: job, text: source, language: language)
+        var effectiveLanguage = language
+        if languageRecognizer != nil {
+            if let lockedSourceLanguage {
+                effectiveLanguage = lockedSourceLanguage
+            } else if let language {
+                lockedSourceLanguage = language
+            }
+        }
+        let jobEnd = Double(job.span.upperBound) / Double(AudioWindows.sampleRate)
+        lastSpeechEnd = max(lastSpeechEnd ?? jobEnd, jobEnd)
+
+        lastRecognition = RecognitionCache(window: job, text: source, language: effectiveLanguage)
         if job.stage == .final || (job.block > closedThrough && !source.isEmpty) {
             revision += 1
-            let caption = Caption(window: job, revision: revision, source: source, sourceLanguage: language)
+            let caption = Caption(window: job, revision: revision, source: source, sourceLanguage: effectiveLanguage)
             if job.stage == .draft {
                 latestDraftRevision = revision
                 lastDraftSourceBlock = job.block
                 lastDraftSourceText = source
-                lastDraftSourceLanguage = language
-                if translationDraft?.caption.sourceLanguage != language { translationDraft = nil }
+                lastDraftSourceLanguage = effectiveLanguage
+                if translationDraft?.caption.sourceLanguage != effectiveLanguage { translationDraft = nil }
             } else if languageRecognizer == nil, !source.isEmpty {
                 let joined = asrContext.isEmpty ? source : "\(asrContext) \(source)"
                 asrContext = String(joined.suffix(180))
@@ -522,13 +556,13 @@ public actor CaptionSession {
             let hasWords = source.contains(where: { $0.isLetter || $0.isNumber })
             let endsPhrase = source.last.map { ".!?。！？、,".contains($0) } ?? false
             let readyToTranslate = job.stage == .final || source.count >= 6 || endsPhrase
-            let selectedTranslator = language.flatMap { translators[$0] } ?? translator
+            let selectedTranslator = effectiveLanguage.flatMap { translators[$0] } ?? translator
             if let selectedTranslator, hasWords, readyToTranslate {
-                let context = translationContexts[language, default: TranslationContext()].reference(startingAt: caption.start)
+                let context = translationContexts[effectiveLanguage, default: TranslationContext()].reference(startingAt: caption.start)
                 let request = Translation(caption: caption, context: context, translator: selectedTranslator)
                 if job.stage == .final {
                     translationFinals.append(request)
-                    translationContexts[language, default: TranslationContext()].remember(caption)
+                    translationContexts[effectiveLanguage, default: TranslationContext()].remember(caption)
                 } else {
                     translationDraft = request
                 }
