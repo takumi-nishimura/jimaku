@@ -399,8 +399,8 @@ final class CaptionSessionTests: XCTestCase {
         XCTAssertNil(end)
     }
 
-    func testStopReusesRecognitionForAnIdenticalSpan() async {
-        let recognizer = ScriptedRecognizer()
+    func testStopReusesRecognitionForAnIdenticalSpanWhenDraftDecodingIsFinalEquivalent() async {
+        let recognizer = StageIndependentRecognizer()
         let session = CaptionSession(recognizer: recognizer, translator: nil)
         var events = session.events.makeAsyncIterator()
         await session.append(audio(1.2))
@@ -414,6 +414,24 @@ final class CaptionSessionTests: XCTestCase {
         XCTAssertEqual(draft?.source, final?.source)
         let submitted = await recognizer.submitted
         XCTAssertEqual(submitted, [.draft])
+    }
+
+    func testStopDoesNotPromoteDraftResultWhenDecodingDependsOnStage() async {
+        let recognizer = ScriptedRecognizer()
+        let session = CaptionSession(recognizer: recognizer, translator: nil)
+        var events = session.events.makeAsyncIterator()
+        await session.append(audio(1.2))
+        let draft = caption(await events.next())
+        await session.finish()
+        let final = caption(await events.next())
+        let end = await events.next()
+        XCTAssertNil(end)
+        XCTAssertEqual(draft?.stage, .draft)
+        XCTAssertEqual(draft?.source, "This is the draft.")
+        XCTAssertEqual(final?.stage, .final)
+        XCTAssertEqual(final?.source, "This is the corrected text.")
+        let submitted = await recognizer.submitted
+        XCTAssertEqual(submitted, [.draft, .final])
     }
 
     func testOnTimingCallbackFiresForRecognitionAndTranslation() async {
@@ -740,6 +758,15 @@ private actor ScriptedRecognizer: SpeechRecognizer {
     func recognize(_ window: AudioWindow) async throws -> String {
         submitted.append(window.stage)
         return window.stage == .draft ? "This is the draft." : "This is the corrected text."
+    }
+}
+
+private actor StageIndependentRecognizer: DraftRecognitionReusable {
+    private(set) var submitted: [CaptionStage] = []
+
+    func recognize(_ window: AudioWindow) async throws -> String {
+        submitted.append(window.stage)
+        return "This is the recognition."
     }
 }
 

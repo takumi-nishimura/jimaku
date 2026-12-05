@@ -4,6 +4,9 @@ public protocol SpeechRecognizer: Sendable {
     func recognize(_ window: AudioWindow) async throws -> String
 }
 
+/// Marks recognizers whose draft and final decode paths are equivalent for an identical window.
+public protocol DraftRecognitionReusable: SpeechRecognizer {}
+
 public enum CaptionLanguage: String, Codable, Sendable {
     case english = "en"
     case japanese = "ja"
@@ -440,7 +443,7 @@ public actor CaptionSession {
         activeRecognitionID += 1
         let recognitionID = activeRecognitionID
         activeRecognitionLastPartial = nil
-        if job.stage == .final, let cached = lastRecognition,
+        if job.stage == .final, recognizer is any DraftRecognitionReusable, let cached = lastRecognition,
            cached.window.block == job.block, cached.window.span == job.span,
            cached.window.audioStart == job.audioStart, cached.window.audioEnd == job.audioEnd {
             recognized(job, text: cached.text, language: cached.language, elapsedSeconds: nil)
