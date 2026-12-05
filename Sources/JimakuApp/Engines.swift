@@ -3,11 +3,6 @@ import JimakuCore
 
 actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechRecognizer, LanguageDetectionResetting {
     private struct Event: Decodable {
-        struct Diagnostics: Decodable {
-            let avg_logprob: Double?
-        }
-
-        let diagnostics: Diagnostics?
         let type: String
         let vad_loaded: Bool?
         let raw_text: String?
@@ -211,8 +206,7 @@ actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechR
         while true {
             let event = try await readEvent()
             if event.type == "segment" {
-                if let text = event.raw_text, !text.isEmpty,
-                   !CaptionTextFilter.isUnlikelyOutro(text, averageLogProbability: event.diagnostics?.avg_logprob) {
+                if let text = event.raw_text, !text.isEmpty {
                     texts.append(text)
                 }
                 continue

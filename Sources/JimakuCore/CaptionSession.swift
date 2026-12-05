@@ -55,13 +55,6 @@ public enum CaptionTextFilter {
         options: [.caseInsensitive]
     )
 
-    public static func isUnlikelyOutro(_ text: String, averageLogProbability: Double?) -> Bool {
-        // Use the worker's decoder log-probability threshold as a conservative cutoff.
-        guard let averageLogProbability, averageLogProbability < -1.0 else { return false }
-        let phrase = text.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
-        return phrase == "ご視聴ありがとうございます"
-    }
-
     public static func clean(_ raw: String) -> String {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if let regex = markerPattern, !text.isEmpty {
