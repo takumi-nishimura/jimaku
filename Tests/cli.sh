@@ -44,6 +44,7 @@ expect "$(printf 'launched\n<--translate-final-only>')" --translate-final-only
 "$cli" --help | grep -Fqx 'Live captions and two-way English–Japanese translation for macOS'
 "$cli" --help | grep -Fq -- '[--draft-model MODEL]'
 "$cli" --help | grep -Fq -- '[--engine whispercpp|cohere]'
+"$cli" --help | grep -Fq -- '[--cohere-transcript-mode verbatim|clean]'
 "$cli" --help | grep -Fq -- '--with-cohere'
 "$cli" --help | grep -Fq -- '[--whole-file]'
 
