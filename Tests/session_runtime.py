@@ -65,8 +65,7 @@ class SessionRuntimeTests(unittest.TestCase):
             )
             cases = [
                 (prefix, "--engine cohere"),
-                (cohere, "--no-speakers"),
-                ((*cohere, "--no-speakers"), "--to off"),
+                (cohere, "--to off"),
                 *(((*compatible, option), option) for option in incompatible_options),
                 ((*compatible, "--draft-model", "nano"), "--draft-model"),
                 ((*compatible, "--file", "other.caf"), "--file"),
@@ -78,6 +77,12 @@ class SessionRuntimeTests(unittest.TestCase):
                     self.assertIn(detail, result.stderr)
                     self.assertIn("--whole-file", result.stderr)
                     self.assertFalse((root / "reprocessed").exists())
+
+            speakers = run(*cohere, "--speakers", "--to", "off")
+            self.assertNotEqual(speakers.returncode, 0)
+            self.assertIn("--whole-file に必要な Silero VAD", speakers.stderr)
+            self.assertNotIn("--no-speakers", speakers.stderr)
+            self.assertTrue((root / "reprocessed").exists())
 
     def test_engine_selection_and_draft_model_validation(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -260,6 +265,208 @@ serve(sys.stdin.buffer, sys.stdout, generate, args.language)
                 take_trace(),
                 [["cohere", "auto", "verbatim"]],
             )
+
+    def test_whole_file_reprocess_writes_aligned_speaker_windows(self):
+        repo = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            state = root / "state"
+            contents = state / "jimaku.app/Contents"
+            resources = contents / "Resources"
+            resources.mkdir(parents=True)
+            binary = contents / "MacOS/jimaku"
+            binary.parent.mkdir()
+            shutil.copy2(APP_BINARY, binary)
+            shutil.copyfile(repo / "runtime/Info.plist", contents / "Info.plist")
+            for environment in ("python", "speaker-python"):
+                python = state / environment / "bin/python"
+                python.parent.mkdir(parents=True)
+                python.symlink_to(sys.executable)
+            for model in ("cohere", "diarization"):
+                directory = state / "models" / model
+                directory.mkdir(parents=True)
+                (directory / "config.json").touch()
+                (directory / "model.safetensors").touch()
+
+            (resources / "cohere_asr_worker.py").write_text(
+                """import argparse
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from runtime.cohere_asr_worker import serve
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--model", type=Path)
+parser.add_argument("--language")
+parser.add_argument("--transcript-mode", choices=("verbatim", "clean"), default="verbatim")
+args = parser.parse_args()
+
+def generate(pcm, *, language, word_timestamps):
+    return SimpleNamespace(text="確定字幕です", segments=[])
+
+serve(sys.stdin.buffer, sys.stdout, generate, args.language)
+"""
+            )
+            (resources / "speakers.py").write_text(
+                """import json
+import os
+import struct
+import sys
+import time
+
+print(json.dumps({"ready": True}), flush=True)
+received = 0
+
+def read_exact(size):
+    data = bytearray()
+    while len(data) < size:
+        chunk = sys.stdin.buffer.read(size - len(data))
+        if not chunk:
+            raise EOFError("truncated speaker request")
+        data.extend(chunk)
+    return bytes(data)
+
+while True:
+    header = sys.stdin.buffer.read(4)
+    if not header:
+        break
+    if len(header) != 4:
+        raise EOFError("truncated speaker header")
+    (size,) = struct.unpack("<I", header)
+    read_exact(size)
+    start = received / 16000
+    received += size // 4
+    end = received / 16000
+    if size:
+        time.sleep(0.1)
+    turns = []
+    if end - start > 0.6:
+        turns = [
+            {
+                "start": round(start + 0.25, 6),
+                "end": round(end - 0.25, 6),
+                "speaker": int(start // 5) % 2 + 1,
+            }
+        ]
+    with open(os.environ["TEST_SPEAKER_TRACE"], "a") as trace:
+        print(size, file=trace)
+    print(json.dumps({"start": start, "end": end, "turns": turns}), flush=True)
+    if size == 0:
+        break
+"""
+            )
+            segmenter = state / "jimaku-whisper-worker"
+            segmenter.write_text("#!/bin/sh\nprintf '16000,32000\\n'\n")
+            segmenter.chmod(0o755)
+            (state / "models/ggml-silero-v6.2.0.bin").touch()
+
+            sample_count = int(20.8 * 16000)
+            wav = root / "input.wav"
+            with wave.open(str(wav), "wb") as stream:
+                stream.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+                stream.writeframes(array.array("h", [0] * sample_count).tobytes())
+            original = root / "original"
+            original.mkdir()
+            subprocess.run(
+                ["afconvert", "-f", "caff", "-d", "LEI16@16000", str(wav), str(original / "audio.caf")],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            metadata = {
+                "schema": 1,
+                "id": "original",
+                "input": "microphone",
+                "language": "ja",
+                "target": "off",
+                "engine": "cohere",
+                "startedAt": "2026-01-01T00:00:00Z",
+                "recording": True,
+                "speakers": False,
+            }
+            (original / "session.json").write_text(json.dumps(metadata))
+            (original / "end.json").write_text("{}")
+            speaker_trace = root / "speaker-requests.txt"
+
+            def run(*args):
+                return subprocess.run(
+                    [str(binary), *args],
+                    env={
+                        **os.environ,
+                        "JIMAKU_STATE": str(state),
+                        "PYTHONPATH": str(repo),
+                        "TEST_SPEAKER_TRACE": str(speaker_trace),
+                    },
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+
+            def output_directory(result):
+                prefix = "jimaku: Session: "
+                paths = [
+                    line.removeprefix(prefix)
+                    for line in result.stderr.splitlines()
+                    if line.startswith(prefix)
+                ]
+                self.assertEqual(len(paths), 1, result.stderr)
+                return Path(paths[0])
+
+            def events_in(directory):
+                journal = directory / "events.jsonl"
+                return [json.loads(line) for line in journal.read_text().splitlines()]
+
+            result = run(
+                "reprocess", str(original), "--engine", "cohere", "--whole-file",
+                "--speakers", "--to", "off",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            events = events_in(output_directory(result))
+            speaker_events = [event for event in events if event["kind"] == "speaker_window"]
+            self.assertEqual(len(speaker_events), 5)
+            expected_spans = [
+                (0.0, 5.0),
+                (5.0, 10.0),
+                (10.0, 15.0),
+                (15.0, 20.0),
+                (20.0, 20.8),
+            ]
+            for event, (start, end) in zip(speaker_events, expected_spans):
+                self.assertEqual(event["status"], "ready")
+                self.assertAlmostEqual(event["start"], start, places=6)
+                self.assertAlmostEqual(event["end"], end, places=6)
+            self.assertNotIn(
+                "backlog_skipped", [event["status"] for event in speaker_events]
+            )
+            self.assertEqual(
+                [event["turns"][0]["speaker"] for event in speaker_events],
+                [1, 2, 1, 2, 1],
+            )
+            self.assertEqual(
+                [int(size) for size in speaker_trace.read_text().splitlines()],
+                [320000, 320000, 320000, 320000, 51200, 0],
+            )
+            utterances = [event for event in events if event["kind"] == "utterance"]
+            self.assertEqual(len(utterances), 1)
+            self.assertAlmostEqual(utterances[0]["start"], 0.85, places=6)
+            self.assertAlmostEqual(utterances[0]["end"], 2.15, places=6)
+            end_events = [event for event in events if event["kind"] == "end"]
+            self.assertEqual(len(end_events), 1)
+            self.assertEqual(end_events[0]["status"], "complete")
+            self.assertAlmostEqual(end_events[0]["end"], 20.8, places=6)
+
+            speaker_trace.unlink()
+            without_speakers = run(
+                "reprocess", str(original), "--engine", "cohere", "--whole-file",
+                "--no-speakers", "--to", "off",
+            )
+            self.assertEqual(without_speakers.returncode, 0, without_speakers.stderr)
+            events = events_in(output_directory(without_speakers))
+            self.assertFalse(
+                [event for event in events if event["kind"] == "speaker_window"]
+            )
+            self.assertFalse(speaker_trace.exists())
 
     def test_reprocess_inherits_the_saved_engine_unless_overridden(self):
         with tempfile.TemporaryDirectory() as scratch:
