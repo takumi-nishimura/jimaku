@@ -77,14 +77,14 @@ jimaku reprocess ./meeting --from ja --to off   # 保存済みの録音から再
 ### Cohere で録音全体から再文字起こし
 
 ```sh
-jimaku reprocess ./meeting --engine cohere --whole-file --from ja --to off --no-speakers --json
+jimaku reprocess ./meeting --engine cohere --whole-file --from ja --to off --json
 ```
 
 通常の `reprocess` は録音をライブと同じ時系列順の区切りで処理する．`--whole-file` は録音全体を16 kHz・モノラルの一時PCMに読み込み，Silero VADで全区間を確定してから，発話ごとに Cohere Full で1回ずつ認識する．セットアップで取得する Silero VAD と既存のネイティブワーカーを使う．
 
 - Silero VADはCPUで動かし，開始しきい値0.50，終了しきい値0.35，最短発話の設定値120 ms，区切りの無音160 ms，検出区間の上限設定60秒を使う．ワーカー内部の余白と重なりは0で，固定版 whisper.cpp は200 ms未満の隣接区間をまとめ，境界を10 ms単位で返す．
 - 14秒を超える検出区間は先頭から14秒ずつ分ける．前の区間との間隔が420 ms以下で，結合後が14秒以内なら結合する．前後に各150 msを足し，録音の端と隣の区間との中点で余白を切る．短い相づちや小さい声が検出されない場合がある．
-- 翻訳と話者分離を引き継いだセッションでは `--to off` と `--no-speakers` で無効にする．暫定認識，入力や保存先の差し替え，再録音，VADの無効化は指定できない．
+- 翻訳を引き継いだセッションでは `--to off` で無効にする．話者分離は元の設定を引き継ぎ，`--speakers`／`--no-speakers` で上書きできる．有効時は，一時PCMへ書き込むのと同じ16 kHz音声を通常の話者解析へ順に渡し，`speaker_window` を録音内の時刻で記録する．暫定認識，入力や保存先の差し替え，再録音，VADの無効化は指定できない．
 - 出力は通常と同じヘッドレスの再処理セッションで，`jimaku watch` から読める．`session.json` に `"segmentation":"whole-file"` を記録する．字幕の開始・終了は余白を含む認識区間の録音内時刻で，終了イベントには録音全体の長さを記録する．`--json` は空の確定結果も出力し，保存イベントには本文のある結果を残す．
 
 ### 匿名の話者分離

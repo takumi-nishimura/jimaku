@@ -125,7 +125,6 @@ private struct LiveOptions {
         if wholeFile {
             guard defaults != nil else { throw JimakuError("--whole-file は reprocess 専用のオプションです．") }
             guard engine == .cohere else { throw JimakuError("--whole-file には --engine cohere を指定する．") }
-            guard !speakers else { throw JimakuError("--whole-file では話者分離を利用できない．--no-speakers を指定する．") }
             guard target == nil else { throw JimakuError("--whole-file では翻訳を利用できない．--to off を指定する．") }
             let incompatible = [
                 ("--drafts", draftsOverride == true), ("--draft-model", draftModel != nil),
@@ -213,7 +212,7 @@ struct Jimaku {
             Use --engine cohere --draft-model nano for Nano drafts.
             Cohere transcript mode defaults to verbatim.
             Drafts are enabled in the overlay and require --drafts with --headless.
-            Whole-file reprocessing requires Cohere with translation, speakers, and drafts disabled.
+            Whole-file reprocessing requires Cohere with translation and drafts disabled.
             """)
             return
         }
@@ -517,7 +516,15 @@ private final class LiveSession {
         let speakers = options.speakers ? storage.map { SpeakerAnalysis(state: state, storage: $0) } : nil
         let source = try startInput()
         if let wholeFileAudio {
-            try await processWholeFile(wholeFileAudio, source: source, session: session, storage: storage)
+            do {
+                try await processWholeFile(
+                    wholeFileAudio, source: source, session: session, storage: storage, speakers: speakers
+                )
+            } catch {
+                try await speakers?.finish()
+                throw error
+            }
+            try await speakers?.finish()
             return
         }
         let waitMessage: String
@@ -587,13 +594,15 @@ private final class LiveSession {
     }
 
     private func processWholeFile(
-        _ audio: WholeFileAudio, source: any AudioInput, session: CaptionSession, storage: SessionStorage?
+        _ audio: WholeFileAudio, source: any AudioInput, session: CaptionSession,
+        storage: SessionStorage?, speakers: SpeakerAnalysis?
     ) async throws {
         defer { source.stop() }
         printError("録音全体を読み込み，発話区間を確定する．")
         for try await packet in source.samples {
             try audio.append(packet.samples)
             try storage?.append(packet.samples)
+            await speakers?.append(packet.samples, offline: true)
         }
         guard !interrupted else { return }
         let started = ContinuousClock.now

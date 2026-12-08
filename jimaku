@@ -61,7 +61,7 @@ jimaku worker [--language ja|en|auto] [--model GGML_MODEL] [--draft-model MODEL]
 Whisper.cpp is the default ASR engine. Use --engine cohere --draft-model nano for Nano drafts.
 Cohere transcript mode defaults to verbatim.
 Drafts are enabled in the overlay and require --drafts with --headless.
-Whole-file reprocessing requires Cohere with translation, speakers, and drafts disabled.
+Whole-file reprocessing requires Cohere with translation and drafts disabled.
 Stop with Ctrl+C or the menu bar's Quit (終了) action.
 USAGE
 }
