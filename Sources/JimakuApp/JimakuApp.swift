@@ -6,6 +6,7 @@ import JimakuCore
 private struct LiveOptions {
     var source = "auto"
     var target: String? = "ja"
+    var engine: ASREngine = .whispercpp
     var enableVad = true
     var file: URL?
     var mic = false
@@ -27,6 +28,9 @@ private struct LiveOptions {
         if let defaults {
             source = defaults.language
             target = defaults.target == "off" ? nil : defaults.target
+            if let storedEngine = defaults.engine, let selected = ASREngine(rawValue: storedEngine) {
+                engine = selected
+            }
             speakers = defaults.speakers
         }
         while index < args.count {
@@ -83,9 +87,10 @@ private struct LiveOptions {
                     targetSpecified = true
                     target = value == "off" ? nil : value
                 case "--engine":
-                    guard value == "whispercpp" else {
-                        throw JimakuError("認識エンジンは whisper.cpp を使用する．")
+                    guard let selected = ASREngine(rawValue: value) else {
+                        throw JimakuError("認識エンジンは whispercpp または cohere を指定する．")
                     }
+                    engine = selected
                 case "--draft-model":
                     guard !value.isEmpty else { throw JimakuError("--draft-model の値を指定する．") }
                     draftModel = value
@@ -97,6 +102,9 @@ private struct LiveOptions {
         }
         if mic && file != nil {
             throw JimakuError("--mic と --file は同時に指定できない．")
+        }
+        if engine == .cohere, let draftModel, draftModel != "nano" {
+            throw JimakuError("Cohere の --draft-model には nano を指定する．")
         }
         let supported = ["en", "ja"]
         guard (source == "auto" || supported.contains(source)), target.map({ $0 == "auto" || supported.contains($0) }) ?? true else {
@@ -166,10 +174,15 @@ struct Jimaku {
             Live captions and two-way English–Japanese translation for macOS
 
             jimaku [--mic] [--from auto|en|ja] [--to auto|en|ja|off] [--no-vad]
-                   [--draft-model MODEL] [--file PATH] [--headless] [--drafts] [--no-drafts]
+                   [--engine whispercpp|cohere] [--draft-model MODEL] [--file PATH]
+                   [--headless] [--drafts] [--no-drafts]
                    [--json] [--timing] [--check-audio] [--translate-final-only]
                    [--save [DIRECTORY] [--record] [--speakers]]
-            jimaku reprocess DIRECTORY [--from auto|en|ja] [--to auto|en|ja|off] [--speakers|--no-speakers]
+            jimaku reprocess DIRECTORY [--engine whispercpp|cohere] [--from auto|en|ja]
+                   [--to auto|en|ja|off] [--speakers|--no-speakers] [--json] [--timing]
+
+            Use --engine cohere --draft-model nano for Nano drafts.
+            Drafts are enabled in the overlay and require --drafts with --headless.
             """)
             return
         }
@@ -186,6 +199,9 @@ struct Jimaku {
                       FileManager.default.isReadableFile(atPath: directory.appendingPathComponent("end.json").path)
                 else { throw JimakuError("Reprocessing requires a closed session with a recording.") }
                 options = try LiveOptions(Array(arguments.dropFirst(2)), defaults: metadata)
+                if options.engine == .cohere, options.draftModel != nil {
+                    throw JimakuError("Cohere Nano の --draft-model はライブ認識で指定する．")
+                }
                 guard !options.mic, options.file == nil, options.save == nil, !options.record, !options.checkAudio
                 else { throw JimakuError("Reprocessing uses the stored recording and its own output directory.") }
                 let runs = directory.appendingPathComponent("reprocessed", isDirectory: true)
@@ -238,7 +254,7 @@ private final class LiveSession {
     private var interrupted = false
     private var userQuit = false
     private var signals: [DispatchSourceSignal] = []
-    private var whisperCpp: WhisperCppRecognizer?
+    private var asrWorker: ASRWorkerRecognizer?
     private var mlx: MLXTranslator?
 
     init(options: LiveOptions, stateDirectory: URL, overlay: CaptionOverlay?) {
@@ -254,7 +270,7 @@ private final class LiveSession {
         input?.stop()
         if input == nil {
             if let worker = mlx { Task { await worker.stop() } }
-            if let asr = whisperCpp { Task { await asr.stop() } }
+            if let asr = asrWorker { Task { await asr.stop() } }
         }
     }
 
@@ -273,7 +289,7 @@ private final class LiveSession {
             status = userQuit ? 0 : (interrupted ? 130 : 1)
         }
         input?.stop()
-        if let asr = whisperCpp { await asr.stop() }
+        if let asr = asrWorker { await asr.stop() }
         if let mlx { await mlx.stop() }
         overlay?.close()
         signals.forEach { $0.cancel() }
@@ -291,7 +307,7 @@ private final class LiveSession {
                 self.input?.stop()
                 if self.input == nil {
                     if let worker = self.mlx { Task { await worker.stop() } }
-                    if let asr = self.whisperCpp { Task { await asr.stop() } }
+                    if let asr = self.asrWorker { Task { await asr.stop() } }
                 }
             }
             signals.append(watcher)
@@ -358,7 +374,7 @@ private final class LiveSession {
             try SessionStorage(
                 destination: $0,
                 input: options.file != nil ? "file" : options.mic ? "microphone" : "system",
-                language: options.source, target: options.target, record: options.record,
+                language: options.source, target: options.target, engine: options.engine, record: options.record,
                 speakers: options.speakers, reprocessOf: options.reprocessOf
             )
         }
@@ -382,14 +398,16 @@ private final class LiveSession {
             mlx = try MLXTranslator(state: state, models: models)
         }
 
-        let recognizer = try WhisperCppRecognizer(
+        let draftModel = options.engine == .cohere && !options.enableDrafts ? nil : options.draftModel
+        let recognizer = try ASRWorkerRecognizer(
+            engine: options.engine,
             state: state,
             models: models,
             language: options.source,
             enableVad: options.enableVad,
-            draftModel: options.draftModel
+            draftModel: draftModel
         )
-        whisperCpp = recognizer
+        asrWorker = recognizer
         try await recognizer.waitUntilReady()
         guard !interrupted else { return }
         if let worker = mlx {
@@ -400,17 +418,23 @@ private final class LiveSession {
 
         let timingHandler: (@Sendable (CaptionTiming) -> Void)?
         if options.timing {
+            let cohere = options.engine == .cohere
             timingHandler = { (timing: CaptionTiming) in
                 let ms = Int((timing.elapsedSeconds * 1000).rounded())
                 let line = String(
-                    format: "jimaku: [timing] %@ %@ block=%d audio=%.2fs elapsed=%dms\n",
+                    format: "jimaku: [timing] %@ %@ block=%d audio=%.2fs elapsed=%dms",
                     timing.kind.rawValue,
                     timing.stage.rawValue,
                     timing.block,
                     timing.audioSeconds,
                     ms
                 )
-                FileHandle.standardError.write(Data(line.utf8))
+                var message = line
+                if cohere, timing.kind == .recognition {
+                    let model = timing.stage == .draft && draftModel == "nano" ? "cohere-nano" : "cohere"
+                    message += " model=\(model)"
+                }
+                FileHandle.standardError.write(Data((message + "\n").utf8))
             }
         } else {
             timingHandler = nil

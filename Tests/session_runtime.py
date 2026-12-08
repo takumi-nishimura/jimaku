@@ -1,11 +1,14 @@
 """Exercise the public cursor and the model-independent diarization interval logic."""
 
+import array
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+import wave
 from datetime import datetime
 from pathlib import Path
 
@@ -16,6 +19,197 @@ from runtime.speakers import turns_for_span  # noqa: E402
 
 
 class SessionRuntimeTests(unittest.TestCase):
+    def test_engine_selection_and_draft_model_validation(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            env = {**os.environ, "JIMAKU_STATE": scratch}
+
+            def run(*args):
+                return subprocess.run(
+                    [str(APP_BINARY), "--headless", "--to", "off", *args],
+                    env=env,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+
+            self.assertIn("The whisper.cpp worker is missing", run().stderr)
+            self.assertIn(
+                "The whisper.cpp worker is missing",
+                run("--engine", "whispercpp", "--draft-model", "base").stderr,
+            )
+            self.assertIn("Cohere の音声認識", run("--engine", "cohere").stderr)
+            self.assertIn(
+                "Cohere の音声認識",
+                run("--engine", "cohere", "--draft-model", "nano", "--drafts").stderr,
+            )
+            for args in (
+                ("--engine", "cohere", "--draft-model", "base"),
+                ("--draft-model", "base", "--engine", "cohere"),
+            ):
+                with self.subTest(args=args):
+                    result = run(*args)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn("Cohere の --draft-model には nano", result.stderr)
+
+    def test_cohere_nano_routes_draft_and_shares_its_detected_language(self):
+        repo = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as scratch:
+            state = Path(scratch)
+            contents = state / "jimaku.app/Contents"
+            resources = contents / "Resources"
+            resources.mkdir(parents=True)
+            binary = contents / "MacOS/jimaku"
+            binary.parent.mkdir()
+            shutil.copy2(APP_BINARY, binary)
+            shutil.copyfile(repo / "runtime/Info.plist", contents / "Info.plist")
+            python = state / "python/bin/python"
+            python.parent.mkdir(parents=True)
+            python.symlink_to(sys.executable)
+            for name in ("cohere", "cohere-nano"):
+                model = state / "models" / name
+                model.mkdir(parents=True)
+                for asset in ("config.json", "model.safetensors"):
+                    (model / asset).touch()
+
+            trace = state / "requests.jsonl"
+            (resources / "cohere_asr_worker.py").write_text(
+                """\
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from runtime.cohere_asr_worker import serve
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--model", type=Path)
+parser.add_argument("--language")
+args = parser.parse_args()
+name = args.model.name
+
+def generate(pcm, *, language, word_timestamps):
+    with open(os.environ["TEST_COHERE_TRACE"], "a") as trace:
+        print(json.dumps([name, language]), file=trace)
+    text = "暫定字幕です" if name == "cohere-nano" else "確定字幕です"
+    return SimpleNamespace(text=text, segments=[])
+
+serve(sys.stdin.buffer, sys.stdout, generate, args.language)
+"""
+            )
+            audio = state / "speech.wav"
+            with wave.open(str(audio), "wb") as stream:
+                stream.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+                samples = array.array(
+                    "h", [0] * 3200 + [4000, -4000] * 8000 + [0] * 9600
+                )
+                stream.writeframes(samples.tobytes())
+
+            def run(drafts):
+                return subprocess.run(
+                    [
+                        str(binary),
+                        "--file",
+                        str(audio),
+                        "--engine",
+                        "cohere",
+                        "--draft-model",
+                        "nano",
+                        "--headless",
+                        drafts,
+                        "--json",
+                        "--to",
+                        "off",
+                    ],
+                    env={
+                        **os.environ,
+                        "JIMAKU_STATE": scratch,
+                        "PYTHONPATH": str(repo),
+                        "TEST_COHERE_TRACE": str(trace),
+                    },
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+
+            dual = run("--drafts")
+            self.assertEqual(dual.returncode, 0, dual.stderr)
+            captions = [json.loads(line) for line in dual.stdout.splitlines()]
+            self.assertEqual(
+                [
+                    (item["stage"], item["source"], item["sourceLanguage"])
+                    for item in captions
+                ],
+                [("draft", "暫定字幕です", "ja"), ("final", "確定字幕です", "ja")],
+            )
+            self.assertEqual(
+                [json.loads(line) for line in trace.read_text().splitlines()],
+                [["cohere-nano", "auto"], ["cohere", "ja"]],
+            )
+            trace.unlink()
+            (state / "models/cohere-nano/config.json").unlink()
+            missing = run("--drafts")
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("./jimaku setup --with-cohere", missing.stderr)
+            self.assertFalse(trace.exists())
+            final_only = run("--no-drafts")
+            self.assertEqual(final_only.returncode, 0, final_only.stderr)
+            self.assertEqual(
+                [json.loads(line) for line in trace.read_text().splitlines()],
+                [["cohere", "auto"]],
+            )
+
+    def test_reprocess_inherits_the_saved_engine_unless_overridden(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            env = {**os.environ, "JIMAKU_STATE": str(root / "state")}
+
+            def write_session(name, engine):
+                directory = root / name
+                directory.mkdir()
+                metadata = {
+                    "schema": 1,
+                    "id": name,
+                    "input": "system",
+                    "language": "auto",
+                    "target": "off",
+                    "startedAt": "2026-01-01T00:00:00Z",
+                    "recording": True,
+                    "speakers": False,
+                    "reprocessOf": None,
+                }
+                if engine is not None:
+                    metadata["engine"] = engine
+                (directory / "session.json").write_text(json.dumps(metadata))
+                (directory / "audio.caf").write_bytes(b"")
+                (directory / "end.json").write_text("{}")
+                return directory
+
+            def reprocess(directory, *args):
+                return subprocess.run(
+                    [str(APP_BINARY), "reprocess", str(directory), *args],
+                    env=env,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+
+            cohere = write_session("cohere session", "cohere")
+            self.assertIn("Cohere の音声認識", reprocess(cohere).stderr)
+            self.assertIn(
+                "ライブ認識",
+                reprocess(cohere, "--draft-model", "nano", "--drafts").stderr,
+            )
+            self.assertIn(
+                "The whisper.cpp worker is missing",
+                reprocess(cohere, "--engine", "whispercpp").stderr,
+            )
+            legacy = write_session("legacy session", None)
+            self.assertIn("The whisper.cpp worker is missing", reprocess(legacy).stderr)
+
     def test_save_uses_a_timestamped_directory_when_path_is_omitted(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
@@ -68,6 +262,7 @@ class SessionRuntimeTests(unittest.TestCase):
                     stamp = started.astimezone().strftime("%Y-%m-%d_%H-%M-%S")
                     self.assertRegex(directory.name, rf"^{stamp}(?:-\d+)?$")
                     self.assertEqual(metadata["recording"], recording)
+                    self.assertEqual(metadata["engine"], "whispercpp")
                     self.assertEqual((directory / "audio.caf").is_file(), recording)
 
             self.assertEqual(len(list(sessions.iterdir())), 2)
@@ -75,6 +270,12 @@ class SessionRuntimeTests(unittest.TestCase):
             self.assertEqual(saved_directory(overridden).parent, override.resolve())
             self.assertEqual(len(list(override.iterdir())), 1)
             self.assertFalse((state / "sessions").exists())
+
+            cohere = run("--save", "--engine", "cohere", sessions_dir=override)
+            cohere_metadata = json.loads(
+                (saved_directory(cohere) / "session.json").read_text()
+            )
+            self.assertEqual(cohere_metadata["engine"], "cohere")
 
             explicit = run("--save", "named session", sessions_dir=override)
             self.assertEqual(

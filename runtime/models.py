@@ -1,11 +1,12 @@
 """Download the pinned model assets used by jimaku."""
 
+import argparse
 import hashlib
 import shutil
-import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from cohere_model import FULL, NANO, install_cohere
 from huggingface_hub import hf_hub_download, snapshot_download
 
 GGML_MODELS = (
@@ -58,8 +59,13 @@ def install_model(
 
 
 def main() -> None:
-    models = Path(sys.argv[1])
-    plamo_required_files = sys.argv[2].splitlines()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("models", type=Path)
+    parser.add_argument("plamo_required_files")
+    parser.add_argument("--with-cohere", action="store_true")
+    args = parser.parse_args()
+    models = args.models
+    plamo_required_files = args.plamo_required_files.splitlines()
     models.mkdir(parents=True, exist_ok=True)
     for model in GGML_MODELS:
         install_model(models, *model)
@@ -93,6 +99,9 @@ def main() -> None:
         )
         if not path.is_file() or path.stat().st_size == 0:
             raise RuntimeError(f"PLaMo asset is missing or empty: {filename}")
+    if args.with_cohere:
+        install_cohere(models, FULL)
+        install_cohere(models, NANO)
 
 
 if __name__ == "__main__":

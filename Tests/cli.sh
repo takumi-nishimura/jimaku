@@ -36,9 +36,15 @@ expect "$forwarded" --file "$file" --check-audio
 expect "$(printf 'launched\n<--mic>')" --mic
 expect "$(printf 'launched\n<--mic>')" live --mic
 expect "$(printf 'launched\n<--draft-model>\n<base>')" --draft-model base
+expect "$(printf 'launched\n<--engine>\n<cohere>')" --engine cohere
+expect "$(printf 'launched\n<--engine>\n<cohere>\n<--draft-model>\n<nano>')" \
+    --engine cohere --draft-model nano
+expect "$(printf 'launched\n<--engine>\n<whispercpp>')" --engine whispercpp
 expect "$(printf 'launched\n<--translate-final-only>')" --translate-final-only
 "$cli" --help | grep -Fqx 'Live captions and two-way English–Japanese translation for macOS'
 "$cli" --help | grep -Fq -- '[--draft-model MODEL]'
+"$cli" --help | grep -Fq -- '[--engine whispercpp|cohere]'
+"$cli" --help | grep -Fq -- '--with-cohere'
 
 mkdir "$state/bin"
 cat > "$state/bin/open" <<'OPEN'
@@ -90,6 +96,12 @@ if report.get("plamo_missing_files", []) != missing:
     raise SystemExit(f"Expected missing PLaMo files {missing}, got {report}")
 if report["models"].get("ggml_whisper_draft") is not True:
     raise SystemExit(f"Expected ggml_whisper_draft=True, got {report}")
+if report["cohere_ready"] or report["models"]["cohere"]:
+    raise SystemExit(f"Expected the missing Cohere snapshot to be reported, got {report}")
+if report["cohere_nano_ready"] or report["models"]["cohere_nano"]:
+    raise SystemExit(f"Expected the missing Nano snapshot to be reported, got {report}")
+if report["cohere_nano"]["revision"] != "a672c2ff33b580749bd81473b4526a1a0b021e9f":
+    raise SystemExit(f"Expected the pinned Nano revision, got {report}")
 ' "$@"
 }
 

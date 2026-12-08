@@ -13,6 +13,12 @@ cache_dir="${JIMAKU_CACHE:-$HOME/Library/Caches/jimaku}"
 
 app="$JIMAKU_STATE/jimaku.app"
 app_bin="$app/Contents/MacOS/jimaku"
+cohere_worker="$app/Contents/Resources/cohere_asr_worker.py"
+if [ "$is_source_repo" -eq 1 ]; then
+    cohere_metadata="$script_dir/runtime/cohere_model.py"
+else
+    cohere_metadata="$app/Contents/Resources/cohere_model.py"
+fi
 whisper_revision=a8d002cfd879315632a579e73f0148d06959de36
 whisper_source_path="src/whisper-$(printf '%.12s' "$whisper_revision")"
 plamo_required_files='config.json
@@ -31,23 +37,27 @@ usage() {
 Live captions and two-way English–Japanese translation for macOS
 
 jimaku [--mic] [--from auto|en|ja] [--to auto|en|ja|off] [--no-vad]
-       [--draft-model MODEL] [--file PATH] [--headless] [--drafts] [--no-drafts]
+       [--engine whispercpp|cohere] [--draft-model MODEL] [--file PATH]
+       [--headless] [--drafts] [--no-drafts]
        [--json] [--timing] [--check-audio] [--translate-final-only]
        [--save [DIRECTORY] [--record] [--speakers]]
 
 jimaku open     Open the default session directory in Finder
 jimaku watch DIRECTORY [--cursor BYTES] [--wait SECONDS] [--limit COUNT]
-jimaku reprocess DIRECTORY [--from auto|en|ja] [--to auto|en|ja|off] [--speakers|--no-speakers]
+jimaku reprocess DIRECTORY [--engine whispercpp|cohere] [--from auto|en|ja]
+       [--to auto|en|ja|off] [--speakers|--no-speakers] [--json] [--timing]
 jimaku setup-speakers  Prepare optional local speaker diarization
 
-jimaku setup    Download models and build jimaku.app on this Mac
-jimaku install  Build and install the commands into ~/.local/bin
+jimaku setup [--with-cohere]    Download models and build jimaku.app on this Mac
+jimaku install [--with-cohere]  Build and install the commands into ~/.local/bin
 jimaku build    Rebuild using the prepared dependencies
 jimaku worker   Run the ASR worker (binary input, JSONL output)
 jimaku doctor   Show installation and model status as JSON
 jimaku check    Run tests without downloading models
 
 jimaku worker [--language ja|en|auto] [--model GGML_MODEL] [--draft-model MODEL]
+Whisper.cpp is the default ASR engine. Use --engine cohere --draft-model nano for Nano drafts.
+Drafts are enabled in the overlay and require --drafts with --headless.
 Stop with Ctrl+C or the menu bar's Quit (終了) action.
 USAGE
 }
@@ -108,6 +118,14 @@ missing_plamo_files() (
     done
 )
 
+cohere_status() {
+    if [ -r "$cohere_metadata" ]; then
+        python3 -B "$cohere_metadata" "$1"
+    else
+        printf '{}\n'
+    fi
+}
+
 apply_whisper_patches() (
     source_dir=$1
     patch_file="$script_dir/native/whisper_worker/patches/whisper.cpp-no-speech-prob.patch"
@@ -123,7 +141,7 @@ apply_whisper_patches() (
 )
 
 write_receipt() (
-    python3 - "$1" "$(missing_plamo_files "$1")" <<'PY'
+    python3 - "$1" "$(missing_plamo_files "$1")" "$(cohere_status "$1")" <<'PY'
 import hashlib
 import json
 import os
@@ -142,6 +160,10 @@ ggml_draft_model = models / "ggml-base-q5_1.bin"
 vad_models = ("ggml-silero-v6.2.0.bin", "ggml-silero-v5.1.2.bin", "silero-vad.bin")
 vad_model = next((models / name for name in vad_models if (models / name).is_file()), models / vad_models[0])
 plamo_dir = (models / "plamo").resolve()
+cohere = json.loads(sys.argv[3])
+cohere_nano = cohere.pop("nano", {})
+cohere_worker = app_bin.parent.parent / "Resources" / "cohere_asr_worker.py"
+cohere_ready = cohere.get("runtime_ready", False) and cohere.get("model_error") is None and cohere_worker.is_file()
 
 def sha256(path: Path) -> str:
     with path.open("rb") as f:
@@ -162,6 +184,9 @@ receipt = {
     "worker_binary": str(worker_cmd),
     "worker_binary_sha256": sha256(worker_cmd),
     "worker_command": [str(worker_cmd)],
+    "cohere_worker": str(cohere_worker),
+    "cohere": cohere,
+    "cohere_nano": cohere_nano,
     "models": {
         "ggml_whisper": str(ggml_model),
         "ggml_whisper_ready": ggml_model.is_file(),
@@ -173,6 +198,10 @@ receipt = {
         "silero_vad_ready": vad_model.is_file(),
         "plamo": str(plamo_dir),
         "plamo_ready": not sys.argv[2],
+        "cohere": cohere.get("model"),
+        "cohere_ready": cohere_ready,
+        "cohere_nano": cohere_nano.get("model"),
+        "cohere_nano_ready": cohere_ready and bool(cohere_nano) and cohere_nano["model_error"] is None,
     },
     "python_ready": (state / "python" / "bin" / "python").is_file(),
 }
@@ -222,6 +251,7 @@ prepare_runtime() (
     require_command cmake
     state_dir=$1
     target_cache=$2
+    shift 2
     fetch_whisper_cpp "$target_cache"
     export UV_CACHE_DIR="$target_cache/uv-cache"
     export UV_PYTHON_INSTALL_DIR="$target_cache/python"
@@ -233,9 +263,13 @@ prepare_runtime() (
         reuse_local_models "$HOME/Library/Application Support/stt" "$state_dir"
         reuse_local_models "$script_dir/.stt" "$state_dir"
     fi
+    requirements="$script_dir/runtime/requirements.txt"
+    if [ "${1:-}" = --with-cohere ]; then
+        requirements="$script_dir/runtime/requirements-cohere.txt"
+    fi
     uv venv --allow-existing --python 3.12 "$state_dir/python"
-    uv pip install --python "$state_dir/python/bin/python" -r "$script_dir/runtime/requirements.txt"
-    "$state_dir/python/bin/python" "$script_dir/runtime/models.py" "$state_dir/models" "$plamo_required_files"
+    uv pip install --python "$state_dir/python/bin/python" -r "$requirements"
+    "$state_dir/python/bin/python" "$script_dir/runtime/models.py" "$state_dir/models" "$plamo_required_files" "$@"
 )
 
 build_app() (
@@ -284,12 +318,17 @@ reuse_local_models() (
 )
 
 runtime_prepared() (
-    whisper_source_ready "$2/$whisper_source_path" &&
-        [ -x "$1/python/bin/python" ] &&
-        [ -f "$1/models/ggml-large-v3-turbo-q5_0.bin" ] &&
-        [ -f "$1/models/ggml-base-q5_1.bin" ] &&
-        [ -f "$1/models/ggml-silero-v6.2.0.bin" ] &&
-        [ -z "$(missing_plamo_files "$1")" ]
+    state_dir=$1
+    target_cache=$2
+    shift 2
+    whisper_source_ready "$target_cache/$whisper_source_path" &&
+        [ -x "$state_dir/python/bin/python" ] &&
+        [ -f "$state_dir/models/ggml-large-v3-turbo-q5_0.bin" ] &&
+        [ -f "$state_dir/models/ggml-base-q5_1.bin" ] &&
+        [ -f "$state_dir/models/ggml-silero-v6.2.0.bin" ] &&
+        [ -z "$(missing_plamo_files "$state_dir")" ] && {
+            [ "$#" -eq 0 ] || python3 -B "$cohere_metadata" "$state_dir" --check "$@"
+        }
 )
 
 launch() {
@@ -326,24 +365,31 @@ case "${1:-}" in
         build_app "$JIMAKU_STATE" "$cache_dir"
         printf 'Built %s\n' "$app"
         ;;
-    install)
-        require_source_repo install
-        install_bin="${JIMAKU_BIN_DIR:-$HOME/.local/bin}"
-        if ! runtime_prepared "$JIMAKU_STATE" "$cache_dir"; then
-            prepare_runtime "$JIMAKU_STATE" "$cache_dir"
+    setup|install)
+        action=$1
+        shift
+        require_source_repo "$action"
+        case "$#:${1:-}" in
+            0:|1:--with-cohere) ;;
+            *)
+                printf 'Usage: ./jimaku %s [--with-cohere]\n' "$action" >&2
+                exit 2
+                ;;
+        esac
+        if [ "$action" = setup ] || ! runtime_prepared "$JIMAKU_STATE" "$cache_dir" "$@"; then
+            prepare_runtime "$JIMAKU_STATE" "$cache_dir" "$@"
         fi
         build_app "$JIMAKU_STATE" "$cache_dir"
-        mkdir -p "$install_bin"
-        cp "$script_dir/jimaku" "$install_bin/jimaku"
-        cp "$JIMAKU_STATE/jimaku-asr-worker" "$install_bin/jimaku-asr-worker"
-        chmod +x "$install_bin/jimaku" "$install_bin/jimaku-asr-worker"
-        printf 'Installed %s\n' "$app" "$install_bin/jimaku" "$install_bin/jimaku-asr-worker"
-        ;;
-    setup)
-        require_source_repo setup
-        prepare_runtime "$JIMAKU_STATE" "$cache_dir"
-        build_app "$JIMAKU_STATE" "$cache_dir"
-        printf 'Ready. Run ./jimaku to start captions.\n'
+        if [ "$action" = install ]; then
+            install_bin="${JIMAKU_BIN_DIR:-$HOME/.local/bin}"
+            mkdir -p "$install_bin"
+            cp "$script_dir/jimaku" "$install_bin/jimaku"
+            cp "$JIMAKU_STATE/jimaku-asr-worker" "$install_bin/jimaku-asr-worker"
+            chmod +x "$install_bin/jimaku" "$install_bin/jimaku-asr-worker"
+            printf 'Installed %s\n' "$app" "$install_bin/jimaku" "$install_bin/jimaku-asr-worker"
+        else
+            printf 'Ready. Run ./jimaku to start captions.\n'
+        fi
         ;;
     setup-speakers)
         require_source_repo setup-speakers
@@ -374,7 +420,8 @@ case "${1:-}" in
         launch "$@"
         ;;
     doctor)
-        python3 - "$JIMAKU_STATE" "$app_bin" "$(missing_plamo_files "$JIMAKU_STATE")" <<'PY'
+        python3 - "$JIMAKU_STATE" "$app_bin" "$(missing_plamo_files "$JIMAKU_STATE")" \
+            "$(cohere_status "$JIMAKU_STATE")" "$cohere_worker" <<'PY'
 import json
 import os
 import sys
@@ -393,10 +440,21 @@ plamo_missing_files = sys.argv[3].splitlines()
 plamo_ready = not plamo_missing_files
 python_ready = (state / "python" / "bin" / "python").is_file()
 whispercpp_ready = helper_bin.is_file() and os.access(helper_bin, os.X_OK) and ggml_ready
+cohere = json.loads(sys.argv[4])
+cohere_nano = cohere.pop("nano", {})
+cohere_worker = Path(sys.argv[5])
+cohere_model_ready = bool(cohere) and cohere["model_error"] is None
+cohere_ready = cohere_model_ready and cohere["runtime_ready"] and cohere_worker.is_file()
+cohere_nano_model_ready = bool(cohere_nano) and cohere_nano["model_error"] is None
 report = {
     "ready": app_bin.is_file() and os.access(app_bin, os.X_OK) and whispercpp_ready,
     "default_engine": "whispercpp",
     "whispercpp_ready": whispercpp_ready,
+    "cohere_ready": cohere_ready,
+    "cohere_nano_ready": cohere_ready and cohere_nano_model_ready,
+    "cohere_worker": str(cohere_worker),
+    "cohere": cohere,
+    "cohere_nano": cohere_nano,
     "silero_vad_ready": vad_ready,
     "translation_ready": plamo_ready and python_ready,
     "speakers_ready": os.access(state / "speaker-python/bin/python", os.X_OK)
@@ -412,6 +470,8 @@ report = {
         "ggml_whisper_draft": ggml_draft_ready,
         "silero_vad": vad_ready,
         "plamo": plamo_ready,
+        "cohere": cohere_model_ready,
+        "cohere_nano": cohere_nano_model_ready,
     },
     "python_ready": python_ready,
     "receipt": str(state / "receipt.json"),

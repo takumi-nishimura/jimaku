@@ -1,7 +1,19 @@
 import Foundation
 import JimakuCore
 
-actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechRecognizer, LanguageDetectionResetting {
+enum ASREngine: String {
+    case whispercpp
+    case cohere
+
+    var displayName: String {
+        switch self {
+        case .whispercpp: "whisper.cpp"
+        case .cohere: "Cohere"
+        }
+    }
+}
+
+actor ASRWorkerRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechRecognizer, LanguageDetectionResetting {
     private struct Event: Decodable {
         let type: String
         let vad_loaded: Bool?
@@ -10,18 +22,50 @@ actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechR
         let language: String?
     }
 
+    private final class Connection {
+        let name: String
+        let process: Process
+        let input: FileHandle
+        var lines: AsyncLineSequence<FileHandle.AsyncBytes>.AsyncIterator
+
+        init(_ process: Process, name: String) throws {
+            let requests = Pipe()
+            let replies = Pipe()
+            process.standardInput = requests
+            process.standardOutput = replies
+            process.standardError = FileHandle.standardError
+            try process.run()
+            self.name = name
+            self.process = process
+            input = requests.fileHandleForWriting
+            lines = replies.fileHandleForReading.bytes.lines.makeAsyncIterator()
+        }
+
+        func stop() {
+            var sentinel = Data(capacity: 24)
+            sentinel.append(contentsOf: [0x4F, 0x50, 0x41, 0x53]) // "OPAS"
+            sentinel.append(Data(count: 20))
+            try? input.write(contentsOf: sentinel)
+            try? input.close()
+            if process.isRunning { process.terminate() }
+        }
+    }
+
     private static let flagDraft: UInt32 = 1 << 0
     private static let flagBoundaryContext: UInt32 = 1 << 1
     private static let flagUseVad: UInt32 = 1 << 2
     private static let flagRedetectLanguage: UInt32 = 1 << 3
+    private static let flagCohereJapanese: UInt32 = 1 << 4
+    private static let flagCohereEnglish: UInt32 = 1 << 5
     private static let maxPromptBytes = 4096
 
-    private let process: Process
-    private let input: FileHandle
-    private var lines: AsyncLineSequence<FileHandle.AsyncBytes>.AsyncIterator
+    private let primary: Connection
+    private let nano: Connection?
+    private let shareDetectedLanguage: Bool
     private var nextJobID: UInt32 = 1
     private var useVad: Bool
     private var redetectLanguage = false
+    private var detectedLanguage: CaptionLanguage?
     private var stopped = false
 
     static func defaultModelURL(in models: URL) -> URL {
@@ -80,7 +124,9 @@ actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechR
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0.path) }
     }
 
-    init(state: URL, models: URL, language: String, enableVad: Bool = true, draftModel: String? = nil) throws {
+    private static func whisperProcess(
+        state: URL, models: URL, language: String, enableVad: Bool, draftModel: String?
+    ) throws -> (Process, Bool) {
         guard let workerURL = Self.resolveExecutable(state: state) else {
             throw JimakuError("The whisper.cpp worker is missing. Run ./jimaku setup from the source directory.")
         }
@@ -101,30 +147,79 @@ actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechR
         if let vadURL {
             args += ["--vad-model", vadURL.path]
         }
-        let requests = Pipe()
-        let replies = Pipe()
         let child = Process()
         child.executableURL = workerURL
         child.arguments = args
-        child.standardInput = requests
-        child.standardOutput = replies
-        child.standardError = FileHandle.standardError
-        try child.run()
+        return (child, enableVad && vadURL != nil)
+    }
 
-        self.process = child
-        self.input = requests.fileHandleForWriting
-        self.lines = replies.fileHandleForReading.bytes.lines.makeAsyncIterator()
-        self.useVad = enableVad && vadURL != nil
+    private static func cohereProcess(state: URL, model: URL, language: String) throws -> Process {
+        let executable = state.appendingPathComponent("python/bin/python")
+        guard FileManager.default.isExecutableFile(atPath: executable.path),
+              FileManager.default.isReadableFile(atPath: model.appendingPathComponent("config.json").path),
+              FileManager.default.isReadableFile(atPath: model.appendingPathComponent("model.safetensors").path),
+              let worker = Bundle.main.url(forResource: "cohere_asr_worker", withExtension: "py") else {
+            let isNano = model.lastPathComponent == "cohere-nano"
+            let name = isNano ? "Cohere Nano" : "Cohere"
+            let setup = "./jimaku setup --with-cohere"
+            throw JimakuError("\(name) の音声認識に必要なファイルが見つからない．\(setup) を実行する．")
+        }
+        let child = Process()
+        child.executableURL = executable
+        child.arguments = ["-u", worker.path, "--model", model.path, "--language", language]
+        var environment = ProcessInfo.processInfo.environment
+        environment["HF_HUB_OFFLINE"] = "1"
+        environment["TRANSFORMERS_OFFLINE"] = "1"
+        child.environment = environment
+        return child
+    }
+
+    init(engine: ASREngine, state: URL, models: URL, language: String, enableVad: Bool, draftModel: String?) throws {
+        let child: Process
+        var nanoChild: Process?
+        let useVad: Bool
+        switch engine {
+        case .whispercpp:
+            (child, useVad) = try Self.whisperProcess(
+                state: state, models: models, language: language, enableVad: enableVad, draftModel: draftModel
+            )
+        case .cohere:
+            child = try Self.cohereProcess(
+                state: state, model: models.appendingPathComponent("cohere"), language: language
+            )
+            if draftModel == "nano" {
+                nanoChild = try Self.cohereProcess(
+                    state: state, model: models.appendingPathComponent("cohere-nano"), language: language
+                )
+            }
+            useVad = false
+        }
+        let primary = try Connection(child, name: engine.displayName)
+        do {
+            nano = try nanoChild.map { try Connection($0, name: "Cohere Nano") }
+        } catch {
+            primary.stop()
+            throw error
+        }
+        self.primary = primary
+        shareDetectedLanguage = nanoChild != nil && language == "auto"
+        self.useVad = useVad
     }
 
     func waitUntilReady() async throws {
-        let event = try await readEvent()
-        guard event.type == "ready" else {
-            throw JimakuError("whisper.cpp ワーカーの初期化応答が不正だった．")
-        }
+        let event = try await readReady(from: primary)
         if event.vad_loaded == false {
             useVad = false
         }
+        if let nano { _ = try await readReady(from: nano) }
+    }
+
+    private func readReady(from connection: Connection) async throws -> Event {
+        let event = try await readEvent(from: connection)
+        guard event.type == "ready" else {
+            throw JimakuError("\(connection.name) ワーカーの初期化応答が不正だった．")
+        }
+        return event
     }
 
     func recognize(_ window: AudioWindow) async throws -> String {
@@ -140,6 +235,7 @@ actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechR
     }
 
     func resetLanguageDetection() {
+        detectedLanguage = nil
         redetectLanguage = true
     }
 
@@ -155,7 +251,15 @@ actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechR
         if window.stage == .draft { flags |= Self.flagDraft }
         if window.hasBoundaryContext { flags |= Self.flagBoundaryContext }
         if useVad { flags |= Self.flagUseVad }
-        if redetectLanguage {
+        if shareDetectedLanguage {
+            // Both models decode with the session's language lock. With no lock,
+            // ignore either worker's previous hypothesis and detect again.
+            switch detectedLanguage {
+            case .japanese: flags |= Self.flagCohereJapanese
+            case .english: flags |= Self.flagCohereEnglish
+            case nil: flags |= Self.flagRedetectLanguage
+            }
+        } else if redetectLanguage {
             flags |= Self.flagRedetectLanguage
             redetectLanguage = false
         }
@@ -200,11 +304,12 @@ actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechR
                 frame.append(raw.bindMemory(to: UInt8.self))
             }
         }
-        try input.write(contentsOf: frame)
+        let connection = window.stage == .draft ? nano ?? primary : primary
+        try connection.input.write(contentsOf: frame)
 
         var texts: [String] = []
         while true {
-            let event = try await readEvent()
+            let event = try await readEvent(from: connection)
             if event.type == "segment" {
                 if let text = event.raw_text, !text.isEmpty {
                     texts.append(text)
@@ -212,9 +317,13 @@ actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechR
                 continue
             }
             if event.type == "chunk_done" {
+                let language = event.language.flatMap(CaptionLanguage.init(rawValue:))
+                if shareDetectedLanguage, detectedLanguage == nil {
+                    detectedLanguage = language
+                }
                 return DetectedSpeech(
                     text: texts.joined().trimmingCharacters(in: .whitespacesAndNewlines),
-                    language: event.language.flatMap(CaptionLanguage.init(rawValue:))
+                    language: language
                 )
             }
         }
@@ -223,20 +332,16 @@ actor WhisperCppRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechR
     func stop() {
         guard !stopped else { return }
         stopped = true
-        var sentinel = Data(capacity: 24)
-        sentinel.append(contentsOf: [0x4F, 0x50, 0x41, 0x53]) // "OPAS"
-        sentinel.append(Data(count: 20))
-        try? input.write(contentsOf: sentinel)
-        try? input.close()
-        if process.isRunning { process.terminate() }
+        primary.stop()
+        nano?.stop()
     }
 
-    private func readEvent() async throws -> Event {
-        var reader = lines
+    private func readEvent(from connection: Connection) async throws -> Event {
+        var reader = connection.lines
         guard let line = try await reader.next() else {
-            throw JimakuError("whisper.cpp ワーカーのプロセスが終了した．")
+            throw JimakuError("\(connection.name) ワーカーのプロセスが終了した．")
         }
-        lines = reader
+        connection.lines = reader
         return try JSONDecoder().decode(Event.self, from: Data(line.utf8))
     }
 
