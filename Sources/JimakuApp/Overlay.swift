@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import JimakuCore
+import QuartzCore
 
 @MainActor
 final class CaptionOverlay {
@@ -24,12 +25,26 @@ final class CaptionOverlay {
         var translation: String?
         var translationIsStale: Bool
         var updatedAt: Date
+
+        func hasSameContent(as other: CaptionEntry) -> Bool {
+            stage == other.stage && source == other.source && expectsTranslation == other.expectsTranslation
+                && translation == other.translation && translationIsStale == other.translationIsStale
+        }
     }
 
     private enum SlotRole {
         case active
         case recentHistory
         case olderHistory
+    }
+
+    private typealias CaptionRow = (entry: CaptionEntry, role: SlotRole)
+
+    private struct RenderedRow {
+        let stage: CaptionStage
+        let primary: String
+        let original: String
+        let minY: CGFloat
     }
 
     private let settingsURL: URL
@@ -55,6 +70,9 @@ final class CaptionOverlay {
 
     private var history: [CaptionEntry] = []
     private var activeEntry: CaptionEntry?
+    private var presentedEntries: [CaptionRow] = []
+    private var revisionWindow = CaptionRevisionWindow()
+    private var presentationTask: Task<Void, Never>?
     private var statusText: String?
     private var isEditMode = false
     private var didModifyInEditMode = false
@@ -169,25 +187,40 @@ final class CaptionOverlay {
         let now = Date()
 
         if trimmedSource.isEmpty {
-            if let active = activeEntry, active.block == caption.block, caption.stage == .final {
+            let clearsActive = activeEntry?.block == caption.block && caption.stage == .final
+            if clearsActive {
                 activeEntry = nil
             }
             if activeEntry == nil && history.isEmpty && statusText == nil {
                 statusText = "再生音声を待っています"
             }
-            renderAndLayout(showPanel: true)
+            if clearsActive {
+                presentCaptions(visibleEntries(), animate: false)
+            } else {
+                renderAndLayout(showPanel: true)
+            }
             updateExpiryTimer()
             return
         }
 
+        let previous = visibleEntries()
         statusText = nil
         ingest(CaptionEntry(
             block: caption.block, revision: caption.revision, stage: caption.stage, source: trimmedSource,
             sourceLanguage: caption.sourceLanguage, expectsTranslation: expectsTranslation,
             translation: incomingTranslation, translationIsStale: false, updatedAt: now
         ))
-        pruneExpired(now: now, animateRemoval: false)
-        renderAndLayout(showPanel: true)
+        pruneExpired(now: now)
+        let entries = visibleEntries()
+        let rowsChanged = entries.map(\.entry.block) != presentedEntries.map(\.entry.block)
+        let finalized = zip(presentedEntries, entries).contains {
+            $0.entry.stage == .draft && $1.entry.stage == .final
+        }
+        if rowsChanged || finalized || isEditMode {
+            presentCaptions(entries)
+        } else if zip(previous, entries).contains(where: { !$0.entry.hasSameContent(as: $1.entry) }) {
+            deferPresentation()
+        }
         updateExpiryTimer()
     }
 
@@ -195,6 +228,7 @@ final class CaptionOverlay {
         guard !isClosed else { return }
         isClosed = true
 
+        cancelPresentation()
         expiryTimer?.invalidate()
         expiryTimer = nil
 
@@ -213,7 +247,42 @@ final class CaptionOverlay {
         panel.orderOut(nil)
     }
 
-    // MARK: - Caption State & Anti-Flicker
+    // MARK: - Caption State & Presentation
+
+    private func deferPresentation() {
+        let now = ContinuousClock.now
+        let previousDeadline = revisionWindow.deadline
+        let deadline = revisionWindow.deferRevision(at: now)
+        if deadline <= now {
+            presentCaptions(visibleEntries())
+            return
+        }
+        guard deadline != previousDeadline else { return }
+        presentationTask?.cancel()
+        presentationTask = Task { [weak self] in
+            do {
+                try await ContinuousClock().sleep(until: deadline, tolerance: .zero)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            // Resolve the visible rows at display time so a deferred update cannot replay an old revision.
+            self.presentCaptions(self.visibleEntries())
+        }
+    }
+
+    private func cancelPresentation() {
+        presentationTask?.cancel()
+        presentationTask = nil
+        revisionWindow.reset()
+    }
+
+    private func presentCaptions(_ entries: [CaptionRow], animate: Bool = true) {
+        cancelPresentation()
+        let previous = presentedEntries
+        presentedEntries = entries
+        renderAndLayout(showPanel: true, previousEntries: animate ? previous : [])
+    }
 
     private func ingest(_ incoming: CaptionEntry) {
         if var active = activeEntry {
@@ -298,22 +367,24 @@ final class CaptionOverlay {
     private func handleExpiryTick() {
         guard !isClosed else { return }
         let now = Date()
-        let changed = pruneExpired(now: now, animateRemoval: true)
+        let changed = pruneExpired(now: now)
         if changed {
-            let hasContent = !visibleEntries().isEmpty || statusText != nil || isEditMode
+            cancelPresentation()
+            presentedEntries = visibleEntries()
+            let hasContent = !presentedEntries.isEmpty || statusText != nil || isEditMode
             if hasContent {
                 renderAndLayout(showPanel: true, animated: true)
             } else {
                 fadeOutPanel()
             }
             updateExpiryTimer()
-        } else if !visibleEntries().isEmpty {
+        } else if !presentedEntries.isEmpty {
             updateFadeAlphas(now: now)
         }
     }
 
     @discardableResult
-    private func pruneExpired(now: Date, animateRemoval: Bool) -> Bool {
+    private func pruneExpired(now: Date) -> Bool {
         let originalHistoryCount = history.count
         history.removeAll { now.timeIntervalSince($0.updatedAt) >= Self.expiryDuration }
 
@@ -325,12 +396,12 @@ final class CaptionOverlay {
             activeRemoved = true
         }
 
-        _ = animateRemoval
         return history.count != originalHistoryCount || activeRemoved
     }
 
-    private func expiryOpacity(for entry: CaptionEntry, now: Date) -> CGFloat {
-        guard entry.stage == .final else { return 1.0 }
+    private func expiryOpacity(for row: CaptionRow, now: Date) -> CGFloat {
+        let entry = row.role == .active ? activeEntry : history.first { $0.block == row.entry.block }
+        guard let entry, entry.stage == .final else { return 1.0 }
         let age = now.timeIntervalSince(entry.updatedAt)
         let fadeStart = Self.expiryDuration - Self.expiryFadeWindow
         guard age > fadeStart else { return 1.0 }
@@ -339,13 +410,11 @@ final class CaptionOverlay {
     }
 
     private func updateFadeAlphas(now: Date) {
-        let entries = visibleEntries()
-        guard !entries.isEmpty else { return }
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.35
-            for (index, item) in entries.enumerated() where index < slots.count {
-                let targetAlpha = expiryOpacity(for: item.entry, now: now)
-                slots[index].animator().alphaValue = targetAlpha
+            for (slot, item) in zip(slots, presentedEntries) {
+                let targetAlpha = expiryOpacity(for: item, now: now)
+                slot.animator().alphaValue = targetAlpha
             }
         }
     }
@@ -365,8 +434,8 @@ final class CaptionOverlay {
         })
     }
 
-    private func visibleEntries() -> [(entry: CaptionEntry, role: SlotRole)] {
-        var result: [(CaptionEntry, SlotRole)] = []
+    private func visibleEntries() -> [CaptionRow] {
+        var result: [CaptionRow] = []
         let recentHistory = Array(history.suffix(Self.maxHistoryCount))
         if recentHistory.count == 2 {
             result.append((recentHistory[0], .olderHistory))
@@ -382,7 +451,7 @@ final class CaptionOverlay {
 
     // MARK: - Rendering & Layout
 
-    private func renderAndLayout(showPanel: Bool, animated: Bool = false) {
+    private func renderAndLayout(showPanel: Bool, animated: Bool = false, previousEntries: [CaptionRow] = []) {
         guard let screen = resolvedTargetScreen() else { return }
         let screenKey = OverlaySettings.screenKey(for: screen)
         activeScreenKey = screenKey
@@ -390,22 +459,58 @@ final class CaptionOverlay {
         let placement = placementForScreen(key: screenKey, visibleFrame: visible)
         let width = OverlaySettings.clampedWidth(CGFloat(placement.width), for: visible)
 
+        var previousRows: [Int: RenderedRow] = [:]
+        if !previousEntries.isEmpty, panel.isVisible, !isEditMode,
+           !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            for (row, slot) in zip(previousEntries, slots) where !slot.isHidden {
+                previousRows[row.entry.block] = RenderedRow(
+                    stage: row.entry.stage, primary: slot.primaryLabel.stringValue,
+                    original: slot.originalLabel.stringValue, minY: slot.frame.minY
+                )
+            }
+        }
+        for slot in slots {
+            slot.resetTransitions()
+        }
+
         let renderedHeight = configureContentAndMeasureHeight(forWidth: width)
         let targetFrame = OverlaySettings.frame(for: placement, height: renderedHeight, in: visible)
 
-        let shouldDisplay = showPanel || isEditMode || !visibleEntries().isEmpty || statusText != nil
+        let shouldDisplay = showPanel || isEditMode || !presentedEntries.isEmpty || statusText != nil
         if shouldDisplay {
-            if animated {
+            var textFaded = false
+            for (row, slot) in zip(presentedEntries, slots) {
+                guard let previous = previousRows[row.entry.block] else { continue }
+                let finalized = previous.stage == .draft && row.entry.stage == .final
+                for (label, text) in [(slot.primaryLabel, previous.primary), (slot.originalLabel, previous.original)] {
+                    if CaptionTextTransition.shouldFade(from: text, to: label.stringValue, finalized: finalized) {
+                        slot.fadeIn(label)
+                        textFaded = true
+                    }
+                }
+            }
+            let rowsChanged = previousEntries.map(\.entry.block) != presentedEntries.map(\.entry.block)
+            let animateLayout = !previousRows.isEmpty && (rowsChanged || textFaded)
+            if (animated || animateLayout) && panel.frame != targetFrame {
                 NSAnimationContext.runAnimationGroup { context in
                     context.duration = 0.18
                     panel.animator().setFrame(targetFrame, display: true)
                     panel.animator().alphaValue = 1.0
                 }
             } else {
-                panel.setFrame(targetFrame, display: true)
+                if panel.frame != targetFrame {
+                    panel.setFrame(targetFrame, display: false)
+                }
                 panel.alphaValue = 1.0
             }
             layoutSubviews(in: NSRect(origin: .zero, size: targetFrame.size))
+            if animateLayout {
+                for (row, slot) in zip(presentedEntries, slots) {
+                    if let previous = previousRows[row.entry.block] {
+                        slot.easeVerticalMove(from: previous.minY)
+                    }
+                }
+            }
             if isEditMode {
                 panel.makeKeyAndOrderFront(nil)
             } else {
@@ -422,12 +527,11 @@ final class CaptionOverlay {
         let textWidth = max(120, width - sideInset * 2)
         let topChromeHeight: CGFloat = isEditMode ? (Self.editBarHeight + 6) : 0
 
-        let entries = visibleEntries()
+        let entries = presentedEntries
         let now = Date()
 
-        for slot in slots {
+        for slot in slots.dropFirst(entries.count) {
             slot.isHidden = true
-            slot.alphaValue = 1.0
         }
         for divider in dividers {
             divider.isHidden = true
@@ -436,11 +540,11 @@ final class CaptionOverlay {
 
         if !entries.isEmpty {
             var totalContentHeight: CGFloat = 0
-            for (index, item) in entries.enumerated() where index < slots.count {
-                let slot = slots[index]
+            for (index, row) in zip(slots, entries).enumerated() {
+                let (slot, item) = row
                 configure(slot: slot, entry: item.entry, role: item.role, fontScale: fontScale)
                 slot.isHidden = false
-                slot.alphaValue = expiryOpacity(for: item.entry, now: now)
+                slot.alphaValue = expiryOpacity(for: item, now: now)
                 let slotHeight = slot.measureHeight(forWidth: textWidth, lineSpacing: Self.lineSpacing)
                 totalContentHeight += slotHeight
                 if index > 0 {
@@ -544,8 +648,8 @@ final class CaptionOverlay {
     }
 
     private func layoutSubviews(in bounds: NSRect) {
-        scrimView.frame = bounds
-        dragSurface.frame = bounds
+        scrimView.frame = background.bounds
+        dragSurface.frame = background.bounds
         dragSurface.isHidden = !isEditMode
 
         if isEditMode {
@@ -1009,11 +1113,17 @@ private final class OverlayPanel: NSPanel {
 
 @MainActor
 private final class CaptionSlotView: NSView {
+    private static let textFadeKey = "captionFade"
+    private static let rowMoveKey = "captionMove"
+
     let primaryLabel = CaptionOverlay.makeLabel()
     let originalLabel = CaptionOverlay.makeLabel()
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
+        wantsLayer = true
+        primaryLabel.wantsLayer = true
+        originalLabel.wantsLayer = true
         addSubview(primaryLabel)
         addSubview(originalLabel)
     }
@@ -1021,6 +1131,34 @@ private final class CaptionSlotView: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    func resetTransitions() {
+        primaryLabel.layer?.removeAnimation(forKey: Self.textFadeKey)
+        originalLabel.layer?.removeAnimation(forKey: Self.textFadeKey)
+        layer?.removeAnimation(forKey: Self.rowMoveKey)
+    }
+
+    func fadeIn(_ label: NSTextField) {
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0.70
+        fade.toValue = 1.0
+        fade.duration = 0.12
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        label.layer?.add(fade, forKey: Self.textFadeKey)
+    }
+
+    func easeVerticalMove(from previousY: CGFloat) {
+        // Ease only the last few points so rows cannot slide over adjacent text.
+        let offset = min(6, max(-6, previousY - frame.minY))
+        guard offset != 0 else { return }
+        let move = CABasicAnimation(keyPath: "position.y")
+        move.isAdditive = true
+        move.fromValue = offset
+        move.toValue = 0
+        move.duration = 0.18
+        move.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        layer?.add(move, forKey: Self.rowMoveKey)
     }
 
     func measureHeight(forWidth width: CGFloat, lineSpacing: CGFloat) -> CGFloat {
