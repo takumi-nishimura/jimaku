@@ -92,6 +92,70 @@ final class CaptionSessionTests: XCTestCase {
         ])
     }
 
+    func testForcedContinuationDraftUsesRetainedAudioAtSplitAndKeepsLaterCadence() throws {
+        var windows = AudioWindows(previewForcedContinuations: true)
+        let speech = audio(7.2) + audio(0.6, amplitude: 0.2) + audio(1.2, amplitude: 0.3)
+        let events = windows.append(speech)
+        let final = try XCTUnwrap(events.first { $0.stage == .final })
+        let initialDraft = try XCTUnwrap(events.last)
+        XCTAssertEqual(initialDraft.stage, .draft)
+        XCTAssertEqual(initialDraft.block, final.block + 1)
+        XCTAssertEqual(initialDraft.span, 124_800..<144_000)
+        XCTAssertEqual(initialDraft.audioStart, 115_200)
+        XCTAssertEqual(final.span.upperBound, initialDraft.span.lowerBound)
+        XCTAssertEqual(final.audioEnd, initialDraft.audioEnd)
+        XCTAssertTrue(initialDraft.samples.elementsEqual(speech.suffix(28_800)))
+
+        XCTAssertTrue(windows.append(audio(1.48)).isEmpty)
+        let nextDraft = try XCTUnwrap(windows.append(audio(0.02)).first)
+        XCTAssertEqual(nextDraft.stage, .draft)
+        XCTAssertEqual(nextDraft.span, 124_800..<168_000)
+        XCTAssertEqual(nextDraft.audioStart, initialDraft.audioStart)
+    }
+
+    func testForcedContinuationPreviewsPreserveSilenceClosesAndDraftOptOut() {
+        var windows = AudioWindows(previewForcedContinuations: true)
+        XCTAssertTrue(windows.append(audio(10, amplitude: 0)).isEmpty)
+        let events = windows.append(audio(1.6) + audio(0.8, amplitude: 0))
+        XCTAssertEqual(events.map(\.stage), [.draft, .draft, .final])
+        XCTAssertTrue(events.allSatisfy { $0.block == 1 && !$0.hasBoundaryContext })
+        XCTAssertTrue(windows.finish().isEmpty)
+
+        var finalOnly = AudioWindows(enableDrafts: false, previewForcedContinuations: true)
+        XCTAssertEqual(finalOnly.append(audio(9)).map(\.stage), [.final])
+    }
+
+    func testForcedContinuationDraftAndFinalKeepBoundaryWordsInOrder() async {
+        let session = CaptionSession(
+            recognizer: BoundaryWordRecognizer(), translator: nil, previewForcedContinuations: true
+        )
+        let previewPublished = expectation(description: "Continuation draft published without additional audio")
+        let collected = Task {
+            var captions: [Caption] = []
+            for await event in session.events {
+                guard case let .caption(caption) = event else { continue }
+                captions.append(caption)
+                if caption.block == 2 && caption.stage == .draft {
+                    previewPublished.fulfill()
+                }
+            }
+            return captions
+        }
+
+        await session.append(audio(9))
+        await fulfillment(of: [previewPublished], timeout: 2)
+        await session.append(audio(0.4) + audio(0.8, amplitude: 0))
+        await session.finish()
+        let captions = await collected.value
+
+        XCTAssertEqual(captions.map(\.block), [1, 2, 2])
+        XCTAssertEqual(captions.map(\.stage), [.final, .draft, .final])
+        XCTAssertEqual(captions.map(\.source), ["a good", "thing and", "thing and you"])
+        XCTAssertEqual(captions.filter { $0.stage == .final }.map(\.source).joined(separator: " "), "a good thing and you")
+        XCTAssertEqual(captions.map(\.start), [0, 7.8, 7.8])
+        XCTAssertEqual(captions.map(\.revision), [1, 2, 3])
+    }
+
     func testPendingDraftIsReplacedWhileRecognitionIsBusy() async {
         let recognizer = FirstDraftGatedRecognizer()
         let session = CaptionSession(recognizer: recognizer, translator: nil)
@@ -973,6 +1037,25 @@ private final class TimingRecorder: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return items
+    }
+}
+
+private struct BoundaryWordRecognizer: SpeechRecognizer {
+    private let words: [(String, Range<Int>)] = [
+        ("a", 119_200..<121_600),
+        ("good", 121_600..<124_480),
+        ("thing", 124_160..<128_320),
+        ("and", 129_920..<134_080),
+        ("you", 145_600..<148_800),
+    ]
+
+    func recognize(_ window: AudioWindow) async throws -> String {
+        words.compactMap { word, samples in
+            let midpoint = (samples.lowerBound + samples.upperBound) / 2
+            guard window.audioStart <= samples.lowerBound, samples.upperBound <= window.audioEnd,
+                  window.span.contains(midpoint) else { return nil }
+            return word
+        }.joined(separator: " ")
     }
 }
 

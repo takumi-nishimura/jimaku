@@ -487,6 +487,7 @@ private final class LiveSession {
                 recognizer: recognizer, translator: translators[fixedLanguage],
                 emitTranslationPartials: emitTranslationPartials,
                 enableDrafts: options.enableDrafts,
+                previewForcedContinuations: options.engine == .cohere,
                 translationSettings: translationSettings, onTiming: timingHandler
             )
         } else {
@@ -494,6 +495,7 @@ private final class LiveSession {
                 detecting: recognizer, translators: translators,
                 emitTranslationPartials: emitTranslationPartials,
                 enableDrafts: options.enableDrafts,
+                previewForcedContinuations: options.engine == .cohere,
                 translationSettings: translationSettings, onTiming: timingHandler
             )
         }

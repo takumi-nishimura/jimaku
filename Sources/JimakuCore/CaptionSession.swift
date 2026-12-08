@@ -385,6 +385,7 @@ public actor CaptionSession {
         translator: (any CaptionTranslator)?,
         emitTranslationPartials: Bool = true,
         enableDrafts: Bool = true,
+        previewForcedContinuations: Bool = false,
         translationSettings: CaptionTranslationSettings = CaptionTranslationSettings(),
         onTiming: (@Sendable (CaptionTiming) -> Void)? = nil
     ) {
@@ -395,7 +396,7 @@ public actor CaptionSession {
         self.emitTranslationPartials = emitTranslationPartials
         self.translationSettings = translationSettings
         self.onTiming = onTiming
-        self.windows = AudioWindows(enableDrafts: enableDrafts)
+        self.windows = AudioWindows(enableDrafts: enableDrafts, previewForcedContinuations: previewForcedContinuations)
         (events, eventSink) = AsyncStream.makeStream(of: CaptionEvent.self)
     }
 
@@ -404,6 +405,7 @@ public actor CaptionSession {
         translators: [CaptionLanguage: any CaptionTranslator],
         emitTranslationPartials: Bool = true,
         enableDrafts: Bool = true,
+        previewForcedContinuations: Bool = false,
         translationSettings: CaptionTranslationSettings = CaptionTranslationSettings(),
         onTiming: (@Sendable (CaptionTiming) -> Void)? = nil
     ) {
@@ -414,7 +416,7 @@ public actor CaptionSession {
         self.emitTranslationPartials = emitTranslationPartials
         self.translationSettings = translationSettings
         self.onTiming = onTiming
-        self.windows = AudioWindows(enableDrafts: enableDrafts)
+        self.windows = AudioWindows(enableDrafts: enableDrafts, previewForcedContinuations: previewForcedContinuations)
         (events, eventSink) = AsyncStream.makeStream(of: CaptionEvent.self)
     }
 
