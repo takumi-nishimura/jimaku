@@ -25,6 +25,8 @@ export PATH="$HOME/.local/bin:$PATH"
 
 Cohere を試すには `./jimaku install --with-cohere`（アプリだけを準備する場合は `./jimaku setup --with-cohere`）を実行する．固定リビジョンの Full と Nano の MLX 8bit 版を追加で約 3.1 GB 取得し，各ファイルのサイズと重みの SHA-256 を検証する．`jimaku doctor` の `cohere_ready` と `cohere_nano_ready` が `true` ならそれぞれを利用でき，`cohere`，`cohere_nano` とインストール時の `receipt.json` でリビジョンと検証結果を確認できる．
 
+任意の話者分離を最初から使うには `./jimaku install --with-speakers`（アプリだけを準備する場合は `./jimaku setup --with-speakers`）を実行する．`--with-cohere` と併用できる．話者分離用の Python 環境を用意し，固定リビジョンの Nemotron 3 Diarization MLX 変換版を追加で約 0.2 GB 取得して各ファイルの SHA-256 を検証する．検証済みのファイルは再取得しない．インストール後に追加する場合は，従来どおり `./jimaku setup-speakers` を実行する．
+
 ### ライブ字幕（デスクトップ音声・マイク）
 
 ```sh
@@ -95,7 +97,7 @@ jimaku --mic --save ./meeting --record --speakers
 jimaku reprocess ./meeting --speakers
 ```
 
-話者分離は追加セットアップで用意し，`jimaku doctor` の `speakers_ready` でファイルの準備状況を確認する．`--speakers` を指定すると，字幕の処理と並行して匿名の話者番号を推定し，`speaker_window` イベントとして追記する．クライアントは発話と話者区間を時刻で対応付けられる．重なった区間は番号を省き，処理が滞った場合は判定できなかった範囲を記録する．番号と音声特徴はセッションごとに初期化する．
+話者分離は `./jimaku install --with-speakers` または `./jimaku setup-speakers` で用意し，`jimaku doctor` の `speakers_ready` でファイルの準備状況を確認する．`--speakers` を指定すると，字幕の処理と並行して匿名の話者番号を推定し，`speaker_window` イベントとして追記する．クライアントは発話と話者区間を時刻で対応付けられる．重なった区間は番号を省き，処理が滞った場合は判定できなかった範囲を記録する．番号と音声特徴はセッションごとに初期化する．
 
 ### 字幕表示とマルチディスプレイ操作
 

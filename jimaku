@@ -50,8 +50,10 @@ jimaku reprocess DIRECTORY [--engine whispercpp|cohere] [--from auto|en|ja]
        [--whole-file] [--cohere-transcript-mode verbatim|clean]
 jimaku setup-speakers  Prepare optional local speaker diarization
 
-jimaku setup [--with-cohere]    Download models and build jimaku.app on this Mac
-jimaku install [--with-cohere]  Build and install the commands into ~/.local/bin
+jimaku setup [--with-cohere] [--with-speakers]
+       Download models and build jimaku.app on this Mac
+jimaku install [--with-cohere] [--with-speakers]
+       Build and install the commands into ~/.local/bin
 jimaku build    Rebuild using the prepared dependencies
 jimaku worker   Run the ASR worker (binary input, JSONL output)
 jimaku doctor   Show installation and model status as JSON
@@ -276,6 +278,20 @@ prepare_runtime() (
     "$state_dir/python/bin/python" "$script_dir/runtime/models.py" "$state_dir/models" "$plamo_required_files" "$@"
 )
 
+prepare_speakers() (
+    require_command uv
+    state_dir=$1
+    target_cache=$2
+    export UV_CACHE_DIR="$target_cache/uv-cache"
+    export UV_PYTHON_INSTALL_DIR="$target_cache/python"
+    uv venv --allow-existing --python 3.12 "$state_dir/speaker-python"
+    speaker_python="$state_dir/speaker-python/bin/python"
+    uv pip install --python "$speaker_python" -r "$script_dir/runtime/requirements-speakers.txt"
+    speaker_model="$state_dir/models/diarization"
+    "$speaker_python" "$script_dir/runtime/setup_speakers.py" "$speaker_model"
+    "$speaker_python" "$script_dir/runtime/speakers.py" "$speaker_model" </dev/null
+)
+
 build_app() (
     require_command cmake
     require_command git
@@ -373,17 +389,35 @@ case "${1:-}" in
         action=$1
         shift
         require_source_repo "$action"
-        case "$#:${1:-}" in
-            0:|1:--with-cohere) ;;
-            *)
-                printf 'Usage: ./jimaku %s [--with-cohere]\n' "$action" >&2
-                exit 2
-                ;;
-        esac
+        with_cohere=0
+        with_speakers=0
+        while [ "$#" -gt 0 ]; do
+            case $1 in
+                --with-cohere)
+                    with_cohere=1
+                    ;;
+                --with-speakers)
+                    with_speakers=1
+                    ;;
+                *)
+                    printf 'jimaku: Unexpected argument for %s: %s\n' "$action" "$1" >&2
+                    printf 'Usage: ./jimaku %s [--with-cohere] [--with-speakers]\n' "$action" >&2
+                    exit 2
+                    ;;
+            esac
+            shift
+        done
+        set --
+        if [ "$with_cohere" -eq 1 ]; then
+            set -- --with-cohere
+        fi
         if [ "$action" = setup ] || ! runtime_prepared "$JIMAKU_STATE" "$cache_dir" "$@"; then
             prepare_runtime "$JIMAKU_STATE" "$cache_dir" "$@"
         fi
         build_app "$JIMAKU_STATE" "$cache_dir"
+        if [ "$with_speakers" -eq 1 ]; then
+            prepare_speakers "$JIMAKU_STATE" "$cache_dir"
+        fi
         if [ "$action" = install ]; then
             install_bin="${JIMAKU_BIN_DIR:-$HOME/.local/bin}"
             mkdir -p "$install_bin"
@@ -397,15 +431,7 @@ case "${1:-}" in
         ;;
     setup-speakers)
         require_source_repo setup-speakers
-        require_command uv
-        export UV_CACHE_DIR="$cache_dir/uv-cache"
-        export UV_PYTHON_INSTALL_DIR="$cache_dir/python"
-        uv venv --allow-existing --python 3.12 "$JIMAKU_STATE/speaker-python"
-        speaker_python="$JIMAKU_STATE/speaker-python/bin/python"
-        uv pip install --python "$speaker_python" -r "$script_dir/runtime/requirements-speakers.txt"
-        speaker_model="$JIMAKU_STATE/models/diarization"
-        "$speaker_python" "$script_dir/runtime/setup_speakers.py" "$speaker_model"
-        "$speaker_python" "$script_dir/runtime/speakers.py" "$speaker_model" </dev/null
+        prepare_speakers "$JIMAKU_STATE" "$cache_dir"
         ;;
     open)
         if [ "$#" -ne 1 ]; then

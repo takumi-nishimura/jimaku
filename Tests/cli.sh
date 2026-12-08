@@ -29,6 +29,29 @@ expect() {
     fi
 }
 
+expect_usage_error() {
+    action=$1
+    shift
+    set +e
+    output=$("$cli" "$action" "$@" 2>&1)
+    status=$?
+    set -e
+    if [ "$status" -ne 2 ]; then
+        printf 'Expected %s %s to exit 2, got %s with output:\n%s\n' \
+            "$action" "$*" "$status" "$output" >&2
+        exit 1
+    fi
+    expected=$(printf 'Usage: ./jimaku %s [--with-cohere] [--with-speakers]' "$action")
+    case $output in
+        *"$expected"*) ;;
+        *)
+            printf 'Expected usage for %s %s to include:\n%s\nActual:\n%s\n' \
+                "$action" "$*" "$expected" "$output" >&2
+            exit 1
+            ;;
+    esac
+}
+
 expect 'launched'
 file='sample audio.wav'
 forwarded=$(printf 'launched\n<--file>\n<%s>\n<--check-audio>' "$file")
@@ -46,7 +69,15 @@ expect "$(printf 'launched\n<--translate-final-only>')" --translate-final-only
 "$cli" --help | grep -Fq -- '[--engine whispercpp|cohere]'
 "$cli" --help | grep -Fq -- '[--cohere-transcript-mode verbatim|clean]'
 "$cli" --help | grep -Fq -- '--with-cohere'
+"$cli" --help | grep -Fq -- '--with-speakers'
+"$cli" --help | grep -Fq -- 'jimaku install [--with-cohere] [--with-speakers]'
 "$cli" --help | grep -Fq -- '[--whole-file]'
+expect_usage_error install unexpected
+expect_usage_error install --with-cohere unexpected
+expect_usage_error install --with-speakers unexpected
+expect_usage_error install --with-cohere --with-speakers unexpected
+expect_usage_error install --with-speakers --with-cohere unexpected
+expect_usage_error setup --with-speakers unexpected
 
 mkdir "$state/bin"
 cat > "$state/bin/open" <<'OPEN'
@@ -118,3 +149,5 @@ expect "$(printf 'launched\n<reprocess>\n<session folder>\n<--from>\n<ja>')" \
     reprocess 'session folder' --from ja
 expect "$(printf 'launched\n<reprocess>\n<session folder>\n<--engine>\n<cohere>\n<--whole-file>')" \
     reprocess 'session folder' --engine cohere --whole-file
+
+sh "$repo/Tests/install_fixture.sh" "$cli"
