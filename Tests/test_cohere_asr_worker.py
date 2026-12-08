@@ -10,7 +10,16 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from runtime.cohere_asr_worker import infer_language, read_request, serve
+from runtime.cohere_asr_worker import (
+    BOUNDARY_CONTEXT,
+    COHERE_ENGLISH,
+    COMPLETE_FORCED_BOUNDARY,
+    infer_language,
+    read_request,
+    serve,
+)
+
+FORCED_BOUNDARY_FLAGS = BOUNDARY_CONTEXT | COMPLETE_FORCED_BOUNDARY
 
 
 def frame(job=12, *, flags=0, span=(0, 0), prompt=b"", samples=(0.5, -0.25)):
@@ -171,3 +180,105 @@ class CohereWorkerTests(unittest.TestCase):
         self.assertEqual(events[1]["end_s"], 0.75)
         self.assertEqual(len(calls[1][0]), 8000 * 4)
         self.assertFalse(calls[1][2])
+
+    def test_forced_boundary_can_complete_an_aligned_english_phrase(self):
+        phrase = {
+            "text": "A good thing, and we agree.",
+            "words": [
+                word("A", 0.1, 0.2),
+                word("good", 0.2, 0.5),
+                word("thing,", 0.5, 0.73),
+                word("and", 0.8, 0.9),
+                word("we", 0.9, 1.0),
+                word("agree.", 1.0, 1.2),
+            ],
+        }
+        for language, hint in (
+            ("en", 0),
+            ("auto", 0),
+            ("auto", COHERE_ENGLISH),
+            ("ja", 0),
+        ):
+            with self.subTest(language=language, hint=hint):
+                events, calls = self.run_worker(
+                    frame(
+                        flags=FORCED_BOUNDARY_FLAGS | hint,
+                        span=(0, 550),
+                        samples=(0.0,) * 19200,
+                    ),
+                    [phrase],
+                    language,
+                )
+                self.assertEqual(events[1]["raw_text"], "A good")
+                self.assertEqual(
+                    events[1].get("continuation_text"),
+                    None if language == "ja" else "A good thing,",
+                )
+                self.assertEqual(
+                    events[1].get("continuation_end_ms"),
+                    None if language == "ja" else 730,
+                )
+                self.assertEqual(len(calls), 1)
+
+    def test_boundary_stays_put_without_a_nearby_supported_break(self):
+        head = [word("A", 0.1, 0.2), word("good", 0.2, 0.5)]
+        for flags, tail in (
+            (BOUNDARY_CONTEXT, [word("thing,", 0.5, 0.73), word("and", 0.8, 0.9)]),
+            (FORCED_BOUNDARY_FLAGS, [word("thing,", 0.5, 0.73)]),
+            (
+                FORCED_BOUNDARY_FLAGS,
+                [
+                    word("thing", 0.5, 0.73),
+                    word("indeed,", 0.8, 1.16),
+                    word("and", 1.2, 1.3),
+                ],
+            ),
+            (
+                FORCED_BOUNDARY_FLAGS,
+                [
+                    word("thing", 0.5, 0.62),
+                    word("is", 0.62, 0.7),
+                    word("small", 0.7, 0.8),
+                    word("enough,", 0.8, 0.9),
+                    word("and", 0.9, 1.1),
+                ],
+            ),
+            (FORCED_BOUNDARY_FLAGS, [word("Thing,", 0.5, 0.73), word("and", 0.8, 0.9)]),
+        ):
+            with self.subTest(flags=flags, tail=tail):
+                words = head + tail
+                events, _ = self.run_worker(
+                    frame(flags=flags, span=(0, 550), samples=(0.0,) * 22400),
+                    [{"text": " ".join(w["word"] for w in words), "words": words}],
+                    "en",
+                )
+                self.assertEqual(events[1]["raw_text"], "A good")
+                self.assertNotIn("continuation_text", events[1])
+
+    def test_forced_boundary_emits_no_continuation_on_empty_or_unaligned_audio(self):
+        request = frame(
+            flags=FORCED_BOUNDARY_FLAGS, span=(0, 550), samples=(0.0,) * 16000
+        )
+        events, _ = self.run_worker(request, [""], "en")
+        self.assertEqual([event["type"] for event in events], ["ready", "chunk_done"])
+
+        events, calls = self.run_worker(request, ["Unaligned", "A good"], "en")
+        self.assertEqual(events[1]["raw_text"], "A good")
+        self.assertNotIn("continuation_text", events[1])
+        self.assertEqual(len(calls[1][0]), 8800 * 4)
+
+    def test_forced_boundary_keeps_an_existing_phrase_break(self):
+        words = [
+            word("That", 0.0, 0.2),
+            word("works.", 0.2, 0.5),
+            word("and", 0.6, 0.7),
+            word("then,", 0.7, 0.8),
+            word("continue.", 0.9, 1.2),
+        ]
+        events, _ = self.run_worker(
+            frame(flags=FORCED_BOUNDARY_FLAGS, span=(0, 550), samples=(0.0,) * 19200),
+            [{"text": "That works. and then, continue.", "words": words}],
+            "en",
+        )
+        self.assertEqual(events[1]["raw_text"], "That works.")
+        self.assertNotIn("continuation_text", events[1])

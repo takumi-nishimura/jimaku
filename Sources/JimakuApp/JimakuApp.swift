@@ -481,13 +481,15 @@ private final class LiveSession {
         let fixedLanguage = CaptionLanguage(rawValue: options.source)
         let emitTranslationPartials = !options.headless || options.json
         let translationSettings = CaptionTranslationSettings(translateDrafts: !options.translateFinalOnly)
+        let hasAlignedContinuations = options.engine == .cohere
         let session: CaptionSession
         if let fixedLanguage {
             session = CaptionSession(
                 recognizer: recognizer, translator: translators[fixedLanguage],
                 emitTranslationPartials: emitTranslationPartials,
                 enableDrafts: options.enableDrafts,
-                previewForcedContinuations: options.engine == .cohere,
+                previewForcedContinuations: hasAlignedContinuations,
+                completeEnglishForcedBoundaries: hasAlignedContinuations && fixedLanguage == .english,
                 translationSettings: translationSettings, onTiming: timingHandler
             )
         } else {
@@ -495,7 +497,8 @@ private final class LiveSession {
                 detecting: recognizer, translators: translators,
                 emitTranslationPartials: emitTranslationPartials,
                 enableDrafts: options.enableDrafts,
-                previewForcedContinuations: options.engine == .cohere,
+                previewForcedContinuations: hasAlignedContinuations,
+                completeEnglishForcedBoundaries: hasAlignedContinuations,
                 translationSettings: translationSettings, onTiming: timingHandler
             )
         }

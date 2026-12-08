@@ -15,6 +15,15 @@ public struct AudioWindow: Sendable {
 
     public var audioEnd: Int { audioStart + samples.count }
     public var hasBoundaryContext: Bool { audioStart < span.lowerBound || audioEnd > span.upperBound }
+
+    func starting(at sample: Int) -> AudioWindow {
+        guard span.lowerBound < sample, sample < span.upperBound else { return self }
+        // Both passes use the overlap for decoding and alignment. Only ownership moves.
+        return AudioWindow(
+            block: block, stage: stage, samples: samples,
+            audioStart: audioStart, span: sample..<span.upperBound, retainsTail: retainsTail
+        )
+    }
 }
 
 public struct AudioWindows {

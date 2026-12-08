@@ -13,17 +13,33 @@ public enum CaptionLanguage: String, Codable, Sendable {
 }
 
 public struct DetectedSpeech: Sendable {
+    public struct Continuation: Sendable {
+        public let text: String
+        public let endSample: Int
+
+        public init(text: String, endSample: Int) {
+            self.text = text
+            self.endSample = endSample
+        }
+    }
+
     public let text: String
     public let language: CaptionLanguage?
+    public let continuation: Continuation?
 
-    public init(text: String, language: CaptionLanguage?) {
+    public init(text: String, language: CaptionLanguage?, continuation: Continuation? = nil) {
         self.text = text
         self.language = language
+        self.continuation = continuation
     }
 }
 
 public protocol LanguageDetectingSpeechRecognizer: SpeechRecognizer {
     func recognizeWithLanguage(_ window: AudioWindow) async throws -> DetectedSpeech
+}
+
+public protocol ForcedBoundarySpeechRecognizer: LanguageDetectingSpeechRecognizer {
+    func recognizeCompletingForcedBoundary(_ window: AudioWindow) async throws -> DetectedSpeech
 }
 
 public protocol LanguageDetectionResetting: Sendable {
@@ -232,13 +248,16 @@ public struct Caption: Codable, Sendable, Equatable {
         case block, revision, stage, start, end, source, sourceLanguage, translation
     }
 
-    fileprivate init(window: AudioWindow, revision: Int, source: String, sourceLanguage: CaptionLanguage? = nil) {
+    fileprivate init(
+        window: AudioWindow, revision: Int, source: String,
+        sourceLanguage: CaptionLanguage? = nil, endSample: Int? = nil
+    ) {
         let rate = Double(AudioWindows.sampleRate)
         self.block = window.block
         self.revision = revision
         self.stage = window.stage
         self.start = Double(window.span.lowerBound) / rate
-        self.end = Double(window.span.upperBound) / rate
+        self.end = Double(endSample ?? window.span.upperBound) / rate
         self.source = source
         self.sourceLanguage = sourceLanguage
     }
@@ -333,6 +352,7 @@ public actor CaptionSession {
     private let recognizer: any SpeechRecognizer
     private let translator: (any CaptionTranslator)?
     private let languageRecognizer: (any LanguageDetectingSpeechRecognizer)?
+    private let boundaryRecognizer: (any ForcedBoundarySpeechRecognizer)?
     private let translators: [CaptionLanguage: any CaptionTranslator]
     private let emitTranslationPartials: Bool
     private let translationSettings: CaptionTranslationSettings
@@ -374,6 +394,7 @@ public actor CaptionSession {
     private var draftTranslationTimer: Task<Void, Never>?
     private var draftTranslationTimerGeneration = 0
     private var lastRecognition: RecognitionCache?
+    private var nextBlockStart: (block: Int, sample: Int)?
     private var lastTranslation: Translation?
     private var lockedSourceLanguage: CaptionLanguage?
     private var lastSpeechEnd: Double?
@@ -386,12 +407,14 @@ public actor CaptionSession {
         emitTranslationPartials: Bool = true,
         enableDrafts: Bool = true,
         previewForcedContinuations: Bool = false,
+        completeEnglishForcedBoundaries: Bool = false,
         translationSettings: CaptionTranslationSettings = CaptionTranslationSettings(),
         onTiming: (@Sendable (CaptionTiming) -> Void)? = nil
     ) {
         self.recognizer = recognizer
         self.translator = translator
         self.languageRecognizer = nil
+        self.boundaryRecognizer = completeEnglishForcedBoundaries ? recognizer as? any ForcedBoundarySpeechRecognizer : nil
         self.translators = [:]
         self.emitTranslationPartials = emitTranslationPartials
         self.translationSettings = translationSettings
@@ -406,12 +429,14 @@ public actor CaptionSession {
         emitTranslationPartials: Bool = true,
         enableDrafts: Bool = true,
         previewForcedContinuations: Bool = false,
+        completeEnglishForcedBoundaries: Bool = false,
         translationSettings: CaptionTranslationSettings = CaptionTranslationSettings(),
         onTiming: (@Sendable (CaptionTiming) -> Void)? = nil
     ) {
         self.recognizer = recognizer
         self.translator = nil
         self.languageRecognizer = recognizer
+        self.boundaryRecognizer = completeEnglishForcedBoundaries ? recognizer as? any ForcedBoundarySpeechRecognizer : nil
         self.translators = translators
         self.emitTranslationPartials = emitTranslationPartials
         self.translationSettings = translationSettings
@@ -482,15 +507,22 @@ public actor CaptionSession {
 
     private func recognizeNext() {
         guard !recognizing, !failed else { return }
-        let job: AudioWindow
+        let queued: AudioWindow
         if !finals.isEmpty {
-            job = finals.removeFirst()
+            queued = finals.removeFirst()
         } else if let pending = draft {
-            job = pending
+            queued = pending
             draft = nil
         } else {
             finishEventsIfReady()
             return
+        }
+        let job: AudioWindow
+        if let nextBlockStart, nextBlockStart.block == queued.block {
+            job = queued.starting(at: nextBlockStart.sample)
+            if job.stage == .final { self.nextBlockStart = nil }
+        } else {
+            job = queued
         }
         recognizing = true
         activeRecognitionID += 1
@@ -510,11 +542,21 @@ public actor CaptionSession {
             languageResetter = nil
         }
         let currentPrompt = asrContext
+        let boundaryRecognizer = job.retainsTail && lockedSourceLanguage != .japanese ? self.boundaryRecognizer : nil
         Task {
             let started = ContinuousClock.now
             do {
                 if let languageResetter {
                     await languageResetter.resetLanguageDetection()
+                }
+                if let boundaryRecognizer {
+                    let result = try await boundaryRecognizer.recognizeCompletingForcedBoundary(job)
+                    recognized(
+                        job, text: result.text, language: languageRecognizer == nil ? nil : result.language,
+                        continuation: result.language == .english ? result.continuation : nil,
+                        elapsedSeconds: Self.seconds(since: started)
+                    )
+                    return
                 }
                 if let languageRecognizer {
                     let result = try await languageRecognizer.recognizeWithLanguage(job)
@@ -569,7 +611,8 @@ public actor CaptionSession {
     }
 
     private func recognized(
-        _ job: AudioWindow, text: String, language: CaptionLanguage? = nil, elapsedSeconds: Double?
+        _ job: AudioWindow, text: String, language: CaptionLanguage? = nil,
+        continuation: DetectedSpeech.Continuation? = nil, elapsedSeconds: Double?
     ) {
         recognizing = false
         guard !failed else { return }
@@ -582,7 +625,16 @@ public actor CaptionSession {
                 elapsedSeconds: elapsedSeconds
             ))
         }
-        let source = CaptionTextFilter.clean(text)
+        var source = CaptionTextFilter.clean(text)
+        var endSample = job.span.upperBound
+        if let continuation, endSample < continuation.endSample, continuation.endSample < job.audioEnd {
+            let completed = CaptionTextFilter.clean(continuation.text)
+            if !source.isEmpty, !completed.isEmpty {
+                source = completed
+                endSample = continuation.endSample
+                nextBlockStart = (job.block + 1, endSample)
+            }
+        }
         var effectiveLanguage = language
         if languageRecognizer != nil {
             if let lockedSourceLanguage {
@@ -591,13 +643,15 @@ public actor CaptionSession {
                 lockedSourceLanguage = language
             }
         }
-        let jobEnd = Double(job.span.upperBound) / Double(AudioWindows.sampleRate)
+        let jobEnd = Double(endSample) / Double(AudioWindows.sampleRate)
         lastSpeechEnd = max(lastSpeechEnd ?? jobEnd, jobEnd)
 
         lastRecognition = RecognitionCache(window: job, text: source, language: effectiveLanguage)
         if job.stage == .final || (job.block > closedThrough && !source.isEmpty) {
             revision += 1
-            let caption = Caption(window: job, revision: revision, source: source, sourceLanguage: effectiveLanguage)
+            let caption = Caption(
+                window: job, revision: revision, source: source, sourceLanguage: effectiveLanguage, endSample: endSample
+            )
             if job.stage == .draft {
                 latestDraftRevision = revision
                 lastDraftSourceBlock = job.block
