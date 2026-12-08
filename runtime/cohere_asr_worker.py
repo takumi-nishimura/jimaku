@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import struct
 import sys
 import unicodedata
@@ -19,7 +20,10 @@ BOUNDARY_CONTEXT = 1 << 1
 REDETECT_LANGUAGE = 1 << 3
 COHERE_JAPANESE = 1 << 4
 COHERE_ENGLISH = 1 << 5
+COMPLETE_FORCED_BOUNDARY = 1 << 6
 LANGUAGE_HINTS = {0: None, COHERE_JAPANESE: "ja", COHERE_ENGLISH: "en"}
+MAX_CONTINUATION_MS = 600
+MAX_CONTINUATION_WORDS = 3
 
 
 @dataclass(frozen=True)
@@ -30,6 +34,7 @@ class Request:
     span: tuple[int, int]
     redetect_language: bool
     language_hint: str | None = None
+    complete_forced_boundary: bool = False
 
 
 class Word(TypedDict):
@@ -41,6 +46,11 @@ class Word(TypedDict):
 class TimedSegment(TypedDict):
     text: str
     words: list[Word]
+
+
+class Continuation(TypedDict):
+    continuation_text: str
+    continuation_end_ms: int
 
 
 class Transcript(Protocol):
@@ -99,7 +109,13 @@ def read_request(stream: BinaryIO) -> Request | None:
         raise ValueError("Conflicting Cohere language hints")
     pcm = read_exact(stream, sample_count * 4)
     return Request(
-        job_id, epoch, pcm, span, bool(flags & REDETECT_LANGUAGE), LANGUAGE_HINTS[hint]
+        job_id,
+        epoch,
+        pcm,
+        span,
+        bool(flags & REDETECT_LANGUAGE),
+        LANGUAGE_HINTS[hint],
+        bool(flags & COMPLETE_FORCED_BOUNDARY),
     )
 
 
@@ -115,14 +131,16 @@ def infer_language(text: str) -> str | None:
     return "en" if latin else None
 
 
+def midpoint(word: Word) -> float:
+    return (word["start"] + word["end"]) / 2
+
+
 def trim_segment(
     segment: TimedSegment, start_s: float, end_s: float, separator: str
 ) -> str:
     words = segment["words"]
     selected = [
-        index
-        for index, word in enumerate(words)
-        if start_s <= (word["start"] + word["end"]) / 2 < end_s
+        index for index, word in enumerate(words) if start_s <= midpoint(word) < end_s
     ]
     if not selected:
         return ""
@@ -145,14 +163,50 @@ def trim_segment(
     return text[start:end].strip()
 
 
-def recognize(request: Request, generate: Generate, language: str) -> str:
+def complete_boundary(
+    segments: list[TimedSegment], text: str, cut_ms: int
+) -> Continuation | None:
+    if not text or text.endswith((",", ";", ":", ".", "?", "!", "…")):
+        return None
+    cut = cut_ms / 1000
+    for segment in segments:
+        words = segment["words"]
+        split = next((i for i, word in enumerate(words) if midpoint(word) >= cut), None)
+        if (
+            split is None
+            or split == 0
+            or not words[split]["word"].lstrip()[:1].islower()
+        ):
+            continue
+        # Require an aligned word beyond the break. The last word of the audio
+        # window may be clipped or have punctuation supplied by the recognizer.
+        for i in range(split, min(split + MAX_CONTINUATION_WORDS, len(words) - 1)):
+            end_ms = math.ceil(words[i]["end"] * 1000)
+            end = end_ms / 1000
+            if end_ms - cut_ms > MAX_CONTINUATION_MS:
+                break
+            if not (cut <= midpoint(words[i]) < end <= midpoint(words[i + 1])):
+                continue
+            prefix = trim_segment(segment, cut, end, " ")
+            if prefix.endswith((",", ";", ":", ".", "?", "!")):
+                return {
+                    "continuation_text": f"{text} {prefix}",
+                    "continuation_end_ms": end_ms,
+                }
+    return None
+
+
+def recognize(
+    request: Request, generate: Generate, language: str
+) -> tuple[str, Continuation | None]:
     first, last = request.span
     if first == last:
-        return ""
+        return "", None
     if first == 0 and last * 4 == len(request.pcm):
-        return generate(
+        text = generate(
             request.pcm, language=language, word_timestamps=False
         ).text.strip()
+        return text, None
 
     try:
         result = generate(request.pcm, language=language, word_timestamps=True)
@@ -168,7 +222,7 @@ def recognize(request: Request, generate: Generate, language: str) -> str:
         print(f"Cohere alignment failed: {error}", file=sys.stderr)
     else:
         if not result.text.strip():
-            return ""
+            return "", None
         if any(segment["words"] for segment in result.segments):
             script = infer_language(result.text) if language == "auto" else language
             separator = "" if script == "ja" else " "
@@ -178,11 +232,17 @@ def recognize(request: Request, generate: Generate, language: str) -> str:
                 )
                 for segment in result.segments
             ]
-            return separator.join(part for part in parts if part)
+            text = separator.join(part for part in parts if part)
+            continuation = None
+            if request.complete_forced_boundary and script == "en":
+                continuation = complete_boundary(
+                    result.segments, text, last // (SAMPLE_RATE // 1000)
+                )
+            return text, continuation
 
     # If the transcript could not be aligned, retry with the target audio alone.
     target = request.pcm[first * 4 : last * 4]
-    return generate(target, language=language, word_timestamps=False).text.strip()
+    return generate(target, language=language, word_timestamps=False).text.strip(), None
 
 
 def serve(
@@ -199,7 +259,7 @@ def serve(
         if request.redetect_language:
             cached = None
         hint = request.language_hint if language == "auto" else None
-        text = recognize(request, generate, hint or cached or language)
+        text, continuation = recognize(request, generate, hint or cached or language)
         done: dict[str, object] = {
             "type": "chunk_done",
             "job_id": request.job_id,
@@ -214,6 +274,7 @@ def serve(
                     "raw_text": text,
                     "start_s": request.span[0] / SAMPLE_RATE,
                     "end_s": request.span[1] / SAMPLE_RATE,
+                    **(continuation or {}),
                 }
             )
             if hint is not None:

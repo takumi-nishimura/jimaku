@@ -15,6 +15,15 @@ public struct AudioWindow: Sendable {
 
     public var audioEnd: Int { audioStart + samples.count }
     public var hasBoundaryContext: Bool { audioStart < span.lowerBound || audioEnd > span.upperBound }
+
+    func starting(at sample: Int) -> AudioWindow {
+        guard span.lowerBound < sample, sample < span.upperBound else { return self }
+        // Both passes use the overlap for decoding and alignment. Only ownership moves.
+        return AudioWindow(
+            block: block, stage: stage, samples: samples,
+            audioStart: audioStart, span: sample..<span.upperBound, retainsTail: retainsTail
+        )
+    }
 }
 
 public struct AudioWindows {
@@ -64,9 +73,12 @@ public struct AudioWindows {
     private var noiseFloor: Float = 0
     private var hangover = 0
     private let enableDrafts: Bool
+    private let previewForcedContinuations: Bool
 
-    public init(enableDrafts: Bool = true) {
+    /// Early continuation drafts require a recognizer that trims preceding audio to the caption span.
+    public init(enableDrafts: Bool = true, previewForcedContinuations: Bool = false) {
         self.enableDrafts = enableDrafts
+        self.previewForcedContinuations = previewForcedContinuations
     }
 
     public mutating func append(_ samples: [Float]) -> [AudioWindow] {
@@ -146,21 +158,30 @@ public struct AudioWindows {
             let boundary = position - Self.retainedTail
             events.append(window(active, stage: .final, span: active.start..<boundary, retainsTail: true))
             let contextStart = boundary - Self.boundaryContext
-            block = Block(
+            let continuation = Block(
                 id: nextID, start: boundary, audioStart: contextStart, speechStart: active.speechStart,
                 samples: Array(active.samples[(contextStart - active.audioStart)...]),
                 lastSpeechEnd: active.lastSpeechEnd, speechSamples: Self.minimumSpeech, newSpeech: 0
             )
+            block = continuation
             nextID += 1
+            if enableDrafts && previewForcedContinuations {
+                events.append(draftWindow(continuation))
+            }
         } else if enableDrafts && active.newSpeech >= Self.previewHop(speechElapsed: position - active.speechStart) {
-            let first = max(active.start, position - Self.previewLength)
-            let samples = Array(active.samples[(first - active.audioStart)...])
-            events.append(AudioWindow(
-                block: active.id, stage: .draft, samples: samples,
-                audioStart: first, span: first..<position, retainsTail: false
-            ))
+            events.append(draftWindow(active))
             block?.newSpeech = 0
         }
+    }
+
+    private func draftWindow(_ block: Block) -> AudioWindow {
+        let first = max(block.start, position - Self.previewLength)
+        let audioStart = previewForcedContinuations && first == block.start ? block.audioStart : first
+        let samples = Array(block.samples[(audioStart - block.audioStart)...])
+        return AudioWindow(
+            block: block.id, stage: .draft, samples: samples,
+            audioStart: audioStart, span: first..<position, retainsTail: false
+        )
     }
 
     private static func previewHop(speechElapsed: Int) -> Int {
