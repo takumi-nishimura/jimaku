@@ -13,6 +13,11 @@ enum ASREngine: String {
     }
 }
 
+enum CohereTranscriptMode: String {
+    case verbatim
+    case clean
+}
+
 actor ASRWorkerRecognizer: ContextualSpeechRecognizer, ForcedBoundarySpeechRecognizer, LanguageDetectionResetting {
     private struct Event: Decodable {
         let type: String
@@ -156,7 +161,9 @@ actor ASRWorkerRecognizer: ContextualSpeechRecognizer, ForcedBoundarySpeechRecog
         return (child, enableVad && vadURL != nil)
     }
 
-    private static func cohereProcess(state: URL, model: URL, language: String) throws -> Process {
+    private static func cohereProcess(
+        state: URL, model: URL, language: String, transcriptMode: CohereTranscriptMode
+    ) throws -> Process {
         let executable = state.appendingPathComponent("python/bin/python")
         guard FileManager.default.isExecutableFile(atPath: executable.path),
               FileManager.default.isReadableFile(atPath: model.appendingPathComponent("config.json").path),
@@ -169,7 +176,10 @@ actor ASRWorkerRecognizer: ContextualSpeechRecognizer, ForcedBoundarySpeechRecog
         }
         let child = Process()
         child.executableURL = executable
-        child.arguments = ["-u", worker.path, "--model", model.path, "--language", language]
+        child.arguments = [
+            "-u", worker.path, "--model", model.path, "--language", language,
+            "--transcript-mode", transcriptMode.rawValue,
+        ]
         var environment = ProcessInfo.processInfo.environment
         environment["HF_HUB_OFFLINE"] = "1"
         environment["TRANSFORMERS_OFFLINE"] = "1"
@@ -177,7 +187,10 @@ actor ASRWorkerRecognizer: ContextualSpeechRecognizer, ForcedBoundarySpeechRecog
         return child
     }
 
-    init(engine: ASREngine, state: URL, models: URL, language: String, enableVad: Bool, draftModel: String?) throws {
+    init(
+        engine: ASREngine, state: URL, models: URL, language: String, enableVad: Bool,
+        draftModel: String?, cohereTranscriptMode: CohereTranscriptMode
+    ) throws {
         let child: Process
         var nanoChild: Process?
         let useVad: Bool
@@ -188,11 +201,13 @@ actor ASRWorkerRecognizer: ContextualSpeechRecognizer, ForcedBoundarySpeechRecog
             )
         case .cohere:
             child = try Self.cohereProcess(
-                state: state, model: models.appendingPathComponent("cohere"), language: language
+                state: state, model: models.appendingPathComponent("cohere"), language: language,
+                transcriptMode: cohereTranscriptMode
             )
             if draftModel == "nano" {
                 nanoChild = try Self.cohereProcess(
-                    state: state, model: models.appendingPathComponent("cohere-nano"), language: language
+                    state: state, model: models.appendingPathComponent("cohere-nano"), language: language,
+                    transcriptMode: cohereTranscriptMode
                 )
             }
             useVad = false

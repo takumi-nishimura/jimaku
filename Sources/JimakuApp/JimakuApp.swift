@@ -7,6 +7,7 @@ private struct LiveOptions {
     var source = "auto"
     var target: String? = "ja"
     var engine: ASREngine = .whispercpp
+    var cohereTranscriptMode: CohereTranscriptMode?
     var enableVad = true
     var file: URL?
     var mic = false
@@ -78,7 +79,7 @@ private struct LiveOptions {
                 } else {
                     save = .automatic(RuntimePaths.resolveSessionsDirectory())
                 }
-            case "--from", "--to", "--file", "--engine", "--draft-model":
+            case "--from", "--to", "--file", "--engine", "--draft-model", "--cohere-transcript-mode":
                 guard index < args.count, !args[index].hasPrefix("--") else {
                     throw JimakuError("\(option) の値を指定する．")
                 }
@@ -97,6 +98,11 @@ private struct LiveOptions {
                 case "--draft-model":
                     guard !value.isEmpty else { throw JimakuError("--draft-model の値を指定する．") }
                     draftModel = value
+                case "--cohere-transcript-mode":
+                    guard let mode = CohereTranscriptMode(rawValue: value) else {
+                        throw JimakuError("--cohere-transcript-mode には verbatim または clean を指定する．")
+                    }
+                    cohereTranscriptMode = mode
                 default: file = URL(fileURLWithPath: value)
                 }
             default:
@@ -105,6 +111,9 @@ private struct LiveOptions {
         }
         if mic && file != nil {
             throw JimakuError("--mic と --file は同時に指定できない．")
+        }
+        if cohereTranscriptMode != nil, engine != .cohere {
+            throw JimakuError("--cohere-transcript-mode には --engine cohere を指定する．")
         }
         if engine == .cohere, let draftModel, draftModel != "nano" {
             throw JimakuError("Cohere の --draft-model には nano を指定する．")
@@ -193,14 +202,16 @@ struct Jimaku {
 
             jimaku [--mic] [--from auto|en|ja] [--to auto|en|ja|off] [--no-vad]
                    [--engine whispercpp|cohere] [--draft-model MODEL] [--file PATH]
+                   [--cohere-transcript-mode verbatim|clean]
                    [--headless] [--drafts] [--no-drafts]
                    [--json] [--timing] [--check-audio] [--translate-final-only]
                    [--save [DIRECTORY] [--record] [--speakers]]
             jimaku reprocess DIRECTORY [--engine whispercpp|cohere] [--from auto|en|ja]
                    [--to auto|en|ja|off] [--speakers|--no-speakers] [--json] [--timing]
-                   [--whole-file]
+                   [--whole-file] [--cohere-transcript-mode verbatim|clean]
 
             Use --engine cohere --draft-model nano for Nano drafts.
+            Cohere transcript mode defaults to verbatim.
             Drafts are enabled in the overlay and require --drafts with --headless.
             Whole-file reprocessing requires Cohere with translation, speakers, and drafts disabled.
             """)
@@ -435,7 +446,8 @@ private final class LiveSession {
             models: models,
             language: options.source,
             enableVad: options.enableVad,
-            draftModel: draftModel
+            draftModel: draftModel,
+            cohereTranscriptMode: options.cohereTranscriptMode ?? .verbatim
         )
         asrWorker = recognizer
         try await recognizer.waitUntilReady()

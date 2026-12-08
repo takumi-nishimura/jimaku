@@ -291,6 +291,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--language", choices=("ja", "en", "auto"), default="auto")
+    parser.add_argument(
+        "--transcript-mode", choices=("verbatim", "clean"), default="verbatim"
+    )
     args = parser.parse_args()
     model_path = args.model.resolve()
     if not (model_path / "config.json").is_file():
@@ -310,7 +313,7 @@ def main() -> None:
                 sample_rate=SAMPLE_RATE,
                 language=language,
                 word_timestamps=word_timestamps,
-                transcript_mode="verbatim",
+                transcript_mode=args.transcript_mode,
             )
 
         serve(sys.stdin.buffer, outgoing, generate, args.language)
