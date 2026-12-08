@@ -427,7 +427,21 @@ public actor CaptionSession {
         guard !inputEnded, !failed else { return }
         let completed = windows.append(samples).filter { $0.stage == .final }
         guard !completed.isEmpty else { return }
-        enqueue(completed)
+        await enqueueOffline(completed)
+    }
+
+    /// Submits one complete utterance without passing it through the live window builder.
+    public func appendFinalUtterance(_ samples: [Float], block: Int, start: Int) async {
+        guard !inputEnded, !failed, !samples.isEmpty else { return }
+        let window = AudioWindow(
+            block: block, stage: .final, samples: samples, audioStart: start,
+            span: start..<(start + samples.count), retainsTail: false
+        )
+        await enqueueOffline([window])
+    }
+
+    private func enqueueOffline(_ jobs: [AudioWindow]) async {
+        enqueue(jobs)
         if recognizing || translating || !finals.isEmpty || !translationFinals.isEmpty {
             await withCheckedContinuation { offlineDrain = $0 }
         }

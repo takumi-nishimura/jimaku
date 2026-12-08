@@ -369,6 +369,23 @@ final class CaptionSessionTests: XCTestCase {
         XCTAssertEqual(completed, Array(1...20))
     }
 
+    func testPresegmentedUtteranceEmitsOneFinalAtItsRecordingOffset() async {
+        let recognizer = RecordingContextualRecognizer()
+        let session = CaptionSession(recognizer: recognizer, translator: nil)
+        await session.appendFinalUtterance(audio(14.3), block: 1, start: 20 * AudioWindows.sampleRate)
+        await session.finish()
+
+        var events = session.events.makeAsyncIterator()
+        let final = caption(await events.next())
+        XCTAssertEqual(final?.stage, .final)
+        XCTAssertEqual(final?.start, 20)
+        XCTAssertEqual(final?.end, 34.3)
+        let end = await events.next()
+        XCTAssertNil(end)
+        let calls = await recognizer.calls
+        XCTAssertEqual(calls.map(\.stage), [.final])
+    }
+
     func testDisablingTranslationPartialsEmitsOneCompletedTranslation() async {
         let session = CaptionSession(
             recognizer: ScriptedRecognizer(),

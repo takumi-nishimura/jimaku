@@ -9,10 +9,12 @@ struct SessionMetadata: Codable {
     let input: String
     let language: String
     let target: String
+    let engine: String?
     let startedAt: Date
     let recording: Bool
     let speakers: Bool
     let reprocessOf: String?
+    let segmentation: String?
 }
 
 struct SpeakerTurn: Codable {
@@ -84,13 +86,13 @@ final class SessionStorage {
     private(set) var samples = 0
     var duration: Double { Double(samples) / Double(AudioWindows.sampleRate) }
 
-    init(destination: SessionDestination, input: String, language: String, target: String?,
-         record: Bool, speakers: Bool, reprocessOf: String?) throws {
+    init(destination: SessionDestination, input: String, language: String, target: String?, engine: ASREngine,
+         record: Bool, speakers: Bool, reprocessOf: String?, segmentation: String?) throws {
         let startedAt = Date()
         metadata = SessionMetadata(
             schema: 1, id: UUID().uuidString.lowercased(), input: input,
-            language: language, target: target ?? "off", startedAt: startedAt,
-            recording: record, speakers: speakers, reprocessOf: reprocessOf
+            language: language, target: target ?? "off", engine: engine.rawValue, startedAt: startedAt,
+            recording: record, speakers: speakers, reprocessOf: reprocessOf, segmentation: segmentation
         )
         buffer = record ? AVAudioPCMBuffer(
             pcmFormat: AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!,
