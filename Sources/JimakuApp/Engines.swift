@@ -13,13 +13,15 @@ enum ASREngine: String {
     }
 }
 
-actor ASRWorkerRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechRecognizer, LanguageDetectionResetting {
+actor ASRWorkerRecognizer: ContextualSpeechRecognizer, ForcedBoundarySpeechRecognizer, LanguageDetectionResetting {
     private struct Event: Decodable {
         let type: String
         let vad_loaded: Bool?
         let raw_text: String?
         let job_id: UInt32?
         let language: String?
+        let continuation_text: String?
+        let continuation_end_ms: Int?
     }
 
     private final class Connection {
@@ -57,6 +59,7 @@ actor ASRWorkerRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechRe
     private static let flagRedetectLanguage: UInt32 = 1 << 3
     private static let flagCohereJapanese: UInt32 = 1 << 4
     private static let flagCohereEnglish: UInt32 = 1 << 5
+    private static let flagCompleteForcedBoundary: UInt32 = 1 << 6
     private static let maxPromptBytes = 4096
 
     private let primary: Connection
@@ -234,12 +237,18 @@ actor ASRWorkerRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechRe
         try await transcribe(window, prompt: "")
     }
 
+    func recognizeCompletingForcedBoundary(_ window: AudioWindow) async throws -> DetectedSpeech {
+        try await transcribe(window, prompt: "", completeForcedBoundary: true)
+    }
+
     func resetLanguageDetection() {
         detectedLanguage = nil
         redetectLanguage = true
     }
 
-    private func transcribe(_ window: AudioWindow, prompt: String) async throws -> DetectedSpeech {
+    private func transcribe(
+        _ window: AudioWindow, prompt: String, completeForcedBoundary: Bool = false
+    ) async throws -> DetectedSpeech {
         let jobID = nextJobID
         nextJobID &+= 1
         if nextJobID == 0 { nextJobID = 1 }
@@ -250,6 +259,7 @@ actor ASRWorkerRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechRe
         var flags: UInt32 = 0
         if window.stage == .draft { flags |= Self.flagDraft }
         if window.hasBoundaryContext { flags |= Self.flagBoundaryContext }
+        if completeForcedBoundary { flags |= Self.flagCompleteForcedBoundary }
         if useVad { flags |= Self.flagUseVad }
         if shareDetectedLanguage {
             // Both models decode with the session's language lock. With no lock,
@@ -308,11 +318,18 @@ actor ASRWorkerRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechRe
         try connection.input.write(contentsOf: frame)
 
         var texts: [String] = []
+        var continuation: DetectedSpeech.Continuation?
         while true {
             let event = try await readEvent(from: connection)
             if event.type == "segment" {
                 if let text = event.raw_text, !text.isEmpty {
                     texts.append(text)
+                }
+                if completeForcedBoundary,
+                   let text = event.continuation_text, let milliseconds = event.continuation_end_ms,
+                   milliseconds > 0, milliseconds <= samples.count / (AudioWindows.sampleRate / 1000) {
+                    let endSample = window.audioStart + milliseconds * (AudioWindows.sampleRate / 1000)
+                    continuation = .init(text: text, endSample: endSample)
                 }
                 continue
             }
@@ -323,7 +340,8 @@ actor ASRWorkerRecognizer: ContextualSpeechRecognizer, LanguageDetectingSpeechRe
                 }
                 return DetectedSpeech(
                     text: texts.joined().trimmingCharacters(in: .whitespacesAndNewlines),
-                    language: language
+                    language: language,
+                    continuation: continuation
                 )
             }
         }

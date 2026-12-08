@@ -92,6 +92,70 @@ final class CaptionSessionTests: XCTestCase {
         ])
     }
 
+    func testForcedContinuationDraftUsesRetainedAudioAtSplitAndKeepsLaterCadence() throws {
+        var windows = AudioWindows(previewForcedContinuations: true)
+        let speech = audio(7.2) + audio(0.6, amplitude: 0.2) + audio(1.2, amplitude: 0.3)
+        let events = windows.append(speech)
+        let final = try XCTUnwrap(events.first { $0.stage == .final })
+        let initialDraft = try XCTUnwrap(events.last)
+        XCTAssertEqual(initialDraft.stage, .draft)
+        XCTAssertEqual(initialDraft.block, final.block + 1)
+        XCTAssertEqual(initialDraft.span, 124_800..<144_000)
+        XCTAssertEqual(initialDraft.audioStart, 115_200)
+        XCTAssertEqual(final.span.upperBound, initialDraft.span.lowerBound)
+        XCTAssertEqual(final.audioEnd, initialDraft.audioEnd)
+        XCTAssertTrue(initialDraft.samples.elementsEqual(speech.suffix(28_800)))
+
+        XCTAssertTrue(windows.append(audio(1.48)).isEmpty)
+        let nextDraft = try XCTUnwrap(windows.append(audio(0.02)).first)
+        XCTAssertEqual(nextDraft.stage, .draft)
+        XCTAssertEqual(nextDraft.span, 124_800..<168_000)
+        XCTAssertEqual(nextDraft.audioStart, initialDraft.audioStart)
+    }
+
+    func testForcedContinuationPreviewsPreserveSilenceClosesAndDraftOptOut() {
+        var windows = AudioWindows(previewForcedContinuations: true)
+        XCTAssertTrue(windows.append(audio(10, amplitude: 0)).isEmpty)
+        let events = windows.append(audio(1.6) + audio(0.8, amplitude: 0))
+        XCTAssertEqual(events.map(\.stage), [.draft, .draft, .final])
+        XCTAssertTrue(events.allSatisfy { $0.block == 1 && !$0.hasBoundaryContext })
+        XCTAssertTrue(windows.finish().isEmpty)
+
+        var finalOnly = AudioWindows(enableDrafts: false, previewForcedContinuations: true)
+        XCTAssertEqual(finalOnly.append(audio(9)).map(\.stage), [.final])
+    }
+
+    func testForcedContinuationDraftAndFinalKeepBoundaryWordsInOrder() async {
+        let session = CaptionSession(
+            recognizer: BoundaryWordRecognizer(), translator: nil, previewForcedContinuations: true
+        )
+        let previewPublished = expectation(description: "Continuation draft published without additional audio")
+        let collected = Task {
+            var captions: [Caption] = []
+            for await event in session.events {
+                guard case let .caption(caption) = event else { continue }
+                captions.append(caption)
+                if caption.block == 2 && caption.stage == .draft {
+                    previewPublished.fulfill()
+                }
+            }
+            return captions
+        }
+
+        await session.append(audio(9))
+        await fulfillment(of: [previewPublished], timeout: 2)
+        await session.append(audio(0.4) + audio(0.8, amplitude: 0))
+        await session.finish()
+        let captions = await collected.value
+
+        XCTAssertEqual(captions.map(\.block), [1, 2, 2])
+        XCTAssertEqual(captions.map(\.stage), [.final, .draft, .final])
+        XCTAssertEqual(captions.map(\.source), ["a good", "thing and", "thing and you"])
+        XCTAssertEqual(captions.filter { $0.stage == .final }.map(\.source).joined(separator: " "), "a good thing and you")
+        XCTAssertEqual(captions.map(\.start), [0, 7.8, 7.8])
+        XCTAssertEqual(captions.map(\.revision), [1, 2, 3])
+    }
+
     func testPendingDraftIsReplacedWhileRecognitionIsBusy() async {
         let recognizer = FirstDraftGatedRecognizer()
         let session = CaptionSession(recognizer: recognizer, translator: nil)
@@ -128,6 +192,103 @@ final class CaptionSessionTests: XCTestCase {
         XCTAssertEqual(stages, [.final])
         let submitted = await recognizer.submitted
         XCTAssertEqual(submitted, [.final])
+    }
+
+    func testForcedCompletionTrimsImmediateDraftAndFinalWithOrWithoutTranslation() async {
+        for translate in [false, true] {
+            let recognizer = BoundaryCompletionRecognizer()
+            let translator = ImmediateTranslator()
+            let session = CaptionSession(
+                recognizer: recognizer, translator: translate ? translator : nil,
+                previewForcedContinuations: true,
+                completeEnglishForcedBoundaries: true,
+                translationSettings: CaptionTranslationSettings(translateDrafts: false)
+            )
+            let preview = expectation(description: "Continuation draft before any further audio")
+            let firstTranslation = translate ? expectation(description: "Translation before next final") : nil
+            let collected = Task {
+                var captions: [Caption] = []
+                for await event in session.events {
+                    if case let .failure(message) = event { XCTFail(message) }
+                    guard case let .caption(caption) = event else { continue }
+                    captions.append(caption)
+                    if caption.block == 2 && caption.stage == .draft { preview.fulfill() }
+                    if caption.block == 1 && caption.translationComplete { firstTranslation?.fulfill() }
+                }
+                return captions
+            }
+
+            await session.append(audio(9))
+            await fulfillment(of: [preview] + [firstTranslation].compactMap { $0 }, timeout: 2)
+            await session.append(audio(0.4) + audio(0.8, amplitude: 0))
+            await session.finish()
+
+            let captions = await collected.value
+            let sources = captions.filter { $0.translation == nil }
+            XCTAssertEqual(sources.map(\.block), [1, 2, 2])
+            XCTAssertEqual(sources.map(\.stage), [.final, .draft, .final])
+            XCTAssertEqual(sources.map(\.source), ["That is a good thing,", "and we agree.", "and we agree."])
+            XCTAssertEqual(sources.map(\.start), [0, 8.1, 8.1])
+            XCTAssertEqual(sources.map(\.end), [8.1, 9, 9.83])
+            XCTAssertEqual(sources.map(\.sourceLanguage), [nil, nil, nil])
+            let continuationWindows = await recognizer.windows.filter { $0.block == 2 }
+            XCTAssertEqual(continuationWindows.map(\.audioStart), [115_200, 115_200])
+            XCTAssertEqual(continuationWindows.map(\.span.lowerBound), [129_600, 129_600])
+
+            let calls = await translator.calls
+            XCTAssertEqual(calls.map(\.source), translate ? ["That is a good thing,", "and we agree."] : [])
+            XCTAssertEqual(calls.map(\.context), translate ? ["", "That is a good thing,"] : [])
+        }
+    }
+
+    func testCausalReprocessCompletesEnglishButNotJapaneseAfterNaturalClose() async {
+        for language in [CaptionLanguage.english, .japanese] {
+            let recognizer = BoundaryCompletionRecognizer(firstLanguage: language)
+            let session = CaptionSession(
+                detecting: recognizer, translators: [:],
+                previewForcedContinuations: true,
+                completeEnglishForcedBoundaries: true
+            )
+            await session.appendOffline(audio(10, amplitude: 0))
+            await session.appendOffline(audio(1.2) + audio(0.8, amplitude: 0))
+            await session.appendOffline(audio(9))
+            await session.appendOffline(audio(0.4) + audio(0.8, amplitude: 0))
+            await session.finish()
+
+            var sources: [Caption] = []
+            for await event in session.events {
+                if let source = caption(event) { sources.append(source) }
+            }
+            let completed = await recognizer.completed
+            XCTAssertEqual(completed, language == .english ? [2] : [])
+            XCTAssertEqual(sources.map(\.sourceLanguage), [language, language, language])
+            XCTAssertEqual(sources.map(\.stage), [.final, .final, .final])
+            XCTAssertEqual(sources.map(\.source), language == .english
+                ? ["First sentence.", "That is a good thing,", "and we agree."]
+                : ["First sentence.", "That is a good.", "thing, and we agree."])
+            XCTAssertEqual(sources.dropFirst().first?.end, sources.last?.start)
+        }
+    }
+
+    func testPresegmentedAudioDoesNotRequestForcedCompletion() async {
+        let recognizer = BoundaryCompletionRecognizer()
+        let session = CaptionSession(
+            detecting: recognizer, translators: [:],
+            previewForcedContinuations: true,
+            completeEnglishForcedBoundaries: true
+        )
+        await session.appendFinalUtterance(audio(14.3), block: 1, start: 20 * AudioWindows.sampleRate)
+        await session.finish()
+
+        var events = session.events.makeAsyncIterator()
+        let final = caption(await events.next())
+        let end = await events.next()
+        let completed = await recognizer.completed
+        XCTAssertEqual(final?.source, "First sentence.")
+        XCTAssertEqual(final?.start, 20)
+        XCTAssertEqual(final?.end, 34.3)
+        XCTAssertNil(end)
+        XCTAssertTrue(completed.isEmpty)
     }
 
     func testSoftPauseClosesAfterSoftMaximumButNotEarly() {
@@ -976,6 +1137,25 @@ private final class TimingRecorder: @unchecked Sendable {
     }
 }
 
+private struct BoundaryWordRecognizer: SpeechRecognizer {
+    private let words: [(String, Range<Int>)] = [
+        ("a", 119_200..<121_600),
+        ("good", 121_600..<124_480),
+        ("thing", 124_160..<128_320),
+        ("and", 129_920..<134_080),
+        ("you", 145_600..<148_800),
+    ]
+
+    func recognize(_ window: AudioWindow) async throws -> String {
+        words.compactMap { word, samples in
+            let midpoint = (samples.lowerBound + samples.upperBound) / 2
+            guard window.audioStart <= samples.lowerBound, samples.upperBound <= window.audioEnd,
+                  window.span.contains(midpoint) else { return nil }
+            return word
+        }.joined(separator: " ")
+    }
+}
+
 private actor FirstDraftGatedRecognizer: SpeechRecognizer {
     struct Call: Sendable {
         let stage: CaptionStage
@@ -1154,6 +1334,42 @@ private struct BilingualRecognizer: LanguageDetectingSpeechRecognizer {
 
     func recognizeWithLanguage(_ window: AudioWindow) async throws -> DetectedSpeech {
         result(window)
+    }
+}
+
+private actor BoundaryCompletionRecognizer: ForcedBoundarySpeechRecognizer {
+    let firstLanguage: CaptionLanguage
+    private(set) var completed: [Int] = []
+    private(set) var windows: [AudioWindow] = []
+
+    init(firstLanguage: CaptionLanguage = .english) {
+        self.firstLanguage = firstLanguage
+    }
+
+    func recognize(_ window: AudioWindow) async throws -> String {
+        try await recognizeWithLanguage(window).text
+    }
+
+    func recognizeWithLanguage(_ window: AudioWindow) async throws -> DetectedSpeech {
+        windows.append(window)
+        if window.retainsTail {
+            return DetectedSpeech(text: "That is a good.", language: firstLanguage)
+        }
+        if window.block == 1 {
+            return DetectedSpeech(text: "First sentence.", language: firstLanguage)
+        }
+        // "thing" has its midpoint 0.12 seconds inside the nominal continuation.
+        let ownedThing = window.span.lowerBound <= window.audioStart + 11_520
+        let source = ownedThing ? "thing, and we agree." : "and we agree."
+        return DetectedSpeech(text: source, language: firstLanguage)
+    }
+
+    func recognizeCompletingForcedBoundary(_ window: AudioWindow) async throws -> DetectedSpeech {
+        completed.append(window.block)
+        return DetectedSpeech(
+            text: "That is a good.", language: firstLanguage,
+            continuation: .init(text: "That is a good thing,", endSample: window.span.upperBound + 4_800)
+        )
     }
 }
 
