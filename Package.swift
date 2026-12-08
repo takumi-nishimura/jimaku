@@ -9,5 +9,6 @@ let package = Package(
         .target(name: "JimakuCore"),
         .executableTarget(name: "JimakuApp", dependencies: ["JimakuCore"]),
         .testTarget(name: "JimakuCoreTests", dependencies: ["JimakuCore"]),
+        .testTarget(name: "JimakuAppTests", dependencies: ["JimakuApp"]),
     ]
 )

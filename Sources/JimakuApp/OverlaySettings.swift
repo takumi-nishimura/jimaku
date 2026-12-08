@@ -33,6 +33,25 @@ enum OverlayFontSizePreset: CaseIterable {
     }
 }
 
+enum OverlayTextAlignment: String, Codable, CaseIterable {
+    case center
+    case left
+
+    var title: String {
+        switch self {
+        case .center: return "中央"
+        case .left: return "左"
+        }
+    }
+
+    var appKitAlignment: NSTextAlignment {
+        switch self {
+        case .center: return .center
+        case .left: return .left
+        }
+    }
+}
+
 struct ScreenPlacement: Codable, Equatable {
     var centerXRatio: Double
     var bottomYRatio: Double
@@ -51,6 +70,22 @@ struct OverlaySettings: Codable, Equatable {
     var showOriginal: Bool = true
     var fontScale: Double = OverlayFontSizePreset.standard.scale
     var lastScreenKey: String? = nil
+    var textAlignment: OverlayTextAlignment = .center
+
+    private enum CodingKeys: String, CodingKey {
+        case placements, showOriginal, fontScale, lastScreenKey, textAlignment
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        placements = try values.decode([String: ScreenPlacement].self, forKey: .placements)
+        showOriginal = try values.decode(Bool.self, forKey: .showOriginal)
+        fontScale = try values.decode(Double.self, forKey: .fontScale)
+        lastScreenKey = try values.decodeIfPresent(String.self, forKey: .lastScreenKey)
+        textAlignment = try values.decodeIfPresent(OverlayTextAlignment.self, forKey: .textAlignment) ?? .center
+    }
 
     static func resolveFileURL(stateDirectory: URL?) -> URL {
         let directory = stateDirectory ?? RuntimePaths.resolveStateDirectory()
