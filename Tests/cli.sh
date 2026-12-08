@@ -45,6 +45,7 @@ expect "$(printf 'launched\n<--translate-final-only>')" --translate-final-only
 "$cli" --help | grep -Fq -- '[--draft-model MODEL]'
 "$cli" --help | grep -Fq -- '[--engine whispercpp|cohere]'
 "$cli" --help | grep -Fq -- '--with-cohere'
+"$cli" --help | grep -Fq -- '[--whole-file]'
 
 mkdir "$state/bin"
 cat > "$state/bin/open" <<'OPEN'
@@ -114,3 +115,5 @@ expect "$(printf 'launched\n<--mic>\n<--save>\n<session folder>\n<--record>\n<--
     --mic --save 'session folder' --record --speakers
 expect "$(printf 'launched\n<reprocess>\n<session folder>\n<--from>\n<ja>')" \
     reprocess 'session folder' --from ja
+expect "$(printf 'launched\n<reprocess>\n<session folder>\n<--engine>\n<cohere>\n<--whole-file>')" \
+    reprocess 'session folder' --engine cohere --whole-file

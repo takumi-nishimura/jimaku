@@ -19,6 +19,66 @@ from runtime.speakers import turns_for_span  # noqa: E402
 
 
 class SessionRuntimeTests(unittest.TestCase):
+    def test_whole_file_rejects_incompatible_options_before_starting(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            env = {**os.environ, "JIMAKU_STATE": str(root / "state")}
+
+            def run(*args):
+                return subprocess.run(
+                    [str(APP_BINARY), *args],
+                    env=env,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+
+            live = run("--headless", "--whole-file")
+            self.assertNotEqual(live.returncode, 0)
+            self.assertIn("reprocess 専用", live.stderr)
+
+            metadata = {
+                "schema": 1,
+                "id": "original",
+                "input": "microphone",
+                "language": "ja",
+                "target": "en",
+                "startedAt": "2026-01-01T00:00:00Z",
+                "recording": True,
+                "speakers": True,
+            }
+            (root / "session.json").write_text(json.dumps(metadata))
+            (root / "audio.caf").touch()
+            (root / "end.json").write_text("{}")
+            prefix = ("reprocess", str(root), "--whole-file")
+            cohere = (*prefix, "--engine", "cohere")
+            compatible = (*cohere, "--no-speakers", "--to", "off")
+            incompatible_options = (
+                "--drafts",
+                "--translate-final-only",
+                "--no-vad",
+                "--record",
+                "--mic",
+                "--save",
+                "--check-audio",
+            )
+            cases = [
+                (prefix, "--engine cohere"),
+                (cohere, "--no-speakers"),
+                ((*cohere, "--no-speakers"), "--to off"),
+                *(((*compatible, option), option) for option in incompatible_options),
+                ((*compatible, "--draft-model", "nano"), "--draft-model"),
+                ((*compatible, "--file", "other.caf"), "--file"),
+            ]
+            for arguments, detail in cases:
+                with self.subTest(arguments=arguments):
+                    result = run(*arguments)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(detail, result.stderr)
+                    self.assertIn("--whole-file", result.stderr)
+                    self.assertFalse((root / "reprocessed").exists())
+
     def test_engine_selection_and_draft_model_validation(self):
         with tempfile.TemporaryDirectory() as scratch:
             env = {**os.environ, "JIMAKU_STATE": scratch}

@@ -18,6 +18,7 @@ private struct LiveOptions {
     var record = false
     var speakers = false
     var reprocessOf: String?
+    var wholeFile = false
     var draftsOverride: Bool?
     var draftModel: String?
     var translateFinalOnly = false
@@ -47,6 +48,8 @@ private struct LiveOptions {
                 mic = true
             case "--no-vad":
                 enableVad = false
+            case "--whole-file":
+                wholeFile = true
             case "--headless":
                 headless = true
             case "--drafts":
@@ -109,6 +112,21 @@ private struct LiveOptions {
         let supported = ["en", "ja"]
         guard (source == "auto" || supported.contains(source)), target.map({ $0 == "auto" || supported.contains($0) }) ?? true else {
             throw JimakuError("認識言語は auto・en・ja，翻訳先は auto・en・ja・off を指定する．")
+        }
+        if wholeFile {
+            guard defaults != nil else { throw JimakuError("--whole-file は reprocess 専用のオプションです．") }
+            guard engine == .cohere else { throw JimakuError("--whole-file には --engine cohere を指定する．") }
+            guard !speakers else { throw JimakuError("--whole-file では話者分離を利用できない．--no-speakers を指定する．") }
+            guard target == nil else { throw JimakuError("--whole-file では翻訳を利用できない．--to off を指定する．") }
+            let incompatible = [
+                ("--drafts", draftsOverride == true), ("--draft-model", draftModel != nil),
+                ("--translate-final-only", translateFinalOnly), ("--no-vad", !enableVad),
+                ("--record", record), ("--mic", mic), ("--file", file != nil),
+                ("--save", save != nil), ("--check-audio", checkAudio),
+            ].compactMap { option, selected in selected ? option : nil }
+            guard incompatible.isEmpty else {
+                throw JimakuError("--whole-file と \(incompatible.joined(separator: "，")) は同時に指定できない．")
+            }
         }
         if source == "auto", !targetSpecified {
             target = "auto"
@@ -180,9 +198,11 @@ struct Jimaku {
                    [--save [DIRECTORY] [--record] [--speakers]]
             jimaku reprocess DIRECTORY [--engine whispercpp|cohere] [--from auto|en|ja]
                    [--to auto|en|ja|off] [--speakers|--no-speakers] [--json] [--timing]
+                   [--whole-file]
 
             Use --engine cohere --draft-model nano for Nano drafts.
             Drafts are enabled in the overlay and require --drafts with --headless.
+            Whole-file reprocessing requires Cohere with translation, speakers, and drafts disabled.
             """)
             return
         }
@@ -256,6 +276,7 @@ private final class LiveSession {
     private var signals: [DispatchSourceSignal] = []
     private var asrWorker: ASRWorkerRecognizer?
     private var mlx: MLXTranslator?
+    private var wholeFileAudio: WholeFileAudio?
 
     init(options: LiveOptions, stateDirectory: URL, overlay: CaptionOverlay?) {
         self.options = options
@@ -305,6 +326,7 @@ private final class LiveSession {
                 if self.interrupted { exit(130) }
                 self.interrupted = true
                 self.input?.stop()
+                self.wholeFileAudio?.stopSegmentation()
                 if self.input == nil {
                     if let worker = self.mlx { Task { await worker.stop() } }
                     if let asr = self.asrWorker { Task { await asr.stop() } }
@@ -375,7 +397,8 @@ private final class LiveSession {
                 destination: $0,
                 input: options.file != nil ? "file" : options.mic ? "microphone" : "system",
                 language: options.source, target: options.target, engine: options.engine, record: options.record,
-                speakers: options.speakers, reprocessOf: options.reprocessOf
+                speakers: options.speakers, reprocessOf: options.reprocessOf,
+                segmentation: options.wholeFile ? "whole-file" : nil
             )
         }
         if let storage { printError("Session: \(storage.directory.path)") }
@@ -391,6 +414,13 @@ private final class LiveSession {
     private func stream(storage: SessionStorage?) async throws {
         let state = stateDirectory
         let models = state.appendingPathComponent("models")
+        if options.wholeFile {
+            wholeFileAudio = try WholeFileAudio(state: state, models: models)
+        }
+        defer {
+            wholeFileAudio?.close()
+            wholeFileAudio = nil
+        }
         overlay?.status(options.target != nil ? "音声認識・翻訳モデルを準備中" : "音声認識モデルを準備中")
 
         // Launch translator subprocess concurrently with ASR engine loading.
@@ -469,6 +499,10 @@ private final class LiveSession {
         }
         let speakers = options.speakers ? storage.map { SpeakerAnalysis(state: state, storage: $0) } : nil
         let source = try startInput()
+        if let wholeFileAudio {
+            try await processWholeFile(wholeFileAudio, source: source, session: session, storage: storage)
+            return
+        }
         let waitMessage: String
         if options.file != nil {
             waitMessage = "音声ファイルを処理中"
@@ -533,6 +567,54 @@ private final class LiveSession {
             throw error
         }
         try await speakers?.finish()
+    }
+
+    private func processWholeFile(
+        _ audio: WholeFileAudio, source: any AudioInput, session: CaptionSession, storage: SessionStorage?
+    ) async throws {
+        defer { source.stop() }
+        printError("録音全体を読み込み，発話区間を確定する．")
+        for try await packet in source.samples {
+            try audio.append(packet.samples)
+            try storage?.append(packet.samples)
+        }
+        guard !interrupted else { return }
+        let started = ContinuousClock.now
+        let utterances: [Range<Int>]
+        do {
+            utterances = try await audio.utterances()
+        } catch {
+            if interrupted { return }
+            throw error
+        }
+        if options.timing {
+            let elapsed = started.duration(to: .now)
+            let milliseconds = elapsed.components.seconds * 1_000 + elapsed.components.attoseconds / 1_000_000_000_000_000
+            printError("[timing] segmentation whole-file utterances=\(utterances.count) elapsed=\(milliseconds)ms")
+        }
+
+        // The utterance producer and caption consumer advance together, as in causal replay.
+        let feed = Task { @MainActor in
+            do {
+                for (index, span) in utterances.enumerated() {
+                    guard !Task.isCancelled, !interrupted else { break }
+                    let samples = try audio.samples(in: span)
+                    await session.appendFinalUtterance(samples, block: index + 1, start: span.lowerBound)
+                }
+                await session.finish()
+            } catch {
+                await session.finish()
+                throw error
+            }
+        }
+        do {
+            try await deliver(session, fixedLanguage: nil, translators: [:], storage: storage, encoder: JSONEncoder())
+            try await feed.value
+        } catch {
+            feed.cancel()
+            _ = await feed.result
+            throw error
+        }
     }
 
     private func deliver(

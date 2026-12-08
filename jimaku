@@ -46,6 +46,7 @@ jimaku open     Open the default session directory in Finder
 jimaku watch DIRECTORY [--cursor BYTES] [--wait SECONDS] [--limit COUNT]
 jimaku reprocess DIRECTORY [--engine whispercpp|cohere] [--from auto|en|ja]
        [--to auto|en|ja|off] [--speakers|--no-speakers] [--json] [--timing]
+       [--whole-file]
 jimaku setup-speakers  Prepare optional local speaker diarization
 
 jimaku setup [--with-cohere]    Download models and build jimaku.app on this Mac
@@ -58,6 +59,7 @@ jimaku check    Run tests without downloading models
 jimaku worker [--language ja|en|auto] [--model GGML_MODEL] [--draft-model MODEL]
 Whisper.cpp is the default ASR engine. Use --engine cohere --draft-model nano for Nano drafts.
 Drafts are enabled in the overlay and require --drafts with --headless.
+Whole-file reprocessing requires Cohere with translation, speakers, and drafts disabled.
 Stop with Ctrl+C or the menu bar's Quit (終了) action.
 USAGE
 }

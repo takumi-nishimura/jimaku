@@ -10,7 +10,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -126,6 +128,53 @@ struct VadProbe {
     }
 };
 
+// This entry point only loads Silero. Its output is ordered half-open ranges in samples.
+int segment_file(const char* vad_path, const char* pcm_path) {
+    std::ifstream audio(pcm_path, std::ios::binary | std::ios::ate);
+    const std::streamoff bytes = audio ? std::streamoff(audio.tellg()) : -1;
+    const auto max_samples = std::numeric_limits<int>::max() - WHISPER_SAMPLE_RATE;
+    if (bytes < 0 || bytes % sizeof(float) != 0 ||
+        bytes > std::streamoff(max_samples) * sizeof(float)) {
+        std::fprintf(stderr, "Silero VAD requires readable 16 kHz float32 PCM within its sample limit.\n");
+        return 3;
+    }
+    const auto count = static_cast<int>(bytes / sizeof(float));
+    if (count == 0) return 0;
+    std::vector<float> samples(count);
+    if (!audio.seekg(0).read(reinterpret_cast<char*>(samples.data()), bytes)) {
+        std::fprintf(stderr, "Cannot read the complete PCM file for Silero VAD.\n");
+        return 3;
+    }
+
+    whisper_log_set(silence_whisper_log, nullptr);
+    auto context = whisper_vad_default_context_params();
+    context.use_gpu = false;
+    context.n_threads = 2;
+    VadProbe vad{whisper_vad_init_from_file_with_params(vad_path, context)};
+    if (!vad.ctx) {
+        std::fprintf(stderr, "Cannot load the Silero VAD model.\n");
+        return 3;
+    }
+    auto params = whisper_vad_default_params();
+    params.threshold = 0.5f;
+    params.min_speech_duration_ms = 120;
+    params.min_silence_duration_ms = 160;
+    params.max_speech_duration_s = 60;
+    params.speech_pad_ms = 0;
+    params.samples_overlap = 0;
+    std::unique_ptr<whisper_vad_segments, decltype(&whisper_vad_free_segments)> segments(
+        whisper_vad_segments_from_samples(vad.ctx, params, samples.data(), count), whisper_vad_free_segments);
+    if (!segments) return 4;
+
+    for (int i = 0; i < whisper_vad_segments_n_segments(segments.get()); ++i) {
+        const long start = std::lround(whisper_vad_segments_get_segment_t0(segments.get(), i) * (WHISPER_SAMPLE_RATE / 100.0));
+        const long end = std::min<long>(count, std::lround(
+            whisper_vad_segments_get_segment_t1(segments.get(), i) * (WHISPER_SAMPLE_RATE / 100.0)));
+        if (start < end) std::printf("%ld,%ld\n", start, end);
+    }
+    return std::fflush(stdout) == 0 ? 0 : 4;
+}
+
 struct VadActivity {
     bool available = false;
     std::vector<jimaku_whisper::SpeechActivityInterval> speech_intervals;
@@ -204,6 +253,9 @@ struct SegmentAccessor {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 4 && std::string(argv[1]) == "--segment-file") {
+        return segment_file(argv[2], argv[3]);
+    }
     const char* model_path = nullptr;
     const char* draft_model_arg = nullptr;
     const char* vad_model_path = nullptr;
