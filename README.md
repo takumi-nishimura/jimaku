@@ -37,6 +37,7 @@ jimaku --from ja --to en            # Japanese to English from system audio
 jimaku --to off                     # Source-language captions
 jimaku --file speech.wav --headless --json --timing
 jimaku --engine cohere --from ja --to off
+jimaku --engine cohere --cohere-transcript-mode clean --from ja --to off
 jimaku --engine cohere --draft-model nano --from ja --to off
 jimaku --translate-final-only       # Translate only finalized captions to reduce power use
 ```
@@ -111,6 +112,7 @@ jimaku reprocess ./meeting --speakers
 - **whisper.cpp** は既定の音声認識エンジンで，`--engine whispercpp` で明示できる．Metal GPU と Flash Attention を使い，既定では暫定・確定の両方に `ggml-large-v3-turbo-q5_0.bin` を読み込む．`--draft-model base` を指定すると，暫定認識には軽量な `ggml-base-q5_1.bin`，確定認識には高精度な large-v3-turbo を使い分けて消費電力を抑える．ドラフトモデルには `tiny`・`base`・`small` の名前，モデルディレクトリ内の `.bin` ファイル名，またはモデルファイルへのパスを指定できる．セットアップで取得するのは `base` なので，それ以外の名前を使う場合は対応する GGML ファイルをモデルディレクトリへ配置する．入力言語を固定すると，確定認識で前の区間の原文を引き継ぐ．
 - **Cohere Transcribe 2.0** は `--engine cohere` で選ぶ．MLX 8bit モデルで言いよどみや反復を含む逐語認識を行い，暫定字幕は各認識窓の処理が完了するたびに更新する．境界に前後の音声を含む窓では，単語時刻の中点が対象区間に入る語を採用する．`--from auto` は認識文のかな・漢字を手がかりに日本語を，それらがなくラテン文字がある場合は英語を推定する．数字や記号だけの結果では言語を判定しない．日英混在や短い発話では `--from ja`／`--from en` で固定できる．Cohere は任意の語彙プロンプトや前区間の原文の引き継ぎをサポートしない．
 - **Cohere Nano（試験機能）**はライブ認識で `--engine cohere --draft-model nano` を指定すると暫定認識を担当し，確定認識は Full が担当する．2 つのワーカーは判定した言語を共有する．`--headless` で暫定字幕も受け取る場合は `--drafts --json` を追加する．暫定認識が無効のときは Full のみを読み込む．
+- **Cohere の文字起こしモード**は `--cohere-transcript-mode verbatim|clean` で指定する．既定の `verbatim` はフィラーや言いよどみ，反復を含む逐語認識で，`clean` はそれらを省いた読みやすい本文を生成する．Full と Nano の両方に適用される．`reprocess` と `reprocess --whole-file` でも指定でき，再処理時に省略すると `verbatim` になる．
 - **文節優先 VAD と発話区切り**：適応ノイズフロアで発話区間を検出する．whisper.cpp は認識時に Silero VAD も使う．有音 0.4 秒から進行中のブロックを暫定認識し，3.5 秒以降は 0.26 秒の短い息継ぎで文節を確定する．末尾 0.35 秒の余白を残して語尾欠けを防ぐ（連続発話の上限は 9 秒・前後重ね合わせ境界トリミング）．
 - **ストリーミング翻訳**：PLaMo 3 Translate 0.8B MLX 4bit を `mlx_lm.stream_generate` で逐次生成し，暫定更新中も直前の訳文を保持してチラつきを防ぐ．直近の確定原文を最大3区間・計420文字まで参考情報として渡し，現在の区間を訳す．前の区間から12秒以上空くと，参考情報をリセットする．
 

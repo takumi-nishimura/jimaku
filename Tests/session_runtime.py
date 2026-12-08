@@ -111,8 +111,17 @@ class SessionRuntimeTests(unittest.TestCase):
                     result = run(*args)
                     self.assertEqual(result.returncode, 1)
                     self.assertIn("Cohere の --draft-model には nano", result.stderr)
+            for mode in ("clean", "verbatim"):
+                with self.subTest(mode=mode):
+                    result = run("--cohere-transcript-mode", mode)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn("--engine cohere", result.stderr)
+            invalid = run("--engine", "cohere", "--cohere-transcript-mode", "invalid")
+            self.assertEqual(invalid.returncode, 1)
+            self.assertIn("verbatim", invalid.stderr)
+            self.assertIn("clean", invalid.stderr)
 
-    def test_cohere_nano_routes_draft_and_shares_its_detected_language(self):
+    def test_cohere_workers_share_language_and_use_selected_transcript_mode(self):
         repo = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as scratch:
             state = Path(scratch)
@@ -146,12 +155,13 @@ from runtime.cohere_asr_worker import serve
 parser = argparse.ArgumentParser()
 parser.add_argument("--model", type=Path)
 parser.add_argument("--language")
+parser.add_argument("--transcript-mode", choices=("verbatim", "clean"), default="verbatim")
 args = parser.parse_args()
 name = args.model.name
 
 def generate(pcm, *, language, word_timestamps):
     with open(os.environ["TEST_COHERE_TRACE"], "a") as trace:
-        print(json.dumps([name, language]), file=trace)
+        print(json.dumps([name, language, args.transcript_mode]), file=trace)
     text = "暫定字幕です" if name == "cohere-nano" else "確定字幕です"
     return SimpleNamespace(text=text, segments=[])
 
@@ -166,22 +176,9 @@ serve(sys.stdin.buffer, sys.stdout, generate, args.language)
                 )
                 stream.writeframes(samples.tobytes())
 
-            def run(drafts):
+            def run(*args):
                 return subprocess.run(
-                    [
-                        str(binary),
-                        "--file",
-                        str(audio),
-                        "--engine",
-                        "cohere",
-                        "--draft-model",
-                        "nano",
-                        "--headless",
-                        drafts,
-                        "--json",
-                        "--to",
-                        "off",
-                    ],
+                    [str(binary), *args],
                     env={
                         **os.environ,
                         "JIMAKU_STATE": scratch,
@@ -194,7 +191,28 @@ serve(sys.stdin.buffer, sys.stdout, generate, args.language)
                     timeout=20,
                 )
 
-            dual = run("--drafts")
+            def run_live(drafts, *args):
+                return run(
+                    "--file",
+                    str(audio),
+                    "--engine",
+                    "cohere",
+                    "--draft-model",
+                    "nano",
+                    "--headless",
+                    drafts,
+                    "--json",
+                    "--to",
+                    "off",
+                    *args,
+                )
+
+            def take_trace():
+                calls = [json.loads(line) for line in trace.read_text().splitlines()]
+                trace.unlink()
+                return calls
+
+            dual = run_live("--drafts")
             self.assertEqual(dual.returncode, 0, dual.stderr)
             captions = [json.loads(line) for line in dual.stdout.splitlines()]
             self.assertEqual(
@@ -205,20 +223,42 @@ serve(sys.stdin.buffer, sys.stdout, generate, args.language)
                 [("draft", "暫定字幕です", "ja"), ("final", "確定字幕です", "ja")],
             )
             self.assertEqual(
-                [json.loads(line) for line in trace.read_text().splitlines()],
-                [["cohere-nano", "auto"], ["cohere", "ja"]],
+                take_trace(),
+                [["cohere-nano", "auto", "verbatim"], ["cohere", "ja", "verbatim"]],
             )
-            trace.unlink()
+
+            session = state / "recording"
+            clean_mode = ("--cohere-transcript-mode", "clean")
+            clean = run_live(
+                "--drafts", *clean_mode, "--save", str(session), "--record"
+            )
+            self.assertEqual(clean.returncode, 0, clean.stderr)
+            self.assertEqual(
+                take_trace(),
+                [["cohere-nano", "auto", "clean"], ["cohere", "ja", "clean"]],
+            )
+
+            segmenter = state / "jimaku-whisper-worker"
+            segmenter.write_text("#!/bin/sh\nprintf '3200,19200\\n'\n")
+            segmenter.chmod(0o755)
+            (state / "models/ggml-silero-v6.2.0.bin").touch()
+            for mode, options in (("verbatim", ()), ("clean", clean_mode)):
+                for segmentation in ((), ("--whole-file",)):
+                    with self.subTest(mode=mode, segmentation=segmentation):
+                        result = run("reprocess", str(session), *segmentation, *options)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(take_trace(), [["cohere", "auto", mode]])
+
             (state / "models/cohere-nano/config.json").unlink()
-            missing = run("--drafts")
+            missing = run_live("--drafts")
             self.assertNotEqual(missing.returncode, 0)
             self.assertIn("./jimaku setup --with-cohere", missing.stderr)
             self.assertFalse(trace.exists())
-            final_only = run("--no-drafts")
+            final_only = run_live("--no-drafts")
             self.assertEqual(final_only.returncode, 0, final_only.stderr)
             self.assertEqual(
-                [json.loads(line) for line in trace.read_text().splitlines()],
-                [["cohere", "auto"]],
+                take_trace(),
+                [["cohere", "auto", "verbatim"]],
             )
 
     def test_reprocess_inherits_the_saved_engine_unless_overridden(self):

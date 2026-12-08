@@ -4,9 +4,11 @@ import io
 import json
 import struct
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -15,6 +17,7 @@ from runtime.cohere_asr_worker import (
     COHERE_ENGLISH,
     COMPLETE_FORCED_BOUNDARY,
     infer_language,
+    main,
     read_request,
     serve,
 )
@@ -36,6 +39,71 @@ def word(text, start, end):
 
 
 class CohereWorkerTests(unittest.TestCase):
+    def test_transcript_mode_reaches_model_for_normal_and_alignment_retry_requests(
+        self,
+    ):
+        boundary = frame(
+            job=13,
+            flags=FORCED_BOUNDARY_FLAGS,
+            span=(250, 750),
+            samples=(0.0,) * 16000,
+        )
+        for options, expected in (
+            ([], "verbatim"),
+            (["--transcript-mode", "clean"], "clean"),
+        ):
+            with (
+                self.subTest(mode=expected),
+                tempfile.TemporaryDirectory() as model_dir,
+            ):
+                (Path(model_dir) / "config.json").touch()
+                model = Mock()
+                model.generate.side_effect = [
+                    SimpleNamespace(text="Normal speech"),
+                    ValueError("No feasible word boundary alignment"),
+                    SimpleNamespace(text="Target speech"),
+                ]
+                modules = {
+                    "numpy": SimpleNamespace(frombuffer=lambda pcm, dtype: pcm),
+                    "mlx_audio.stt": SimpleNamespace(load=Mock(return_value=model)),
+                }
+                outgoing = io.StringIO()
+                with (
+                    patch.dict(sys.modules, modules),
+                    patch.object(
+                        sys, "argv", ["worker", "--model", model_dir, *options]
+                    ),
+                    patch.object(
+                        sys,
+                        "stdin",
+                        SimpleNamespace(buffer=io.BytesIO(frame() + boundary)),
+                    ),
+                    patch.object(sys, "stdout", outgoing),
+                    patch.object(sys, "stderr", io.StringIO()),
+                ):
+                    main()
+
+                calls = model.generate.call_args_list
+                self.assertEqual(
+                    [
+                        (call.kwargs["transcript_mode"], call.kwargs["word_timestamps"])
+                        for call in calls
+                    ],
+                    [(expected, False), (expected, True), (expected, False)],
+                )
+                segments = [
+                    event
+                    for event in map(json.loads, outgoing.getvalue().splitlines())
+                    if event["type"] == "segment"
+                ]
+                self.assertEqual(
+                    [event["raw_text"] for event in segments],
+                    ["Normal speech", "Target speech"],
+                )
+                self.assertEqual(
+                    (segments[1]["start_s"], segments[1]["end_s"]), (0.25, 0.75)
+                )
+
     def run_worker(self, incoming, transcripts, language="auto"):
         calls = []
         results = iter(transcripts)
