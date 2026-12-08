@@ -477,6 +477,10 @@ final class CaptionOverlay {
         role: SlotRole,
         fontScale: CGFloat
     ) {
+        let alignment = settings.textAlignment.appKitAlignment
+        slot.primaryLabel.alignment = alignment
+        slot.originalLabel.alignment = alignment
+
         let primarySize: CGFloat
         let primaryWeight: NSFont.Weight
         let originalSize: CGFloat
@@ -851,15 +855,22 @@ final class CaptionOverlay {
     private func toggleShowOriginal() {
         guard expectsTranslation else { return }
         settings.showOriginal.toggle()
-        settings.save(to: settingsURL)
-        renderAndLayout(showPanel: panel.isVisible || isEditMode || !visibleEntries().isEmpty || statusText != nil)
-        menuController.rebuildMenu()
+        applyAppearanceSettings()
     }
 
     private func setFontScale(_ scale: Double) {
         settings.fontScale = scale
+        applyAppearanceSettings()
+    }
+
+    private func setTextAlignment(_ alignment: OverlayTextAlignment) {
+        settings.textAlignment = alignment
+        applyAppearanceSettings()
+    }
+
+    private func applyAppearanceSettings() {
         settings.save(to: settingsURL)
-        renderAndLayout(showPanel: panel.isVisible || isEditMode || !visibleEntries().isEmpty || statusText != nil)
+        renderAndLayout(showPanel: panel.isVisible)
         menuController.rebuildMenu()
     }
 
@@ -903,6 +914,7 @@ final class CaptionOverlay {
                     expectsTranslation: true,
                     showOriginal: true,
                     fontScale: 1.0,
+                    textAlignment: .center,
                     currentScreenKey: nil
                 )
             }
@@ -912,6 +924,7 @@ final class CaptionOverlay {
                 expectsTranslation: self.expectsTranslation,
                 showOriginal: self.settings.showOriginal,
                 fontScale: self.settings.fontScale,
+                textAlignment: self.settings.textAlignment,
                 currentScreenKey: currentKey
             )
         }
@@ -930,6 +943,9 @@ final class CaptionOverlay {
         }
         menuController.onSelectFontScale = { [weak self] scale in
             self?.setFontScale(scale)
+        }
+        menuController.onSelectTextAlignment = { [weak self] alignment in
+            self?.setTextAlignment(alignment)
         }
         menuController.onQuit = { [weak self] in
             guard let self else { return }
@@ -1242,6 +1258,7 @@ private struct OverlayMenuState {
     let expectsTranslation: Bool
     let showOriginal: Bool
     let fontScale: Double
+    let textAlignment: OverlayTextAlignment
     let currentScreenKey: String?
 }
 
@@ -1255,6 +1272,7 @@ private final class OverlayMenuController: NSObject, NSMenuDelegate {
     var onResetPosition: ((OverlayPresetPosition) -> Void)?
     var onToggleShowOriginal: (() -> Void)?
     var onSelectFontScale: ((Double) -> Void)?
+    var onSelectTextAlignment: ((OverlayTextAlignment) -> Void)?
     var onQuit: (() -> Void)?
 
     override init() {
@@ -1274,6 +1292,7 @@ private final class OverlayMenuController: NSObject, NSMenuDelegate {
             expectsTranslation: true,
             showOriginal: true,
             fontScale: OverlayFontSizePreset.standard.scale,
+            textAlignment: .center,
             currentScreenKey: nil
         )
 
@@ -1347,6 +1366,21 @@ private final class OverlayMenuController: NSObject, NSMenuDelegate {
         fontRoot.submenu = fontMenu
         menu.addItem(fontRoot)
 
+        let alignmentRoot = NSMenuItem(title: "文字揃え", action: nil, keyEquivalent: "")
+        let alignmentMenu = NSMenu()
+        alignmentMenu.autoenablesItems = false
+        for alignment in OverlayTextAlignment.allCases {
+            let item = NSMenuItem(
+                title: alignment.title, action: #selector(handleSelectTextAlignment(_:)), keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = alignment.rawValue
+            item.state = (alignment == state.textAlignment) ? .on : .off
+            alignmentMenu.addItem(item)
+        }
+        alignmentRoot.submenu = alignmentMenu
+        menu.addItem(alignmentRoot)
+
         menu.addItem(.separator())
 
         let quitItem = NSMenuItem(title: "終了", action: #selector(handleQuit), keyEquivalent: "")
@@ -1378,6 +1412,12 @@ private final class OverlayMenuController: NSObject, NSMenuDelegate {
     @objc private func handleSelectFontSize(_ sender: NSMenuItem) {
         guard let scale = (sender.representedObject as? NSNumber)?.doubleValue else { return }
         onSelectFontScale?(scale)
+    }
+
+    @objc private func handleSelectTextAlignment(_ sender: NSMenuItem) {
+        guard let value = sender.representedObject as? String,
+              let alignment = OverlayTextAlignment(rawValue: value) else { return }
+        onSelectTextAlignment?(alignment)
     }
 
     @objc private func handleQuit() {
