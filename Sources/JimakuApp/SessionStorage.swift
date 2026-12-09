@@ -6,10 +6,11 @@ import JimakuCore
 struct SessionMetadata: Codable {
     let schema: Int
     let id: String
+    let provider: String
     let input: String
     let language: String
     let target: String
-    let engine: String?
+    let engine: String
     let startedAt: Date
     let recording: Bool
     let speakers: Bool
@@ -31,12 +32,26 @@ struct SessionEvent: Encodable {
     var start: Double?
     var end: Double?
     var missingSeconds: Double?
+    var startSample: Int?
+    var endSample: Int?
+    var reason: String?
     var source: String?
     var language: String?
     var translation: String?
     var turns: [SpeakerTurn]?
     var status: String?
-    var message: String?
+}
+
+struct SessionEndSummary {
+    let status: String
+    let reason: String
+    let end: Double
+    let coverageSeconds: Double
+    let unprocessedSeconds: Double
+    let utterances: Int
+    let translations: Int
+    let inputGaps: Int
+    let unprocessedRanges: Int
 }
 
 enum SessionDestination {
@@ -83,14 +98,20 @@ final class SessionStorage {
     private var audio: AVAudioFile?
     private let buffer: AVAudioPCMBuffer?
     private var sequence = 0
+    private var coverageIntervals: [Range<Int>] = []
+    private var unprocessedIntervals: [Range<Int>] = []
+    private var utteranceCount = 0
+    private var translationCount = 0
+    private var inputGapCount = 0
     private(set) var samples = 0
     var duration: Double { Double(samples) / Double(AudioWindows.sampleRate) }
+    var id: String { metadata.id }
 
     init(destination: SessionDestination, input: String, language: String, target: String?, engine: ASREngine,
          record: Bool, speakers: Bool, reprocessOf: String?, segmentation: String?) throws {
         let startedAt = Date()
         metadata = SessionMetadata(
-            schema: 1, id: UUID().uuidString.lowercased(), input: input,
+            schema: 2, id: UUID().uuidString.lowercased(), provider: "jimaku", input: input,
             language: language, target: target ?? "off", engine: engine.rawValue, startedAt: startedAt,
             recording: record, speakers: speakers, reprocessOf: reprocessOf, segmentation: segmentation
         )
@@ -133,10 +154,75 @@ final class SessionStorage {
     func append(_ event: SessionEvent) throws {
         var event = event
         event.seq = sequence + 1
+        try recordContract(for: event)
         var data = try encoder.encode(event)
         data.append(10)
         try journal.write(contentsOf: data)
         sequence = event.seq
+    }
+
+    private func recordContract(for event: SessionEvent) throws {
+        switch event.kind {
+        case "asr_coverage", "input_unprocessed":
+            guard let start = event.startSample, let end = event.endSample,
+                  0 <= start, start < end, end <= samples else {
+                throw JimakuError("Invalid input accounting event.")
+            }
+            if event.kind == "asr_coverage" {
+                coverageIntervals.append(start..<end)
+            } else {
+                unprocessedIntervals.append(start..<end)
+            }
+        case "input_gap":
+            inputGapCount += 1
+        case "utterance":
+            utteranceCount += 1
+        case "translation":
+            translationCount += 1
+        default:
+            break
+        }
+    }
+
+    private static func merged(_ ranges: [Range<Int>]) -> [Range<Int>] {
+        var merged: [Range<Int>] = []
+        for range in ranges.sorted(by: { $0.lowerBound < $1.lowerBound }) where !range.isEmpty {
+            if let last = merged.last, range.lowerBound <= last.upperBound {
+                merged[merged.count - 1] = last.lowerBound..<max(last.upperBound, range.upperBound)
+            } else {
+                merged.append(range)
+            }
+        }
+        return merged
+    }
+
+    private static func seconds(_ samples: Int) -> Double {
+        Double(samples) / Double(AudioWindows.sampleRate)
+    }
+
+    private func unaccountedRanges() -> [Range<Int>] {
+        let accounted = Self.merged(coverageIntervals + unprocessedIntervals)
+        var missing: [Range<Int>] = []
+        var cursor = 0
+        for range in accounted {
+            let lower = max(0, min(samples, range.lowerBound))
+            let upper = max(0, min(samples, range.upperBound))
+            if cursor < lower { missing.append(cursor..<lower) }
+            cursor = max(cursor, upper)
+        }
+        if cursor < samples { missing.append(cursor..<samples) }
+        return missing
+    }
+
+    private func explicitUnprocessedEvent(for range: Range<Int>, reason: String) -> SessionEvent {
+        SessionEvent(
+            kind: "input_unprocessed",
+            start: Self.seconds(range.lowerBound),
+            end: Self.seconds(range.upperBound),
+            startSample: range.lowerBound,
+            endSample: range.upperBound,
+            reason: reason
+        )
     }
 
     func append(_ caption: Caption) throws {
@@ -151,19 +237,57 @@ final class SessionStorage {
         ))
     }
 
-    func finish(status: String, message: String? = nil) throws {
+    @discardableResult
+    func finish(status: String, reason: String? = nil, message: String? = nil) throws -> SessionEndSummary {
         audio = nil
-        let event = SessionEvent(kind: "end", seq: sequence + 1, end: duration, status: status, message: message)
+        for range in unaccountedRanges() {
+            try append(explicitUnprocessedEvent(for: range, reason: "unaccounted_input"))
+        }
+        let terminalReason: String
+        if let reason {
+            terminalReason = reason
+        } else {
+            switch status {
+            case "complete":
+                terminalReason = unprocessedIntervals.isEmpty ? "input_processed" : "unprocessed_input"
+            case "stopped":
+                terminalReason = "user_stop"
+            default:
+                terminalReason = "processing_failure"
+            }
+        }
+        let event = SessionEvent(
+            kind: "end", seq: sequence + 1, end: duration,
+            endSample: samples, reason: terminalReason, status: status
+        )
         try append(event)
         try journal.synchronize()
+        if let message, !message.isEmpty {
+            let path = directory.appendingPathComponent("error.txt")
+            try Data(message.utf8).write(to: path, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path.path)
+        }
         try encoder.encode(event).write(to: directory.appendingPathComponent("end.json"), options: .atomic)
+        return SessionEndSummary(
+            status: status,
+            reason: terminalReason,
+            end: duration,
+            coverageSeconds: Self.seconds(Self.merged(coverageIntervals).reduce(0) { $0 + $1.count }),
+            unprocessedSeconds: Self.seconds(Self.merged(unprocessedIntervals).reduce(0) { $0 + $1.count }),
+            utterances: utteranceCount,
+            translations: translationCount,
+            inputGaps: inputGapCount,
+            unprocessedRanges: Self.merged(unprocessedIntervals).count
+        )
     }
 
     static func metadata(in directory: URL) throws -> SessionMetadata {
+        struct Probe: Decodable { let schema: Int }
+        let data = try Data(contentsOf: directory.appendingPathComponent("session.json"))
+        let probe = try JSONDecoder().decode(Probe.self, from: data)
+        guard probe.schema == 2 else { throw JimakuError("Unsupported session schema.") }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        let result = try decoder.decode(SessionMetadata.self, from: Data(contentsOf: directory.appendingPathComponent("session.json")))
-        guard result.schema == 1 else { throw JimakuError("Unsupported session schema.") }
-        return result
+        return try decoder.decode(SessionMetadata.self, from: data)
     }
 }

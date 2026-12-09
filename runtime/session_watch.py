@@ -8,7 +8,7 @@ from pathlib import Path
 
 def watch(directory: Path, cursor: int, wait: float, limit: int) -> dict:
     metadata = json.loads((directory / "session.json").read_bytes())
-    if metadata["schema"] != 1:
+    if metadata["schema"] != 2:
         raise ValueError("Unsupported session schema")
     deadline = time.monotonic() + wait
     terminal = directory / "end.json"
