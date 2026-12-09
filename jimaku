@@ -41,13 +41,13 @@ jimaku [--mic] [--from auto|en|ja] [--to auto|en|ja|off] [--no-vad]
        [--cohere-transcript-mode verbatim|clean]
        [--headless] [--drafts] [--no-drafts]
        [--json] [--timing] [--check-audio] [--translate-final-only]
-       [--save [DIRECTORY] [--record] [--speakers]]
+       [--machine-readable] [--save [DIRECTORY] [--record] [--speakers]]
 
 jimaku open     Open the default session directory in Finder
 jimaku watch DIRECTORY [--cursor BYTES] [--wait SECONDS] [--limit COUNT]
 jimaku reprocess DIRECTORY [--engine whispercpp|cohere] [--from auto|en|ja]
        [--to auto|en|ja|off] [--speakers|--no-speakers] [--json] [--timing]
-       [--whole-file] [--cohere-transcript-mode verbatim|clean]
+       [--machine-readable] [--whole-file] [--cohere-transcript-mode verbatim|clean]
 jimaku setup-speakers  Prepare optional local speaker diarization
 
 jimaku setup [--with-cohere] [--with-speakers]

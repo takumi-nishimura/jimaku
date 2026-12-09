@@ -35,12 +35,12 @@ actor ASRWorkerRecognizer: ContextualSpeechRecognizer, ForcedBoundarySpeechRecog
         let input: FileHandle
         var lines: AsyncLineSequence<FileHandle.AsyncBytes>.AsyncIterator
 
-        init(_ process: Process, name: String) throws {
+        init(_ process: Process, name: String, errorOutput: FileHandle) throws {
             let requests = Pipe()
             let replies = Pipe()
             process.standardInput = requests
             process.standardOutput = replies
-            process.standardError = FileHandle.standardError
+            process.standardError = errorOutput
             try process.run()
             self.name = name
             self.process = process
@@ -189,7 +189,8 @@ actor ASRWorkerRecognizer: ContextualSpeechRecognizer, ForcedBoundarySpeechRecog
 
     init(
         engine: ASREngine, state: URL, models: URL, language: String, enableVad: Bool,
-        draftModel: String?, cohereTranscriptMode: CohereTranscriptMode
+        draftModel: String?, cohereTranscriptMode: CohereTranscriptMode,
+        errorOutput: FileHandle = .standardError
     ) throws {
         let child: Process
         var nanoChild: Process?
@@ -212,9 +213,9 @@ actor ASRWorkerRecognizer: ContextualSpeechRecognizer, ForcedBoundarySpeechRecog
             }
             useVad = false
         }
-        let primary = try Connection(child, name: engine.displayName)
+        let primary = try Connection(child, name: engine.displayName, errorOutput: errorOutput)
         do {
-            nano = try nanoChild.map { try Connection($0, name: "Cohere Nano") }
+            nano = try nanoChild.map { try Connection($0, name: "Cohere Nano", errorOutput: errorOutput) }
         } catch {
             primary.stop()
             throw error
@@ -446,7 +447,7 @@ actor MLXTranslator {
     private var lines: AsyncLineSequence<FileHandle.AsyncBytes>.AsyncIterator
     private var nextRequestID = 1
 
-    init(state: URL, models: URL) throws {
+    init(state: URL, models: URL, errorOutput: FileHandle = .standardError) throws {
         let executable = state.appendingPathComponent("python/bin/python")
         let model = models.appendingPathComponent("plamo")
         guard FileManager.default.isExecutableFile(atPath: executable.path),
@@ -463,7 +464,7 @@ actor MLXTranslator {
         child.arguments = ["-u", worker.path, model.path]
         child.standardInput = requests
         child.standardOutput = replies
-        child.standardError = FileHandle.standardError
+        child.standardError = errorOutput
         var environment = ProcessInfo.processInfo.environment
         environment["HF_HUB_OFFLINE"] = "1"
         environment["TRANSFORMERS_OFFLINE"] = "1"

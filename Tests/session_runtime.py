@@ -19,6 +19,40 @@ from runtime.speakers import turns_for_span  # noqa: E402
 
 
 class SessionRuntimeTests(unittest.TestCase):
+    def make_app_bundle(self, root):
+        repo = Path(__file__).resolve().parents[1]
+        state = root / "state"
+        contents = state / "jimaku.app/Contents"
+        resources = contents / "Resources"
+        resources.mkdir(parents=True)
+        binary = contents / "MacOS/jimaku"
+        binary.parent.mkdir()
+        shutil.copy2(APP_BINARY, binary)
+        shutil.copyfile(repo / "runtime/Info.plist", contents / "Info.plist")
+        python = state / "python/bin/python"
+        python.parent.mkdir(parents=True)
+        python.symlink_to(sys.executable)
+        return repo, state, binary, resources
+
+    def write_cohere_model(self, state):
+        model = state / "models/cohere"
+        model.mkdir(parents=True)
+        for asset in ("config.json", "model.safetensors"):
+            (model / asset).touch()
+
+    def write_translation_model(self, state):
+        model = state / "models/plamo"
+        model.mkdir(parents=True)
+        (model / "config.json").touch()
+
+    def write_test_audio(self, path):
+        with wave.open(str(path), "wb") as stream:
+            stream.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+            samples = array.array(
+                "h", [0] * 3200 + [4000, -4000] * 8000 + [0] * 9600
+            )
+            stream.writeframes(samples.tobytes())
+
     def test_whole_file_rejects_incompatible_options_before_starting(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
@@ -39,11 +73,13 @@ class SessionRuntimeTests(unittest.TestCase):
             self.assertIn("reprocess 専用", live.stderr)
 
             metadata = {
-                "schema": 1,
+                "schema": 2,
                 "id": "original",
+                "provider": "jimaku",
                 "input": "microphone",
                 "language": "ja",
                 "target": "en",
+                "engine": "whispercpp",
                 "startedAt": "2026-01-01T00:00:00Z",
                 "recording": True,
                 "speakers": True,
@@ -374,8 +410,9 @@ while True:
                 text=True,
             )
             metadata = {
-                "schema": 1,
+                "schema": 2,
                 "id": "original",
+                "provider": "jimaku",
                 "input": "microphone",
                 "language": "ja",
                 "target": "off",
@@ -477,8 +514,9 @@ while True:
                 directory = root / name
                 directory.mkdir()
                 metadata = {
-                    "schema": 1,
+                    "schema": 2,
                     "id": name,
+                    "provider": "jimaku",
                     "input": "system",
                     "language": "auto",
                     "target": "off",
@@ -514,8 +552,208 @@ while True:
                 "The whisper.cpp worker is missing",
                 reprocess(cohere, "--engine", "whispercpp").stderr,
             )
-            legacy = write_session("legacy session", None)
-            self.assertIn("The whisper.cpp worker is missing", reprocess(legacy).stderr)
+            legacy = write_session("legacy session", "whispercpp")
+            legacy_metadata = json.loads((legacy / "session.json").read_text())
+            legacy_metadata["schema"] = 1
+            (legacy / "session.json").write_text(json.dumps(legacy_metadata))
+            rejected = reprocess(legacy)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn("Unsupported session schema", rejected.stderr)
+
+    def test_machine_readable_mode_is_allowlisted_and_records_schema2_coverage(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            repo, state, binary, resources = self.make_app_bundle(root)
+            self.write_cohere_model(state)
+            self.write_translation_model(state)
+            (resources / "cohere_asr_worker.py").write_text(
+                """\
+import argparse
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from runtime.cohere_asr_worker import serve
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--model", type=Path)
+parser.add_argument("--language")
+parser.add_argument("--transcript-mode", choices=("verbatim", "clean"), default="verbatim")
+args = parser.parse_args()
+
+def generate(pcm, *, language, word_timestamps):
+    print("UTTERANCE_BACKEND_SENTINEL", file=sys.stderr, flush=True)
+    return SimpleNamespace(text="UTTERANCE_SENTINEL", segments=[])
+
+serve(sys.stdin.buffer, sys.stdout, generate, args.language)
+"""
+            )
+            (resources / "translate.py").write_text(
+                """\
+import json
+import sys
+
+print(json.dumps({"ready": True}), flush=True)
+for line in sys.stdin:
+    request = json.loads(line)
+    if request.get("cancel"):
+        continue
+    print("TRANSLATION_BACKEND_SENTINEL", file=sys.stderr, flush=True)
+    print(json.dumps({
+        "requestId": request.get("requestId"),
+        "translation": "TRANSLATION_SENTINEL",
+    }), flush=True)
+"""
+            )
+            audio = root / "speech.wav"
+            self.write_test_audio(audio)
+            session = root / "MEETING_NAME_SENTINEL session"
+
+            result = subprocess.run(
+                [
+                    str(binary),
+                    "--file", str(audio),
+                    "--engine", "cohere",
+                    "--from", "ja",
+                    "--to", "en",
+                    "--machine-readable",
+                    "--save", str(session),
+                ],
+                env={
+                    **os.environ,
+                    "JIMAKU_STATE": str(state),
+                    "PYTHONPATH": str(repo),
+                },
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            terminal_output = result.stdout + result.stderr
+            for sentinel in (
+                "UTTERANCE_SENTINEL",
+                "TRANSLATION_SENTINEL",
+                "UTTERANCE_BACKEND_SENTINEL",
+                "TRANSLATION_BACKEND_SENTINEL",
+                "MEETING_NAME_SENTINEL",
+            ):
+                self.assertNotIn(sentinel, terminal_output)
+            self.assertEqual(result.stderr, "")
+
+            lines = [json.loads(line) for line in result.stdout.splitlines()]
+            self.assertTrue(lines)
+            for line in lines:
+                self.assertEqual(line["protocol"], "jimaku-machine-readable")
+                self.assertEqual(line["version"], 1)
+                self.assertEqual(line["provider"], "jimaku")
+            self.assertEqual(
+                [line["state"] for line in lines],
+                ["starting", "session_open", "running", "ended"],
+            )
+            terminal = lines[-1]
+            self.assertEqual(terminal["status"], "complete")
+            self.assertEqual(terminal["reason"], "input_processed")
+            self.assertEqual(terminal["utterances"], 1)
+            self.assertEqual(terminal["translations"], 1)
+            self.assertEqual(terminal["inputGaps"], 0)
+            self.assertEqual(terminal["unprocessedRanges"], 0)
+
+            metadata = json.loads((session / "session.json").read_text())
+            self.assertEqual(metadata["schema"], 2)
+            self.assertEqual(metadata["provider"], "jimaku")
+            self.assertEqual(metadata["id"], lines[1]["session"])
+            events = [
+                json.loads(line)
+                for line in (session / "events.jsonl").read_text().splitlines()
+            ]
+            sequences = [event["seq"] for event in events]
+            self.assertEqual(sequences, sorted(sequences))
+            self.assertEqual(len(sequences), len(set(sequences)))
+            coverage = [event for event in events if event["kind"] == "asr_coverage"]
+            self.assertTrue(coverage)
+            intervals = sorted((event["start"], event["end"]) for event in coverage)
+            merged = []
+            for start, end in intervals:
+                if merged and start <= merged[-1][1] + 1e-6:
+                    merged[-1][1] = max(merged[-1][1], end)
+                else:
+                    merged.append([start, end])
+            end_events = [event for event in events if event["kind"] == "end"]
+            self.assertEqual(len(end_events), 1)
+            end_event = end_events[0]
+            self.assertEqual(end_event["status"], "complete")
+            self.assertEqual(end_event["reason"], "input_processed")
+            self.assertNotIn("message", end_event)
+            self.assertAlmostEqual(merged[0][0], 0.0, places=6)
+            self.assertAlmostEqual(merged[-1][1], end_event["end"], places=6)
+            self.assertFalse(
+                [event for event in events if event["kind"] == "input_unprocessed"]
+            )
+
+            page = watch(session, 0, 0, 100)
+            self.assertTrue(page["closed"])
+            self.assertEqual(len(page["events"]), len(events))
+            self.assertGreater(page["cursor"], 0)
+            self.assertEqual(watch(session, page["cursor"], 0, 100)["events"], [])
+
+    def test_machine_readable_worker_failure_uses_fixed_reason_without_backend_text(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            repo, state, binary, resources = self.make_app_bundle(root)
+            self.write_cohere_model(state)
+            (resources / "cohere_asr_worker.py").write_text(
+                """\
+import json
+import sys
+
+print(json.dumps({"type": "ready", "vad_loaded": False}), flush=True)
+print("FAILURE_BACKEND_SENTINEL", file=sys.stderr, flush=True)
+"""
+            )
+            audio = root / "speech.wav"
+            self.write_test_audio(audio)
+            session = root / "session"
+
+            result = subprocess.run(
+                [
+                    str(binary),
+                    "--file", str(audio),
+                    "--engine", "cohere",
+                    "--from", "ja",
+                    "--to", "off",
+                    "--machine-readable",
+                    "--save", str(session),
+                ],
+                env={
+                    **os.environ,
+                    "JIMAKU_STATE": str(state),
+                    "PYTHONPATH": str(repo),
+                },
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("FAILURE_BACKEND_SENTINEL", result.stdout + result.stderr)
+            self.assertEqual(result.stderr, "")
+            lines = [json.loads(line) for line in result.stdout.splitlines()]
+            terminal = lines[-1]
+            self.assertEqual(terminal["state"], "ended")
+            self.assertEqual(terminal["status"], "failed")
+            self.assertEqual(terminal["reason"], "asr_worker_failure")
+
+            events = [
+                json.loads(line)
+                for line in (session / "events.jsonl").read_text().splitlines()
+            ]
+            end_events = [event for event in events if event["kind"] == "end"]
+            self.assertEqual(len(end_events), 1)
+            self.assertEqual(end_events[0]["status"], "failed")
+            self.assertEqual(end_events[0]["reason"], "asr_worker_failure")
+            self.assertNotIn("message", end_events[0])
 
     def test_save_uses_a_timestamped_directory_when_path_is_omitted(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -563,6 +801,8 @@ while True:
                     directory = saved_directory(result)
                     self.assertEqual(directory.parent, sessions.resolve())
                     metadata = json.loads((directory / "session.json").read_text())
+                    self.assertEqual(metadata["schema"], 2)
+                    self.assertEqual(metadata["provider"], "jimaku")
                     started = datetime.fromisoformat(
                         metadata["startedAt"].replace("Z", "+00:00")
                     )
@@ -597,7 +837,7 @@ while True:
     def test_cursor_advances_only_over_complete_records_and_replays_once(self):
         with tempfile.TemporaryDirectory() as scratch:
             directory = Path(scratch)
-            (directory / "session.json").write_text('{"schema":1,"id":"test"}')
+            (directory / "session.json").write_text('{"schema":2,"id":"test","provider":"jimaku"}')
             journal = directory / "events.jsonl"
             first = {"seq": 1, "kind": "utterance", "source": "実験"}
             second = {"seq": 2, "kind": "end"}
@@ -617,6 +857,13 @@ while True:
             self.assertEqual(watch(directory, tail["cursor"], 0, 1)["events"], [])
             with self.assertRaises(ValueError):
                 watch(directory, page["cursor"] - 1, 0, 1)
+
+            legacy = directory / "legacy"
+            legacy.mkdir()
+            (legacy / "session.json").write_text('{"schema":1,"id":"legacy","provider":"jimaku"}')
+            (legacy / "events.jsonl").touch()
+            with self.assertRaises(ValueError):
+                watch(legacy, 0, 0, 1)
 
     def test_overlap_is_unknown_and_lookahead_uses_the_absolute_timeline(self):
         self.assertEqual(
