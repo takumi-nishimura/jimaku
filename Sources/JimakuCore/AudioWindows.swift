@@ -74,11 +74,24 @@ public struct AudioWindows {
     private var hangover = 0
     private let enableDrafts: Bool
     private let previewForcedContinuations: Bool
+    private var droppedInput: [Range<Int>] = []
 
     /// Early continuation drafts require a recognizer that trims preceding audio to the caption span.
     public init(enableDrafts: Bool = true, previewForcedContinuations: Bool = false) {
         self.enableDrafts = enableDrafts
         self.previewForcedContinuations = previewForcedContinuations
+    }
+
+    var coverageBoundary: Int {
+        if let block {
+            return max(0, min(position, block.start))
+        }
+        return max(0, position - preRoll.count)
+    }
+
+    mutating func takeDroppedInput() -> [Range<Int>] {
+        defer { droppedInput.removeAll(keepingCapacity: true) }
+        return droppedInput
     }
 
     public mutating func append(_ samples: [Float]) -> [AudioWindow] {
@@ -201,9 +214,14 @@ public struct AudioWindows {
         }
     }
 
-    private func close(_ active: Block) -> AudioWindow? {
+    private mutating func close(_ active: Block) -> AudioWindow? {
         let end = min(position, active.lastSpeechEnd + Self.trailingAudio)
-        guard active.speechSamples >= Self.minimumSpeech, end > active.start else { return nil }
+        guard active.speechSamples >= Self.minimumSpeech, end > active.start else {
+            if position > active.start {
+                droppedInput.append(active.start..<position)
+            }
+            return nil
+        }
         return window(active, stage: .final, span: active.start..<end, retainsTail: false)
     }
 
