@@ -456,6 +456,17 @@ def main():
             from mlx_lm import generate, load
             from mlx_lm.sample_utils import make_sampler
 
+            try:
+                from mlx_lm.models.cache import (
+                    can_trim_prompt_cache,
+                    make_prompt_cache,
+                    trim_prompt_cache,
+                )
+            except Exception:
+                can_trim_prompt_cache = None
+                make_prompt_cache = None
+                trim_prompt_cache = None
+
             stream_generate = getattr(mlx_lm, "stream_generate", None)
             loaded = load(
                 model_dir,
@@ -464,6 +475,11 @@ def main():
             )
             model, tokenizer = loaded[:2]
             sampler = make_sampler(temp=0)
+            prompt_cache_manager = PromptCacheManager(
+                make_cache=make_prompt_cache,
+                can_trim_cache=can_trim_prompt_cache,
+                trim_cache=trim_prompt_cache,
+            )
     except Exception as exc:
         reply(error=f"PLaMo の読み込みに失敗した．{exc}")
         return 1
@@ -499,14 +515,35 @@ def main():
                 reply_to(request_id, cancelled=True)
                 continue
             with contextlib.redirect_stdout(sys.stderr):
-                prompt = tokenizer.apply_chat_template(
-                    [{"role": "user", "content": source}],
-                    source_lang=source_lang,
-                    target_lang=target_lang,
-                    add_generation_prompt=True,
-                    tokenize=False,
-                    **options,
-                )
+                prompt_cache = None
+                cache_finalizer = None
+                if prompt_cache_manager.enabled:
+                    prepared = prepare_translation_prompt(
+                        model_identity=model_dir,
+                        model=model,
+                        tokenizer=tokenizer,
+                        source=source,
+                        source_lang=source_lang,
+                        target_lang=target_lang,
+                        template_options=options,
+                        cache_manager=prompt_cache_manager,
+                    )
+                    prompt = prepared.suffix_tokens
+                    prompt_cache = prepared.prompt_cache
+                    cache_finalizer = (
+                        lambda status, prepared=prepared: prompt_cache_manager.finish(
+                            prepared, status
+                        )
+                    )
+                else:
+                    prompt = tokenizer.apply_chat_template(
+                        [{"role": "user", "content": source}],
+                        source_lang=source_lang,
+                        target_lang=target_lang,
+                        add_generation_prompt=True,
+                        tokenize=False,
+                        **options,
+                    )
                 translated, cancelled = generate_translation(
                     model,
                     tokenizer,
@@ -518,6 +555,8 @@ def main():
                     request_id,
                     emit_partials,
                     cancel_event,
+                    prompt_cache=prompt_cache,
+                    cache_finalizer=cache_finalizer,
                 )
             if cancelled:
                 reply_to(request_id, cancelled=True)
