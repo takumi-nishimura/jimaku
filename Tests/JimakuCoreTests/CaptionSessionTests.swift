@@ -345,7 +345,25 @@ final class CaptionSessionTests: XCTestCase {
         }
     }
 
-    func testCausalReprocessCompletesEnglishButNotJapaneseAfterNaturalClose() async {
+    func testForcedCompletionAcceptsJapaneseContinuation() async {
+        let recognizer = BoundaryCompletionRecognizer(firstLanguage: .japanese)
+        let session = CaptionSession(
+            recognizer: recognizer, translator: nil,
+            previewForcedContinuations: true,
+            completeForcedBoundaries: true
+        )
+        var events = session.events.makeAsyncIterator()
+
+        await session.append(audio(9))
+        let final = caption(await events.next())
+        XCTAssertEqual(final?.stage, .final)
+        XCTAssertEqual(final?.source, "それは良いですが、")
+
+        await session.finish()
+        while await events.next() != nil {}
+    }
+
+    func testCausalReprocessCompletesEnglishAndJapaneseAfterNaturalClose() async {
         for language in [CaptionLanguage.english, .japanese] {
             let recognizer = BoundaryCompletionRecognizer(firstLanguage: language)
             let session = CaptionSession(
@@ -364,12 +382,12 @@ final class CaptionSessionTests: XCTestCase {
                 if let source = caption(event) { sources.append(source) }
             }
             let completed = await recognizer.completed
-            XCTAssertEqual(completed, language == .english ? [2] : [])
+            XCTAssertEqual(completed, [2])
             XCTAssertEqual(sources.map(\.sourceLanguage), [language, language, language])
             XCTAssertEqual(sources.map(\.stage), [.final, .final, .final])
             XCTAssertEqual(sources.map(\.source), language == .english
                 ? ["First sentence.", "That is a good thing,", "and we agree."]
-                : ["First sentence.", "That is a good.", "thing, and we agree."])
+                : ["最初の文です。", "それは良いですが、", "次も確認します。"])
             XCTAssertEqual(sources.dropFirst().first?.end, sources.last?.start)
         }
     }
@@ -1508,6 +1526,15 @@ private actor BoundaryCompletionRecognizer: ForcedBoundarySpeechRecognizer {
 
     func recognizeWithLanguage(_ window: AudioWindow) async throws -> DetectedSpeech {
         windows.append(window)
+        if firstLanguage == .japanese {
+            if window.retainsTail {
+                return DetectedSpeech(text: "それは良いです", language: firstLanguage)
+            }
+            if window.block == 1 {
+                return DetectedSpeech(text: "最初の文です。", language: firstLanguage)
+            }
+            return DetectedSpeech(text: "次も確認します。", language: firstLanguage)
+        }
         if window.retainsTail {
             return DetectedSpeech(text: "That is a good.", language: firstLanguage)
         }
@@ -1522,6 +1549,12 @@ private actor BoundaryCompletionRecognizer: ForcedBoundarySpeechRecognizer {
 
     func recognizeCompletingForcedBoundary(_ window: AudioWindow) async throws -> DetectedSpeech {
         completed.append(window.block)
+        if firstLanguage == .japanese {
+            return DetectedSpeech(
+                text: "それは良いです", language: firstLanguage,
+                continuation: .init(text: "それは良いですが、", endSample: window.span.upperBound + 4_800)
+            )
+        }
         return DetectedSpeech(
             text: "That is a good.", language: firstLanguage,
             continuation: .init(text: "That is a good thing,", endSample: window.span.upperBound + 4_800)

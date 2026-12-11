@@ -408,13 +408,14 @@ public actor CaptionSession {
         enableDrafts: Bool = true,
         previewForcedContinuations: Bool = false,
         completeEnglishForcedBoundaries: Bool = false,
+        completeForcedBoundaries: Bool = false,
         translationSettings: CaptionTranslationSettings = CaptionTranslationSettings(),
         onTiming: (@Sendable (CaptionTiming) -> Void)? = nil
     ) {
         self.recognizer = recognizer
         self.translator = translator
         self.languageRecognizer = nil
-        self.boundaryRecognizer = completeEnglishForcedBoundaries ? recognizer as? any ForcedBoundarySpeechRecognizer : nil
+        self.boundaryRecognizer = (completeEnglishForcedBoundaries || completeForcedBoundaries) ? recognizer as? any ForcedBoundarySpeechRecognizer : nil
         self.translators = [:]
         self.emitTranslationPartials = emitTranslationPartials
         self.translationSettings = translationSettings
@@ -430,13 +431,14 @@ public actor CaptionSession {
         enableDrafts: Bool = true,
         previewForcedContinuations: Bool = false,
         completeEnglishForcedBoundaries: Bool = false,
+        completeForcedBoundaries: Bool = false,
         translationSettings: CaptionTranslationSettings = CaptionTranslationSettings(),
         onTiming: (@Sendable (CaptionTiming) -> Void)? = nil
     ) {
         self.recognizer = recognizer
         self.translator = nil
         self.languageRecognizer = recognizer
-        self.boundaryRecognizer = completeEnglishForcedBoundaries ? recognizer as? any ForcedBoundarySpeechRecognizer : nil
+        self.boundaryRecognizer = (completeEnglishForcedBoundaries || completeForcedBoundaries) ? recognizer as? any ForcedBoundarySpeechRecognizer : nil
         self.translators = translators
         self.emitTranslationPartials = emitTranslationPartials
         self.translationSettings = translationSettings
@@ -541,7 +543,7 @@ public actor CaptionSession {
             languageResetter = nil
         }
         let currentPrompt = asrContext
-        let boundaryRecognizer = job.retainsTail && lockedSourceLanguage != .japanese ? self.boundaryRecognizer : nil
+        let boundaryRecognizer = job.retainsTail ? self.boundaryRecognizer : nil
         Task {
             let started = ContinuousClock.now
             do {
@@ -552,7 +554,7 @@ public actor CaptionSession {
                     let result = try await boundaryRecognizer.recognizeCompletingForcedBoundary(job)
                     recognized(
                         job, text: result.text, language: languageRecognizer == nil ? nil : result.language,
-                        continuation: result.language == .english ? result.continuation : nil,
+                        continuation: result.continuation,
                         elapsedSeconds: Self.seconds(since: started)
                     )
                     return

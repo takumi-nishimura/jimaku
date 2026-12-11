@@ -163,20 +163,42 @@ def trim_segment(
     return text[start:end].strip()
 
 
+ENGLISH_TERMINAL_BREAKS = (",", ";", ":", ".", "?", "!", "…")
+ENGLISH_CONTINUATION_BREAKS = (",", ";", ":", ".", "?", "!")
+JAPANESE_BREAKS = (
+    ",",
+    ";",
+    ":",
+    ".",
+    "?",
+    "!",
+    "…",
+    "‥",
+    "．",
+    "。",
+    "、",
+    "？",
+    "！",
+)
+
+
 def complete_boundary(
-    segments: list[TimedSegment], text: str, cut_ms: int
+    segments: list[TimedSegment], text: str, cut_ms: int, script: str
 ) -> Continuation | None:
-    if not text or text.endswith((",", ";", ":", ".", "?", "!", "…")):
+    terminal_breaks = ENGLISH_TERMINAL_BREAKS if script == "en" else JAPANESE_BREAKS
+    continuation_breaks = (
+        ENGLISH_CONTINUATION_BREAKS if script == "en" else JAPANESE_BREAKS
+    )
+    if not text or text.endswith(terminal_breaks):
         return None
+    separator = "" if script == "ja" else " "
     cut = cut_ms / 1000
     for segment in segments:
         words = segment["words"]
         split = next((i for i, word in enumerate(words) if midpoint(word) >= cut), None)
-        if (
-            split is None
-            or split == 0
-            or not words[split]["word"].lstrip()[:1].islower()
-        ):
+        if split is None or split == 0:
+            continue
+        if script == "en" and not words[split]["word"].lstrip()[:1].islower():
             continue
         # Require an aligned word beyond the break. The last word of the audio
         # window may be clipped or have punctuation supplied by the recognizer.
@@ -187,10 +209,10 @@ def complete_boundary(
                 break
             if not (cut <= midpoint(words[i]) < end <= midpoint(words[i + 1])):
                 continue
-            prefix = trim_segment(segment, cut, end, " ")
-            if prefix.endswith((",", ";", ":", ".", "?", "!")):
+            prefix = trim_segment(segment, cut, end, separator)
+            if prefix.endswith(continuation_breaks):
                 return {
-                    "continuation_text": f"{text} {prefix}",
+                    "continuation_text": f"{text}{separator}{prefix}",
                     "continuation_end_ms": end_ms,
                 }
     return None
@@ -224,7 +246,8 @@ def recognize(
         if not result.text.strip():
             return "", None
         if any(segment["words"] for segment in result.segments):
-            script = infer_language(result.text) if language == "auto" else language
+            inferred_script = infer_language(result.text)
+            script = inferred_script if language == "auto" else language
             separator = "" if script == "ja" else " "
             parts = [
                 trim_segment(
@@ -234,9 +257,12 @@ def recognize(
             ]
             text = separator.join(part for part in parts if part)
             continuation = None
-            if request.complete_forced_boundary and script == "en":
+            completion_script = script
+            if language != "auto" and inferred_script not in (None, language):
+                completion_script = None
+            if request.complete_forced_boundary and completion_script in ("en", "ja"):
                 continuation = complete_boundary(
-                    result.segments, text, last // (SAMPLE_RATE // 1000)
+                    result.segments, text, last // (SAMPLE_RATE // 1000), completion_script
                 )
             return text, continuation
 

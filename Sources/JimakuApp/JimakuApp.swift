@@ -514,7 +514,7 @@ private final class LiveSession {
                 emitTranslationPartials: emitTranslationPartials,
                 enableDrafts: options.enableDrafts,
                 previewForcedContinuations: hasAlignedContinuations,
-                completeEnglishForcedBoundaries: hasAlignedContinuations && fixedLanguage == .english,
+                completeForcedBoundaries: hasAlignedContinuations,
                 translationSettings: translationSettings, onTiming: timingHandler
             )
         } else {
@@ -523,7 +523,7 @@ private final class LiveSession {
                 emitTranslationPartials: emitTranslationPartials,
                 enableDrafts: options.enableDrafts,
                 previewForcedContinuations: hasAlignedContinuations,
-                completeEnglishForcedBoundaries: hasAlignedContinuations,
+                completeForcedBoundaries: hasAlignedContinuations,
                 translationSettings: translationSettings, onTiming: timingHandler
             )
         }
