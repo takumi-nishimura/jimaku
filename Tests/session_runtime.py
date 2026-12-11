@@ -167,7 +167,9 @@ name = args.model.name
 def generate(pcm, *, language, word_timestamps):
     with open(os.environ["TEST_COHERE_TRACE"], "a") as trace:
         print(json.dumps([name, language, args.transcript_mode]), file=trace)
-    text = "暫定字幕です。" if name == "cohere-nano" else "確定字幕です"
+    text = (
+        "暫定字幕です。" if name == "cohere-nano" else "暫定字幕です。確定字幕です"
+    )
     return SimpleNamespace(text=text, segments=[])
 
 serve(sys.stdin.buffer, sys.stdout, generate, args.language)
@@ -228,7 +230,7 @@ serve(sys.stdin.buffer, sys.stdout, generate, args.language)
                 [
                     ("draft", "暫定字幕です。", "ja"),
                     ("draft", "暫定字幕です。", "ja"),
-                    ("final", "確定字幕です", "ja"),
+                    ("final", "暫定字幕です。確定字幕です", "ja"),
                 ],
             )
             self.assertNotIn("committedSource", captions[0])
