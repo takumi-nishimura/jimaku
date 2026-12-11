@@ -830,6 +830,35 @@ final class CaptionSessionTests: XCTestCase {
         XCTAssertNil(end)
     }
 
+    func testFinalWindowObserverSeesCloseDiagnosticsEvenWhenRecognitionIsReused() async {
+        let recognizer = StageIndependentRecognizer()
+        let recorder = WindowRecorder()
+        let session = CaptionSession(
+            recognizer: recognizer,
+            translator: nil,
+            onFinalWindow: { window in recorder.record(window) }
+        )
+        var events = session.events.makeAsyncIterator()
+
+        await session.append(audio(0.6))
+        _ = caption(await events.next())
+        await session.append(audio(0.5, amplitude: 0))
+        let final = caption(await events.next())
+        XCTAssertEqual(final?.stage, .final)
+
+        let finals = recorder.snapshot().filter { $0.stage == .final }
+        XCTAssertEqual(finals.count, 1)
+        XCTAssertEqual(finals[0].diagnostics?.closeReason, .terminalPunctuation)
+        XCTAssertEqual(finals[0].diagnostics?.closingSilence, 3_840)
+        XCTAssertEqual(finals[0].diagnostics?.speechEnd, 9_600)
+        XCTAssertEqual(finals[0].diagnostics?.decisionPosition, 13_440)
+        let submitted = await recognizer.submitted
+        XCTAssertEqual(submitted, [.draft])
+
+        await session.finish()
+        while await events.next() != nil {}
+    }
+
     func testNaturalCloseDoesNotReuseDraftWhenSpeechContinuesAfterDraft() async {
         let recognizer = StageIndependentRecognizer()
         let session = CaptionSession(recognizer: recognizer, translator: nil)
@@ -1350,6 +1379,23 @@ final class CaptionSessionTests: XCTestCase {
             return nil
         }
         return value
+    }
+}
+
+private final class WindowRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [AudioWindow] = []
+
+    func record(_ item: AudioWindow) {
+        lock.lock()
+        items.append(item)
+        lock.unlock()
+    }
+
+    func snapshot() -> [AudioWindow] {
+        lock.lock()
+        defer { lock.unlock() }
+        return items
     }
 }
 

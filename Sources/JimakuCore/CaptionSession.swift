@@ -365,6 +365,7 @@ public actor CaptionSession {
     private let emitTranslationPartials: Bool
     private let translationSettings: CaptionTranslationSettings
     private let onTiming: (@Sendable (CaptionTiming) -> Void)?
+    private let onFinalWindow: (@Sendable (AudioWindow) -> Void)?
     private var windows: AudioWindows
     private var draft: AudioWindow?
     private var finals: [AudioWindow] = []
@@ -419,7 +420,8 @@ public actor CaptionSession {
         completeEnglishForcedBoundaries: Bool = false,
         completeForcedBoundaries: Bool = false,
         translationSettings: CaptionTranslationSettings = CaptionTranslationSettings(),
-        onTiming: (@Sendable (CaptionTiming) -> Void)? = nil
+        onTiming: (@Sendable (CaptionTiming) -> Void)? = nil,
+        onFinalWindow: (@Sendable (AudioWindow) -> Void)? = nil
     ) {
         self.recognizer = recognizer
         self.translator = translator
@@ -429,6 +431,7 @@ public actor CaptionSession {
         self.emitTranslationPartials = emitTranslationPartials
         self.translationSettings = translationSettings
         self.onTiming = onTiming
+        self.onFinalWindow = onFinalWindow
         self.windows = AudioWindows(enableDrafts: enableDrafts, previewForcedContinuations: previewForcedContinuations)
         (events, eventSink) = AsyncStream.makeStream(of: CaptionEvent.self)
     }
@@ -442,7 +445,8 @@ public actor CaptionSession {
         completeEnglishForcedBoundaries: Bool = false,
         completeForcedBoundaries: Bool = false,
         translationSettings: CaptionTranslationSettings = CaptionTranslationSettings(),
-        onTiming: (@Sendable (CaptionTiming) -> Void)? = nil
+        onTiming: (@Sendable (CaptionTiming) -> Void)? = nil,
+        onFinalWindow: (@Sendable (AudioWindow) -> Void)? = nil
     ) {
         self.recognizer = recognizer
         self.translator = nil
@@ -452,6 +456,7 @@ public actor CaptionSession {
         self.emitTranslationPartials = emitTranslationPartials
         self.translationSettings = translationSettings
         self.onTiming = onTiming
+        self.onFinalWindow = onFinalWindow
         self.windows = AudioWindows(enableDrafts: enableDrafts, previewForcedContinuations: previewForcedContinuations)
         (events, eventSink) = AsyncStream.makeStream(of: CaptionEvent.self)
     }
@@ -498,6 +503,7 @@ public actor CaptionSession {
             case .draft:
                 draft = job
             case .final:
+                onFinalWindow?(job)
                 closedThrough = job.block
                 if let pending = draft, pending.block <= job.block { draft = nil }
                 cancelActiveDraftTranslation()
