@@ -122,6 +122,19 @@ final class CaptionSessionTests: XCTestCase {
         XCTAssertTrue(stale.append(audio(0.24, amplitude: 0)).filter { $0.stage == .final }.isEmpty)
     }
 
+    func testLateTerminalDraftEvidenceFallsBackToDefaultClosing() {
+        var windows = AudioWindows()
+        XCTAssertFalse(windows.append(audio(0.6)).isEmpty)
+        XCTAssertTrue(windows.append(audio(0.3, amplitude: 0)).filter { $0.stage == .final }.isEmpty)
+
+        // The shortened 0.24s decision point has already passed. A terminal
+        // result arriving now must not move the close decision retroactively.
+        windows.updateDraftEndpoint(block: 1, source: "これで終わりです。", audioEnd: 9_600)
+        XCTAssertTrue(windows.append(audio(0.1, amplitude: 0)).filter { $0.stage == .final }.isEmpty)
+        let events = windows.append(audio(0.1, amplitude: 0))
+        XCTAssertEqual(events.filter { $0.stage == .final }.count, 1)
+    }
+
     func testOutdatedOrReplacedDraftPunctuationDoesNotShortenClosing() {
         var outdated = AudioWindows()
         XCTAssertFalse(outdated.append(audio(0.6)).isEmpty)

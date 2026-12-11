@@ -142,10 +142,12 @@ public struct AudioWindows {
     }
 
     mutating func updateDraftEndpoint(block id: Int, source: String, audioEnd: Int) {
-        guard block?.id == id else { return }
+        guard let active = block, active.id == id else { return }
+        let terminal = Self.endsWithTerminalPunctuation(source) &&
+            position - active.lastSpeechEnd < Self.terminalPunctuationClosingSilence
         block?.draftEndpoint = DraftEndpoint(
             audioEnd: audioEnd,
-            endsWithTerminalPunctuation: Self.endsWithTerminalPunctuation(source)
+            endsWithTerminalPunctuation: terminal
         )
     }
 
