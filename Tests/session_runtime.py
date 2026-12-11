@@ -167,7 +167,7 @@ name = args.model.name
 def generate(pcm, *, language, word_timestamps):
     with open(os.environ["TEST_COHERE_TRACE"], "a") as trace:
         print(json.dumps([name, language, args.transcript_mode]), file=trace)
-    text = "暫定字幕です" if name == "cohere-nano" else "確定字幕です"
+    text = "暫定字幕です。" if name == "cohere-nano" else "確定字幕です"
     return SimpleNamespace(text=text, segments=[])
 
 serve(sys.stdin.buffer, sys.stdout, generate, args.language)
@@ -177,7 +177,7 @@ serve(sys.stdin.buffer, sys.stdout, generate, args.language)
             with wave.open(str(audio), "wb") as stream:
                 stream.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
                 samples = array.array(
-                    "h", [0] * 3200 + [4000, -4000] * 8000 + [0] * 9600
+                    "h", [0] * 3200 + [4000, -4000] * 12000 + [0] * 9600
                 )
                 stream.writeframes(samples.tobytes())
 
@@ -225,11 +225,23 @@ serve(sys.stdin.buffer, sys.stdout, generate, args.language)
                     (item["stage"], item["source"], item["sourceLanguage"])
                     for item in captions
                 ],
-                [("draft", "暫定字幕です", "ja"), ("final", "確定字幕です", "ja")],
+                [
+                    ("draft", "暫定字幕です。", "ja"),
+                    ("draft", "暫定字幕です。", "ja"),
+                    ("final", "確定字幕です", "ja"),
+                ],
             )
+            self.assertNotIn("committedSource", captions[0])
+            self.assertEqual(captions[1]["committedSource"], "暫定字幕です。")
+            self.assertEqual(captions[2]["committedSource"], "暫定字幕です。")
+            self.assertFalse(any("committedTranslation" in item for item in captions))
             self.assertEqual(
                 take_trace(),
-                [["cohere-nano", "auto", "verbatim"], ["cohere", "ja", "verbatim"]],
+                [
+                    ["cohere-nano", "auto", "verbatim"],
+                    ["cohere-nano", "ja", "verbatim"],
+                    ["cohere", "ja", "verbatim"],
+                ],
             )
 
             session = state / "recording"
@@ -240,8 +252,20 @@ serve(sys.stdin.buffer, sys.stdout, generate, args.language)
             self.assertEqual(clean.returncode, 0, clean.stderr)
             self.assertEqual(
                 take_trace(),
-                [["cohere-nano", "auto", "clean"], ["cohere", "ja", "clean"]],
+                [
+                    ["cohere-nano", "auto", "clean"],
+                    ["cohere-nano", "ja", "clean"],
+                    ["cohere", "ja", "clean"],
+                ],
             )
+            events = [
+                json.loads(line)
+                for line in (session / "events.jsonl").read_text().splitlines()
+            ]
+            utterances = [event for event in events if event["kind"] == "utterance"]
+            self.assertEqual(len(utterances), 1)
+            self.assertEqual(utterances[0]["committedSource"], "暫定字幕です。")
+            self.assertNotIn("committedTranslation", utterances[0])
 
             segmenter = state / "jimaku-whisper-worker"
             segmenter.write_text("#!/bin/sh\nprintf '3200,19200\\n'\n")
