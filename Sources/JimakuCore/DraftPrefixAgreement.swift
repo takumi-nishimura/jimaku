@@ -28,7 +28,7 @@ struct DraftPrefixAgreement: Sendable, Equatable {
     func enforcingPartial(_ hypothesis: String) -> String? {
         let isIncompleteCommittedPrefix = !committed.isEmpty &&
             Self.hasExactPrefix(committed, prefix: hypothesis) &&
-            hypothesis.count < committed.count
+            hypothesis.unicodeScalars.count < committed.unicodeScalars.count
         if isIncompleteCommittedPrefix { return nil }
         return Self.enforcing(committed: committed, hypothesis: hypothesis)
     }
@@ -62,11 +62,127 @@ struct DraftPrefixAgreement: Sendable, Equatable {
         if overlap > 0 {
             return committed + hypothesis.dropFirst(overlap)
         }
-        guard !hypothesis.isEmpty else { return committed }
-        if needsSeparator(between: committed.last, and: hypothesis.first) {
-            return committed + " " + hypothesis
+        guard let tail = alignedTail(committed: committed, hypothesis: hypothesis) else { return committed }
+        return joining(committed: committed, tail: tail)
+    }
+
+    private struct AlignmentToken: Equatable {
+        let text: String
+        let end: Int
+        let isWhitespace: Bool
+        let isPhraseBoundary: Bool
+    }
+
+    /// Approximately aligns the rewritten prefix with the hypothesis and returns
+    /// only the part after it. Boundary-shaped ends are preferred so a small
+    /// correction inside the committed text does not repeat the whole clause.
+    private static func alignedTail(committed: String, hypothesis: String) -> String? {
+        let committedCharacters = Array(committed)
+        let hypothesisCharacters = Array(hypothesis)
+        let committedTokens = alignmentTokens(in: committedCharacters)
+        let hypothesisTokens = alignmentTokens(in: hypothesisCharacters)
+        guard !committedTokens.isEmpty, !hypothesisTokens.isEmpty else { return nil }
+        let costs = editCosts(committedTokens: committedTokens.map(\.text), hypothesisTokens: hypothesisTokens.map(\.text))
+        let allowance = max(2, committedTokens.count / 2)
+
+        func tail(afterTokenCount count: Int) -> String {
+            let characterEnd = hypothesisTokens[count - 1].end
+            return String(Array(hypothesisCharacters[characterEnd...]))
         }
-        return committed + hypothesis
+
+        func bestBoundary(_ candidates: [Int]) -> (cost: Int, count: Int)? {
+            var best: (cost: Int, count: Int)?
+            for count in candidates {
+                let cost = costs[count]
+                if best == nil || cost < best!.cost ||
+                    (cost == best!.cost && count > best!.count) {
+                    best = (cost, count)
+                }
+            }
+            return best
+        }
+
+        let boundaryCounts = hypothesisTokens.indices.map { $0 + 1 }.filter {
+            hypothesisTokens[$0 - 1].isWhitespace || hypothesisTokens[$0 - 1].isPhraseBoundary
+        }
+        if let last = committedCharacters.last, isPhraseBoundary(last) {
+            let sameBoundary = boundaryCounts.filter { hypothesisTokens[$0 - 1].text == String(last) }
+            if let best = bestBoundary(sameBoundary) {
+                return tail(afterTokenCount: best.count)
+            }
+            let phraseBoundaries = boundaryCounts.filter { hypothesisTokens[$0 - 1].isPhraseBoundary }
+            if let best = bestBoundary(phraseBoundaries), best.cost <= allowance {
+                return tail(afterTokenCount: best.count)
+            }
+        } else if let best = bestBoundary(boundaryCounts), best.cost <= allowance {
+            return tail(afterTokenCount: best.count)
+        }
+
+        var approximate: (cost: Int, count: Int)?
+        for count in 1...hypothesisTokens.count {
+            let cost = costs[count]
+            if approximate == nil || cost < approximate!.cost ||
+                (cost == approximate!.cost && count > approximate!.count) {
+                approximate = (cost, count)
+            }
+        }
+        guard let approximate, approximate.cost <= allowance else { return nil }
+        return tail(afterTokenCount: approximate.count)
+    }
+
+    private static func alignmentTokens(in characters: [Character]) -> [AlignmentToken] {
+        var tokens: [AlignmentToken] = []
+        var index = 0
+        while index < characters.count {
+            let first = characters[index]
+            var end = index + 1
+            if isASCIIWord(first) {
+                while end < characters.count, isASCIIWord(characters[end]) { end += 1 }
+            } else if first.isWhitespace {
+                while end < characters.count, characters[end].isWhitespace { end += 1 }
+            }
+            tokens.append(AlignmentToken(
+                text: String(Array(characters[index..<end])),
+                end: end,
+                isWhitespace: first.isWhitespace,
+                isPhraseBoundary: isPhraseBoundary(first)
+            ))
+            index = end
+        }
+        return tokens
+    }
+
+    private static func editCosts(committedTokens: [String], hypothesisTokens: [String]) -> [Int] {
+        var previous = Array(0...hypothesisTokens.count)
+        for committedIndex in 1...committedTokens.count {
+            var current = Array(repeating: 0, count: hypothesisTokens.count + 1)
+            current[0] = committedIndex
+            for hypothesisIndex in 1...hypothesisTokens.count {
+                let substitution = previous[hypothesisIndex - 1] +
+                    (committedTokens[committedIndex - 1] == hypothesisTokens[hypothesisIndex - 1] ? 0 : 1)
+                current[hypothesisIndex] = min(
+                    previous[hypothesisIndex] + 1,
+                    current[hypothesisIndex - 1] + 1,
+                    substitution
+                )
+            }
+            previous = current
+        }
+        return previous
+    }
+
+    private static func joining(committed: String, tail: String) -> String {
+        guard !tail.isEmpty else { return committed }
+        if needsSeparator(between: committed.last, and: tail.first) {
+            return committed + " " + tail
+        }
+        return committed + tail
+    }
+
+    private static func isASCIIWord(_ character: Character) -> Bool {
+        guard character.unicodeScalars.allSatisfy({ $0.value < 0x80 }) else { return false }
+        return character.isLetter || character.isNumber ||
+            character == "_" || character == "-" || character == "'" || character == "’"
     }
 
     private static func needsSeparator(between last: Character?, and first: Character?) -> Bool {

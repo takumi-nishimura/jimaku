@@ -691,7 +691,9 @@ public actor CaptionSession {
         guard !failed, id == activeRecognitionID, job.stage == .draft, job.block > closedThrough else {
             return
         }
-        let cleaned = CaptionTextFilter.clean(text)
+        let cleaned = reconcileForcedBoundaryOverlap(
+            source: CaptionTextFilter.clean(text), job: job, language: nil
+        )
         guard let partial = draftAgreement.enforceSourcePartial(block: job.block, hypothesis: cleaned),
               !partial.isEmpty, partial != activeRecognitionLastPartial else { return }
         if lastDraftSourceBlock == job.block,
@@ -752,6 +754,9 @@ public actor CaptionSession {
         let recognizedSource = source
         if job.stage == .draft {
             if job.block > closedThrough {
+                source = reconcileForcedBoundaryOverlap(
+                    source: source, job: job, language: effectiveLanguage
+                )
                 source = draftAgreement.observeSource(block: job.block, hypothesis: source)
             }
             windows.updateDraftEndpoint(block: job.block, source: source, audioEnd: job.span.upperBound)
@@ -1025,7 +1030,9 @@ public actor CaptionSession {
                DraftPrefixAgreement.hasExactPrefix(committed, prefix: partial) {
                 return
             }
-            presented = DraftPrefixAgreement.enforcing(committed: committed, hypothesis: partial)
+            let enforced = DraftPrefixAgreement.enforcing(committed: committed, hypothesis: partial)
+            guard enforced != committed else { return }
+            presented = enforced
         }
         activeTranslationLastPartial = presented
         activeTranslationEmittedPartial = true

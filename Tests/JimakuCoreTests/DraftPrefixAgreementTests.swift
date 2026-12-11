@@ -49,6 +49,39 @@ final class DraftPrefixAgreementTests: XCTestCase {
         )
     }
 
+    func testDivergentHypothesisDoesNotRepeatCommittedClause() {
+        XCTAssertEqual(
+            DraftPrefixAgreement.enforcing(
+                committed: "My father bought me a watch,",
+                hypothesis: "My father bought me the watch, but I was"
+            ),
+            "My father bought me a watch, but I was"
+        )
+        XCTAssertEqual(
+            DraftPrefixAgreement.enforcing(
+                committed: "認識も、翻訳も、",
+                hypothesis: "認識も翻訳も、話者分離も。"
+            ),
+            "認識も、翻訳も、話者分離も。"
+        )
+        XCTAssertEqual(
+            DraftPrefixAgreement.enforcing(
+                committed: "My father bought me a watch,",
+                hypothesis: "I received a watch from my father, but I was in a hurry."
+            ),
+            "My father bought me a watch, but I was in a hurry."
+        )
+    }
+
+    func testIncompleteMultiScalarGraphemePrefixIsSuppressed() {
+        var agreement = DraftPrefixAgreement()
+        _ = agreement.observe("cafe\u{301} ordered", requiresPhraseBoundary: false)
+        _ = agreement.observe("cafe\u{301} ordered quickly", requiresPhraseBoundary: false)
+        XCTAssertEqual(agreement.committed, "cafe\u{301}")
+
+        XCTAssertNil(agreement.enforcingPartial("cafe"))
+    }
+
     func testCompletedHypothesisShrinkingToCommittedPrefixDoesNotDuplicateIt() {
         var agreement = DraftPrefixAgreement()
         _ = agreement.observe("My father bought me a watch, but", requiresPhraseBoundary: true)

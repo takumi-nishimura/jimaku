@@ -115,6 +115,7 @@ public struct AudioWindows {
         let center: Int
         let sampleAccurateCenter: Int
         let sampleAccurate: Bool
+        let usesFallback: Bool
     }
 
     private struct Block {
@@ -240,7 +241,7 @@ public struct AudioWindows {
                 stage: .final,
                 span: active.start..<boundary,
                 retainsTail: !sampleAccurate,
-                closeReason: boundary == fallback ? .forcedFallback : .forcedPause,
+                closeReason: forcedBoundary.usesFallback ? .forcedFallback : .forcedPause,
                 forcedBoundaryFallback: fallback,
                 requiresWholeWindowDecoding: active.requiresWholeWindowDecoding || sampleAccurate
             ))
@@ -251,7 +252,7 @@ public struct AudioWindows {
                 id: nextID, start: boundary, audioStart: contextStart, speechStart: active.speechStart,
                 samples: Array(active.samples[(contextStart - active.audioStart)...]),
                 lastSpeechEnd: active.lastSpeechEnd, speechSamples: Self.minimumSpeech, newSpeech: 0,
-                requiresWholeWindowDecoding: active.requiresWholeWindowDecoding || sampleAccurate
+                requiresWholeWindowDecoding: sampleAccurate
             )
             block = continuation
             nextID += 1
@@ -304,7 +305,9 @@ public struct AudioWindows {
     }
 
     private static func pauseAwareForcedBoundary(in block: Block, fallback: Int, trigger: Int) -> ForcedBoundary {
-        let fallbackBoundary = ForcedBoundary(center: fallback, sampleAccurateCenter: fallback, sampleAccurate: false)
+        let fallbackBoundary = ForcedBoundary(
+            center: fallback, sampleAccurateCenter: fallback, sampleAccurate: false, usesFallback: true
+        )
         let lower = max(block.start + minimumSpeech, trigger - forcedBoundarySearchFarthestTail)
         let upper = trigger - forcedBoundarySearchNearestTail
         guard lower < upper else { return fallbackBoundary }
@@ -393,7 +396,8 @@ public struct AudioWindows {
         return ForcedBoundary(
             center: best.center,
             sampleAccurateCenter: coreCenter,
-            sampleAccurate: sampleAccurate
+            sampleAccurate: sampleAccurate,
+            usesFallback: false
         )
     }
 
