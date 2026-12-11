@@ -24,6 +24,7 @@ COMPLETE_FORCED_BOUNDARY = 1 << 6
 LANGUAGE_HINTS = {0: None, COHERE_JAPANESE: "ja", COHERE_ENGLISH: "en"}
 MAX_CONTINUATION_MS = 600
 MAX_CONTINUATION_WORDS = 3
+MAX_CONTINUATION_JAPANESE_WORDS = 8
 
 
 @dataclass(frozen=True)
@@ -202,7 +203,8 @@ def complete_boundary(
             continue
         # Require an aligned word beyond the break. The last word of the audio
         # window may be clipped or have punctuation supplied by the recognizer.
-        for i in range(split, min(split + MAX_CONTINUATION_WORDS, len(words) - 1)):
+        max_words = MAX_CONTINUATION_JAPANESE_WORDS if script == "ja" else MAX_CONTINUATION_WORDS
+        for i in range(split, min(split + max_words, len(words) - 1)):
             end_ms = math.ceil(words[i]["end"] * 1000)
             end = end_ms / 1000
             if end_ms - cut_ms > MAX_CONTINUATION_MS:

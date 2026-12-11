@@ -320,6 +320,29 @@ class CohereWorkerTests(unittest.TestCase):
                 self.assertEqual(events[1]["continuation_end_ms"], 730)
                 self.assertEqual(len(calls), 1)
 
+    def test_japanese_completion_allows_enough_pieces_for_a_verb_ending(self):
+        phrase = {
+            "text": "これは良いと思いますが、次も確認します。",
+            "words": [
+                word("これは", 0.1, 0.2),
+                word("良い", 0.2, 0.5),
+                word("と", 0.5, 0.62),
+                word("思い", 0.62, 0.78),
+                word("ます", 0.78, 0.94),
+                word("が", 0.94, 1.05),
+                word("次も", 1.1, 1.25),
+                word("確認します。", 1.25, 1.45),
+            ],
+        }
+        events, _ = self.run_worker(
+            frame(flags=FORCED_BOUNDARY_FLAGS, span=(0, 550), samples=(0.0,) * 23200),
+            [phrase],
+            "ja",
+        )
+        self.assertEqual(events[1]["raw_text"], "これは良い")
+        self.assertEqual(events[1]["continuation_text"], "これは良いと思いますが、")
+        self.assertEqual(events[1]["continuation_end_ms"], 1050)
+
     def test_japanese_boundary_stays_put_without_a_nearby_phrase_break(self):
         head = [word("これは", 0.1, 0.2), word("良い", 0.2, 0.5)]
         for tail in (
