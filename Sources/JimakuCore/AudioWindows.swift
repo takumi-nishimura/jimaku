@@ -80,6 +80,14 @@ public struct AudioWindows {
     private static let forcedBoundarySearchNearestTail = 9_600
     private static let forcedBoundarySearchFarthestTail = 40_000
     private static let forcedBoundaryMinimumPause = 1_600
+    // A 100 ms quiet run is enough to prefer a pause over the arbitrary fallback,
+    // but it is not enough evidence for a hard audio split: voiceless consonant
+    // closures can be similarly short. Require a 140 ms low-energy run with an
+    // 80 ms very quiet core at the selected point and 50 ms of quiet margin on
+    // both sides before removing the decoding overlap.
+    private static let forcedBoundarySampleAccurateMinimumPause = 2_240
+    private static let forcedBoundarySampleAccurateCorePause = 1_280
+    private static let forcedBoundarySampleAccurateEdgeMargin = 800
     private static let terminalPunctuationClosingSilence = 3_840
     private static let terminalPunctuationMaximumDraftLag = 9_600
 
@@ -100,6 +108,12 @@ public struct AudioWindows {
     private struct DraftEndpoint {
         let audioEnd: Int
         let endsWithTerminalPunctuation: Bool
+    }
+
+    private struct ForcedBoundary {
+        let center: Int
+        let sampleAccurateCenter: Int
+        let sampleAccurate: Bool
     }
 
     private struct Block {
@@ -123,11 +137,17 @@ public struct AudioWindows {
     private var noiseFloor: Float = 0
     private let enableDrafts: Bool
     private let previewForcedContinuations: Bool
+    private let sampleAccurateForcedBoundaries: Bool
 
     /// Early continuation drafts require a recognizer that trims preceding audio to the caption span.
-    public init(enableDrafts: Bool = true, previewForcedContinuations: Bool = false) {
+    public init(
+        enableDrafts: Bool = true,
+        previewForcedContinuations: Bool = false,
+        sampleAccurateForcedBoundaries: Bool = true
+    ) {
         self.enableDrafts = enableDrafts
         self.previewForcedContinuations = previewForcedContinuations
+        self.sampleAccurateForcedBoundaries = sampleAccurateForcedBoundaries
     }
 
     public mutating func append(_ samples: [Float]) -> [AudioWindow] {
@@ -210,16 +230,20 @@ public struct AudioWindows {
             block = nil
         } else if elapsed >= Self.maximumAudio {
             let fallback = position - Self.retainedTail
-            let boundary = Self.pauseAwareForcedBoundary(in: active, fallback: fallback, trigger: position)
+            let forcedBoundary = Self.pauseAwareForcedBoundary(in: active, fallback: fallback, trigger: position)
+            let sampleAccurate = forcedBoundary.sampleAccurate && sampleAccurateForcedBoundaries
+            let boundary = sampleAccurate ? forcedBoundary.sampleAccurateCenter : forcedBoundary.center
             events.append(window(
                 active,
                 stage: .final,
                 span: active.start..<boundary,
-                retainsTail: true,
+                retainsTail: !sampleAccurate,
                 closeReason: boundary == fallback ? .forcedFallback : .forcedPause,
                 forcedBoundaryFallback: fallback
             ))
-            let contextStart = max(active.audioStart, boundary - Self.boundaryContext)
+            let contextStart = sampleAccurate
+                ? boundary
+                : max(active.audioStart, boundary - Self.boundaryContext)
             let continuation = Block(
                 id: nextID, start: boundary, audioStart: contextStart, speechStart: active.speechStart,
                 samples: Array(active.samples[(contextStart - active.audioStart)...]),
@@ -274,35 +298,62 @@ public struct AudioWindows {
         return false
     }
 
-    private static func pauseAwareForcedBoundary(in block: Block, fallback: Int, trigger: Int) -> Int {
+    private static func pauseAwareForcedBoundary(in block: Block, fallback: Int, trigger: Int) -> ForcedBoundary {
+        let fallbackBoundary = ForcedBoundary(center: fallback, sampleAccurateCenter: fallback, sampleAccurate: false)
         let lower = max(block.start + minimumSpeech, trigger - forcedBoundarySearchFarthestTail)
         let upper = trigger - forcedBoundarySearchNearestTail
-        guard lower < upper else { return fallback }
+        guard lower < upper else { return fallbackBoundary }
 
         let searchFrames = block.frames.filter { $0.end > lower && $0.start < upper }
-        guard let peakEnergy = searchFrames.map(\.energy).max(), peakEnergy > 0 else { return fallback }
+        guard let peakEnergy = searchFrames.map(\.energy).max(), peakEnergy > 0 else { return fallbackBoundary }
         let quietEnergyLimit = max(minimumThreshold, peakEnergy * 0.005)
+        let veryQuietEnergyLimit = max(minimumThreshold, peakEnergy * 0.0005)
         let isQuiet = { (frame: FrameObservation) in
             !frame.rawVoiced || frame.energy <= quietEnergyLimit
         }
+        let isVeryQuiet = { (frame: FrameObservation) in
+            frame.energy <= veryQuietEnergyLimit
+        }
 
-        var runs: [(start: Int, end: Int)] = []
+        var runs: [(start: Int, end: Int, coreStart: Int, coreEnd: Int)] = []
         var runStart: Int?
         var runEnd = 0
+        var coreRunStart: Int?
+        var bestCoreStart = 0
+        var bestCoreEnd = 0
+        var bestCoreDuration = 0
         for frame in searchFrames {
             if isQuiet(frame) {
-                if runStart == nil { runStart = frame.start }
+                if runStart == nil {
+                    runStart = frame.start
+                    coreRunStart = nil
+                    bestCoreStart = 0
+                    bestCoreEnd = 0
+                    bestCoreDuration = 0
+                }
                 runEnd = frame.end
+                if isVeryQuiet(frame) {
+                    let coreStart = coreRunStart ?? frame.start
+                    coreRunStart = coreStart
+                    let coreDuration = frame.end - coreStart
+                    if coreDuration > bestCoreDuration {
+                        bestCoreDuration = coreDuration
+                        bestCoreStart = coreStart
+                        bestCoreEnd = frame.end
+                    }
+                } else {
+                    coreRunStart = nil
+                }
             } else if let start = runStart {
-                runs.append((start, runEnd))
+                runs.append((start, runEnd, bestCoreStart, bestCoreEnd))
                 runStart = nil
             }
         }
         if let start = runStart {
-            runs.append((start, runEnd))
+            runs.append((start, runEnd, bestCoreStart, bestCoreEnd))
         }
 
-        var best: (center: Int, duration: Int, distance: Int)?
+        var best: (center: Int, duration: Int, distance: Int, start: Int, end: Int, coreStart: Int, coreEnd: Int)?
         for run in runs {
             let overlapStart = max(run.start, lower)
             let overlapEnd = min(run.end, upper)
@@ -318,9 +369,49 @@ public struct AudioWindows {
                     continue
                 }
             }
-            best = (center, fullDuration, distance)
+            best = (center, fullDuration, distance, run.start, run.end, run.coreStart, run.coreEnd)
         }
-        return best?.center ?? fallback
+        guard let best else { return fallbackBoundary }
+
+        let coreDuration = best.coreEnd - best.coreStart
+        let coreCenter = best.coreStart + coreDuration / 2
+        let lowEnergyRun = contiguousLowEnergyRun(
+            containing: coreCenter, in: searchFrames, energyLimit: quietEnergyLimit
+        )
+        let lowEnergyDuration = lowEnergyRun.map { $0.end - $0.start } ?? 0
+        let edgeMargin = lowEnergyRun.map { min(coreCenter - $0.start, $0.end - coreCenter) } ?? 0
+        let centerInCore = best.coreStart <= coreCenter && coreCenter < best.coreEnd
+        let sampleAccurate = lowEnergyDuration >= forcedBoundarySampleAccurateMinimumPause &&
+            coreDuration >= forcedBoundarySampleAccurateCorePause &&
+            edgeMargin >= forcedBoundarySampleAccurateEdgeMargin &&
+            centerInCore
+        return ForcedBoundary(
+            center: best.center,
+            sampleAccurateCenter: coreCenter,
+            sampleAccurate: sampleAccurate
+        )
+    }
+
+    private static func contiguousLowEnergyRun(
+        containing center: Int,
+        in frames: [FrameObservation],
+        energyLimit: Float
+    ) -> (start: Int, end: Int)? {
+        guard let index = frames.firstIndex(where: { $0.start <= center && center < $0.end }),
+              frames[index].energy <= energyLimit else { return nil }
+        var lowerIndex = index
+        var upperIndex = index
+        while lowerIndex > frames.startIndex,
+              frames[lowerIndex - 1].end == frames[lowerIndex].start,
+              frames[lowerIndex - 1].energy <= energyLimit {
+            lowerIndex -= 1
+        }
+        while upperIndex + 1 < frames.endIndex,
+              frames[upperIndex].end == frames[upperIndex + 1].start,
+              frames[upperIndex + 1].energy <= energyLimit {
+            upperIndex += 1
+        }
+        return (frames[lowerIndex].start, frames[upperIndex].end)
     }
 
     private static func previewHop(speechElapsed: Int) -> Int {

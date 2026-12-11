@@ -161,7 +161,7 @@ final class CaptionSessionTests: XCTestCase {
         guard finals.count == 2 else { return }
         let first = finals[0]
         let continuation = finals[1]
-        XCTAssertTrue(first.retainsTail)
+        XCTAssertFalse(first.retainsTail)
         XCTAssertGreaterThanOrEqual(first.span.upperBound, pauseStart)
         XCTAssertLessThanOrEqual(first.span.upperBound, pauseEnd)
         XCTAssertNotEqual(first.span.upperBound, Int(7.8 * Double(AudioWindows.sampleRate)))
@@ -169,7 +169,124 @@ final class CaptionSessionTests: XCTestCase {
         XCTAssertEqual(first.diagnostics?.closeReason, .forcedPause)
         XCTAssertEqual(first.diagnostics?.forcedBoundaryFallback, Int(7.8 * Double(AudioWindows.sampleRate)))
         XCTAssertFalse(continuation.retainsTail)
+        XCTAssertEqual(continuation.audioStart, continuation.span.lowerBound)
+    }
+
+    func testConfidentForcedPauseSplitsAudioSampleAccurately() {
+        var windows = AudioWindows()
+        let pauseStart = Int(7.2 * Double(AudioWindows.sampleRate))
+        let pauseEnd = pauseStart + Int(0.2 * Double(AudioWindows.sampleRate))
+        let input = audio(7.2, amplitude: 0.2) + audio(0.2, amplitude: 0) + audio(1.6, amplitude: 0.3)
+        let events = windows.append(input) + windows.finish()
+        let finals = events.filter { $0.stage == .final }
+        XCTAssertEqual(finals.count, 2)
+        guard finals.count == 2 else { return }
+        let first = finals[0]
+        let continuation = finals[1]
+
+        XCTAssertFalse(first.retainsTail)
+        XCTAssertEqual(first.audioEnd, first.span.upperBound)
+        XCTAssertGreaterThanOrEqual(first.span.upperBound, pauseStart)
+        XCTAssertLessThanOrEqual(first.span.upperBound, pauseEnd)
+        XCTAssertEqual(first.span.upperBound, continuation.span.lowerBound)
+        XCTAssertEqual(first.audioEnd, continuation.audioStart)
+        XCTAssertEqual(continuation.audioStart, continuation.span.lowerBound)
+        XCTAssertEqual(first.diagnostics?.closeReason, .forcedPause)
+    }
+
+    func testMinimalCleanPauseWithQuietEdgesSplitsAudioSampleAccurately() {
+        var windows = AudioWindows()
+        let input = audio(7.2, amplitude: 0.2) +
+            audio(0.02, amplitude: 0.008) +
+            audio(0.1, amplitude: 0) +
+            audio(0.04, amplitude: 0.008) +
+            audio(1.64, amplitude: 0.3)
+        let events = windows.append(input) + windows.finish()
+        let finals = events.filter { $0.stage == .final }
+        XCTAssertEqual(finals.count, 2)
+        guard finals.count == 2 else { return }
+
+        XCTAssertFalse(finals[0].retainsTail)
+        XCTAssertEqual(finals[0].span.upperBound, Int(7.27 * Double(AudioWindows.sampleRate)))
+        XCTAssertEqual(finals[0].audioEnd, finals[0].span.upperBound)
+        XCTAssertEqual(finals[1].audioStart, finals[1].span.lowerBound)
+        XCTAssertEqual(finals[0].audioEnd, finals[1].audioStart)
+    }
+
+    func testRepeatedConfidentForcedPausesSplitEveryBoundarySampleAccurately() {
+        var windows = AudioWindows()
+        let input = audio(7.2, amplitude: 0.2) +
+            audio(0.2, amplitude: 0) +
+            audio(7.1, amplitude: 0.3) +
+            audio(0.2, amplitude: 0) +
+            audio(1.6, amplitude: 0.25)
+        let events = windows.append(input) + windows.finish()
+        let finals = events.filter { $0.stage == .final }
+        XCTAssertEqual(finals.count, 3)
+        guard finals.count == 3 else { return }
+        let first = finals[0]
+        let second = finals[1]
+        let third = finals[2]
+
+        XCTAssertFalse(first.retainsTail)
+        XCTAssertFalse(second.retainsTail)
+        XCTAssertEqual(first.audioEnd, first.span.upperBound)
+        XCTAssertEqual(second.audioStart, second.span.lowerBound)
+        XCTAssertEqual(second.audioEnd, second.span.upperBound)
+        XCTAssertEqual(first.span.upperBound, second.span.lowerBound)
+        XCTAssertEqual(second.span.upperBound, third.span.lowerBound)
+        XCTAssertEqual(third.audioStart, third.span.lowerBound)
+    }
+
+    func testShortLowEnergyPauseKeepsRetainedTailFallback() {
+        var windows = AudioWindows()
+        let input = audio(7.2, amplitude: 0.2) + audio(0.12, amplitude: 0) + audio(1.68, amplitude: 0.3)
+        let events = windows.append(input) + windows.finish()
+        let finals = events.filter { $0.stage == .final }
+        XCTAssertEqual(finals.count, 2)
+        guard finals.count == 2 else { return }
+        let first = finals[0]
+        let continuation = finals[1]
+
+        XCTAssertTrue(first.retainsTail)
+        XCTAssertGreaterThan(first.audioEnd, first.span.upperBound)
+        XCTAssertEqual(first.span.upperBound, continuation.span.lowerBound)
         XCTAssertLessThan(continuation.audioStart, continuation.span.lowerBound)
+        XCTAssertLessThan(continuation.audioStart, first.audioEnd)
+        XCTAssertEqual(first.diagnostics?.closeReason, .forcedPause)
+    }
+
+    func testNoisyLowEnergyPauseKeepsRetainedTailFallback() {
+        var windows = AudioWindows()
+        let input = audio(7.2, amplitude: 0.2) + audio(0.2, amplitude: 0.008) + audio(1.6, amplitude: 0.3)
+        let events = windows.append(input) + windows.finish()
+        let finals = events.filter { $0.stage == .final }
+        XCTAssertEqual(finals.count, 2)
+        guard finals.count == 2 else { return }
+        let first = finals[0]
+        let continuation = finals[1]
+
+        XCTAssertTrue(first.retainsTail)
+        XCTAssertGreaterThan(first.audioEnd, first.span.upperBound)
+        XCTAssertLessThan(continuation.audioStart, continuation.span.lowerBound)
+        XCTAssertEqual(first.diagnostics?.closeReason, .forcedPause)
+    }
+
+    func testCleanPauseForcedBoundaryFinalsLoseNoBoundaryWordsAndDoNotDuplicate() async {
+        let session = CaptionSession(
+            recognizer: BoundaryAmplitudeRecognizer(), translator: nil, enableDrafts: false
+        )
+        let input = audio(7.2, amplitude: 0.2) + audio(0.2, amplitude: 0) + audio(1.6, amplitude: 0.3)
+        await session.append(input)
+        await session.finish()
+
+        var finals: [Caption] = []
+        for await event in session.events {
+            if let caption = caption(event), caption.stage == .final {
+                finals.append(caption)
+            }
+        }
+        XCTAssertEqual(finals.map(\.source), ["left", "right"])
     }
 
     func testDraftCadenceAdaptsAsUtteranceGetsLonger() {
@@ -379,6 +496,33 @@ final class CaptionSessionTests: XCTestCase {
             }
         }
         XCTAssertEqual(finals.map(\.source), ["This is a good thing", "thing continues here"])
+    }
+
+    func testForcedCompletionKeepsRetainedTailAtConfidentPause() async throws {
+        let recognizer = BoundaryCompletionRecognizer()
+        let recorder = WindowRecorder()
+        let session = CaptionSession(
+            recognizer: recognizer,
+            translator: nil,
+            enableDrafts: false,
+            completeEnglishForcedBoundaries: true,
+            onFinalWindow: { window in recorder.record(window) }
+        )
+        let input = audio(7.2, amplitude: 0.2) +
+            audio(0.02, amplitude: 0.008) +
+            audio(0.1, amplitude: 0) +
+            audio(0.04, amplitude: 0.008) +
+            audio(1.64, amplitude: 0.3)
+        await session.append(input)
+        await session.finish()
+        for await _ in session.events {}
+
+        let finals = recorder.snapshot().filter { $0.stage == .final }
+        let first = try XCTUnwrap(finals.first)
+        XCTAssertTrue(first.retainsTail)
+        XCTAssertEqual(first.span.upperBound, Int(7.28 * Double(AudioWindows.sampleRate)))
+        XCTAssertGreaterThan(first.audioEnd, first.span.upperBound)
+        XCTAssertEqual(first.diagnostics?.closeReason, .forcedPause)
     }
 
     func testForcedCompletionTrimsImmediateDraftAndFinalWithOrWithoutTranslation() async {
@@ -2038,6 +2182,19 @@ private actor OverlappingBoundaryRecognizer: SpeechRecognizer {
             return "thing continues here"
         }
         return "This is a good"
+    }
+}
+
+private struct BoundaryAmplitudeRecognizer: SpeechRecognizer {
+    func recognize(_ window: AudioWindow) async throws -> String {
+        var words: [String] = []
+        if window.samples.contains(where: { abs($0 - 0.2) < 0.01 }) {
+            words.append("left")
+        }
+        if window.samples.contains(where: { abs($0 - 0.3) < 0.01 }) {
+            words.append("right")
+        }
+        return words.joined(separator: " ")
     }
 }
 

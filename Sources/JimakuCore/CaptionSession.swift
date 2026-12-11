@@ -447,16 +447,22 @@ public actor CaptionSession {
         onTiming: (@Sendable (CaptionTiming) -> Void)? = nil,
         onFinalWindow: (@Sendable (AudioWindow) -> Void)? = nil
     ) {
+        let completesForcedBoundaries = completeEnglishForcedBoundaries || completeForcedBoundaries
+        let forcedBoundaryRecognizer = completesForcedBoundaries ? recognizer as? any ForcedBoundarySpeechRecognizer : nil
         self.recognizer = recognizer
         self.translator = translator
         self.languageRecognizer = nil
-        self.boundaryRecognizer = (completeEnglishForcedBoundaries || completeForcedBoundaries) ? recognizer as? any ForcedBoundarySpeechRecognizer : nil
+        self.boundaryRecognizer = forcedBoundaryRecognizer
         self.translators = [:]
         self.emitTranslationPartials = emitTranslationPartials
         self.translationSettings = translationSettings
         self.onTiming = onTiming
         self.onFinalWindow = onFinalWindow
-        self.windows = AudioWindows(enableDrafts: enableDrafts, previewForcedContinuations: previewForcedContinuations)
+        self.windows = AudioWindows(
+            enableDrafts: enableDrafts,
+            previewForcedContinuations: previewForcedContinuations,
+            sampleAccurateForcedBoundaries: forcedBoundaryRecognizer == nil
+        )
         (events, eventSink) = AsyncStream.makeStream(of: CaptionEvent.self)
     }
 
@@ -472,16 +478,22 @@ public actor CaptionSession {
         onTiming: (@Sendable (CaptionTiming) -> Void)? = nil,
         onFinalWindow: (@Sendable (AudioWindow) -> Void)? = nil
     ) {
+        let completesForcedBoundaries = completeEnglishForcedBoundaries || completeForcedBoundaries
+        let forcedBoundaryRecognizer = completesForcedBoundaries ? recognizer as? any ForcedBoundarySpeechRecognizer : nil
         self.recognizer = recognizer
         self.translator = nil
         self.languageRecognizer = recognizer
-        self.boundaryRecognizer = (completeEnglishForcedBoundaries || completeForcedBoundaries) ? recognizer as? any ForcedBoundarySpeechRecognizer : nil
+        self.boundaryRecognizer = forcedBoundaryRecognizer
         self.translators = translators
         self.emitTranslationPartials = emitTranslationPartials
         self.translationSettings = translationSettings
         self.onTiming = onTiming
         self.onFinalWindow = onFinalWindow
-        self.windows = AudioWindows(enableDrafts: enableDrafts, previewForcedContinuations: previewForcedContinuations)
+        self.windows = AudioWindows(
+            enableDrafts: enableDrafts,
+            previewForcedContinuations: previewForcedContinuations,
+            sampleAccurateForcedBoundaries: forcedBoundaryRecognizer == nil
+        )
         (events, eventSink) = AsyncStream.makeStream(of: CaptionEvent.self)
     }
 
