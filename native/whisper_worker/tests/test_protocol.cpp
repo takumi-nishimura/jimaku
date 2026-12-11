@@ -36,8 +36,13 @@ using jimaku_whisper::kMaxSamples;
 using jimaku_whisper::kVocabMetadataSize;
 using jimaku_whisper::should_suppress_non_speech_segment;
 using jimaku_whisper::should_use_draft_model;
+using jimaku_whisper::BoundaryTokenPiece;
+using jimaku_whisper::BoundaryTrimResult;
 using jimaku_whisper::NonSpeechEvidence;
+using jimaku_whisper::boundary_token_timestamps_reliable;
 using jimaku_whisper::midpoint_in_span_ms;
+using jimaku_whisper::segment_fallback_in_span;
+using jimaku_whisper::trim_boundary_tokens_utf8;
 using jimaku_whisper::non_speech_evidence_for_segment;
 using jimaku_whisper::sibling_model_path;
 using jimaku_whisper::SpeechActivityInterval;
@@ -254,11 +259,66 @@ void test_boundary_midpoint() {
     // 100 cs = 1000 ms, 200 cs = 2000 ms -> midpoint = 1500 ms
     CHECK(midpoint_in_span_ms(100, 200, 1000, 2000));
     CHECK(midpoint_in_span_ms(100, 200, 1500, 2000));
-    CHECK(midpoint_in_span_ms(100, 200, 1000, 1500));
+    CHECK(!midpoint_in_span_ms(100, 200, 1000, 1500));
     CHECK(!midpoint_in_span_ms(100, 200, 1501, 2000));
     CHECK(!midpoint_in_span_ms(100, 200, 500, 1499));
 }
 
+
+void test_utf8_safe_boundary_trimming() {
+    // UTF-8 for 虚 is e8 99 9a. Split it across two token pieces; token-level
+    // midpoint selection alone would keep only the leading byte at a 1.5 s cut.
+    const std::vector<BoundaryTokenPiece> split_character{
+        {"\xe8", 100, 140, -0.2},
+        {"\x99\x9a", 140, 180, -0.3},
+        {"構", 180, 220, -0.1},
+    };
+    BoundaryTrimResult trimmed;
+    CHECK(boundary_token_timestamps_reliable(split_character));
+    CHECK(trim_boundary_tokens_utf8(split_character, 1000, 1500, trimmed));
+    CHECK(trimmed.text == "虚");
+    CHECK(trimmed.kept_token_count == 2);
+    CHECK(trimmed.t0_cs == 100);
+    CHECK(trimmed.t1_cs == 180);
+    CHECK(std::abs(trimmed.avg_logprob - (-0.25)) < 1e-9);
+
+    // When the whole character's combined midpoint belongs to the next span,
+    // no partial byte sequence may be emitted in this span.
+    CHECK(trim_boundary_tokens_utf8(split_character, 1000, 1300, trimmed));
+    CHECK(trimmed.text.empty());
+    CHECK(trimmed.kept_token_count == 0);
+
+    const std::vector<BoundaryTokenPiece> invalid{
+        {"\xe8", 100, 140, 0.0},
+        {"x", 140, 180, 0.0},
+    };
+    CHECK(!trim_boundary_tokens_utf8(invalid, 1000, 2000, trimmed));
+
+    const std::vector<BoundaryTokenPiece> missing_timestamps{
+        {"あ", -1, 20, 0.0},
+        {"い", 20, 40, 0.0},
+    };
+    CHECK(!boundary_token_timestamps_reliable(missing_timestamps));
+    const std::vector<BoundaryTokenPiece> flat_timestamps{
+        {"あ", 20, 20, 0.0},
+        {"い", 20, 20, 0.0},
+    };
+    CHECK(!boundary_token_timestamps_reliable(flat_timestamps));
+}
+
+void test_segment_fallback_requires_majority_overlap() {
+    // Normal fallback: the segment midpoint is owned by this span and most of
+    // the segment is inside it.
+    CHECK(segment_fallback_in_span(100, 200, 1000, 2000));
+    // Exact end midpoints belong to the next half-open span, not both sides.
+    CHECK(!segment_fallback_in_span(150, 250, 1000, 2000));
+    CHECK(segment_fallback_in_span(150, 250, 2000, 3000));
+    // A long segment whose midpoint is technically inside a small span but
+    // whose audio mostly belongs elsewhere must not be copied wholesale.
+    CHECK(!segment_fallback_in_span(0, 200, 1000, 1100));
+    CHECK(!segment_fallback_in_span(-1, 200, 1000, 2000));
+    CHECK(!segment_fallback_in_span(100, 100, 1000, 2000));
+}
 
 void test_segment_scoped_vad_evidence() {
     const auto nearly = [](double actual, double expected) {
@@ -439,6 +499,8 @@ int main() {
     test_draft_model_resolution();
     test_compute_draft_audio_ctx();
     test_boundary_midpoint();
+    test_utf8_safe_boundary_trimming();
+    test_segment_fallback_requires_majority_overlap();
     test_segment_scoped_vad_evidence();
     test_non_speech_segment_suppression();
     test_json_escaping_and_events();
