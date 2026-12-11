@@ -515,7 +515,8 @@ public actor CaptionSession {
         guard !inputEnded, !failed, !samples.isEmpty else { return }
         let window = AudioWindow(
             block: block, stage: .final, samples: samples, audioStart: start,
-            span: start..<(start + samples.count), retainsTail: false, diagnostics: nil
+            span: start..<(start + samples.count), retainsTail: false,
+            requiresWholeWindowDecoding: false, diagnostics: nil
         )
         await enqueueOffline([window])
     }

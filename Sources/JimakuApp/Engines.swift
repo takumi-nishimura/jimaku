@@ -275,7 +275,7 @@ actor ASRWorkerRecognizer: ContextualSpeechRecognizer, ForcedBoundarySpeechRecog
         if window.stage == .draft { flags |= Self.flagDraft }
         if window.hasBoundaryContext { flags |= Self.flagBoundaryContext }
         if completeForcedBoundary { flags |= Self.flagCompleteForcedBoundary }
-        if useVad { flags |= Self.flagUseVad }
+        if useVad, !window.requiresWholeWindowDecoding { flags |= Self.flagUseVad }
         if shareDetectedLanguage {
             // Both models decode with the session's language lock. With no lock,
             // ignore either worker's previous hypothesis and detect again.

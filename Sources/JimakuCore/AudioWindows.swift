@@ -42,6 +42,7 @@ public struct AudioWindow: Sendable {
     public let audioStart: Int
     public let span: Range<Int>
     public let retainsTail: Bool
+    public let requiresWholeWindowDecoding: Bool
     public let diagnostics: AudioWindowDiagnostics?
 
     public var audioEnd: Int { audioStart + samples.count }
@@ -53,7 +54,7 @@ public struct AudioWindow: Sendable {
         return AudioWindow(
             block: block, stage: stage, samples: samples,
             audioStart: audioStart, span: sample..<span.upperBound, retainsTail: retainsTail,
-            diagnostics: diagnostics
+            requiresWholeWindowDecoding: requiresWholeWindowDecoding, diagnostics: diagnostics
         )
     }
 }
@@ -127,6 +128,7 @@ public struct AudioWindows {
         var newSpeech: Int
         var frames: [FrameObservation] = []
         var draftEndpoint: DraftEndpoint?
+        var requiresWholeWindowDecoding = false
     }
 
     private var position = 0
@@ -239,7 +241,8 @@ public struct AudioWindows {
                 span: active.start..<boundary,
                 retainsTail: !sampleAccurate,
                 closeReason: boundary == fallback ? .forcedFallback : .forcedPause,
-                forcedBoundaryFallback: fallback
+                forcedBoundaryFallback: fallback,
+                requiresWholeWindowDecoding: active.requiresWholeWindowDecoding || sampleAccurate
             ))
             let contextStart = sampleAccurate
                 ? boundary
@@ -247,7 +250,8 @@ public struct AudioWindows {
             let continuation = Block(
                 id: nextID, start: boundary, audioStart: contextStart, speechStart: active.speechStart,
                 samples: Array(active.samples[(contextStart - active.audioStart)...]),
-                lastSpeechEnd: active.lastSpeechEnd, speechSamples: Self.minimumSpeech, newSpeech: 0
+                lastSpeechEnd: active.lastSpeechEnd, speechSamples: Self.minimumSpeech, newSpeech: 0,
+                requiresWholeWindowDecoding: active.requiresWholeWindowDecoding || sampleAccurate
             )
             block = continuation
             nextID += 1
@@ -267,6 +271,7 @@ public struct AudioWindows {
         return AudioWindow(
             block: block.id, stage: .draft, samples: samples,
             audioStart: audioStart, span: first..<position, retainsTail: false,
+            requiresWholeWindowDecoding: block.requiresWholeWindowDecoding,
             diagnostics: AudioWindowDiagnostics(
                 speechEnd: block.lastSpeechEnd,
                 decisionPosition: position,
@@ -453,12 +458,14 @@ public struct AudioWindows {
         retainsTail: Bool,
         closeReason: AudioWindowCloseReason,
         closingSilence: Int? = nil,
-        forcedBoundaryFallback: Int? = nil
+        forcedBoundaryFallback: Int? = nil,
+        requiresWholeWindowDecoding: Bool? = nil
     ) -> AudioWindow {
         let samples = retainsTail ? block.samples : Array(block.samples.prefix(span.upperBound - block.audioStart))
         return AudioWindow(
             block: block.id, stage: stage, samples: samples, audioStart: block.audioStart,
             span: span, retainsTail: retainsTail,
+            requiresWholeWindowDecoding: requiresWholeWindowDecoding ?? block.requiresWholeWindowDecoding,
             diagnostics: AudioWindowDiagnostics(
                 speechEnd: block.lastSpeechEnd,
                 decisionPosition: position,

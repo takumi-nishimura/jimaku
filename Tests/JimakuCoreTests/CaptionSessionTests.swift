@@ -185,12 +185,14 @@ final class CaptionSessionTests: XCTestCase {
         let continuation = finals[1]
 
         XCTAssertFalse(first.retainsTail)
+        XCTAssertTrue(first.requiresWholeWindowDecoding)
         XCTAssertEqual(first.audioEnd, first.span.upperBound)
         XCTAssertGreaterThanOrEqual(first.span.upperBound, pauseStart)
         XCTAssertLessThanOrEqual(first.span.upperBound, pauseEnd)
         XCTAssertEqual(first.span.upperBound, continuation.span.lowerBound)
         XCTAssertEqual(first.audioEnd, continuation.audioStart)
         XCTAssertEqual(continuation.audioStart, continuation.span.lowerBound)
+        XCTAssertTrue(continuation.requiresWholeWindowDecoding)
         XCTAssertEqual(first.diagnostics?.closeReason, .forcedPause)
     }
 
@@ -249,10 +251,12 @@ final class CaptionSessionTests: XCTestCase {
         let continuation = finals[1]
 
         XCTAssertTrue(first.retainsTail)
+        XCTAssertFalse(first.requiresWholeWindowDecoding)
         XCTAssertGreaterThan(first.audioEnd, first.span.upperBound)
         XCTAssertEqual(first.span.upperBound, continuation.span.lowerBound)
         XCTAssertLessThan(continuation.audioStart, continuation.span.lowerBound)
         XCTAssertLessThan(continuation.audioStart, first.audioEnd)
+        XCTAssertFalse(continuation.requiresWholeWindowDecoding)
         XCTAssertEqual(first.diagnostics?.closeReason, .forcedPause)
     }
 
