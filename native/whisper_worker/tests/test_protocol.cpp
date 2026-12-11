@@ -309,6 +309,28 @@ void test_utf8_safe_boundary_trimming() {
     CHECK(!boundary_token_timestamps_reliable(flat_timestamps));
 }
 
+void test_clean_pause_boundary_spans_partition_tokens_without_loss() {
+    // Tokens before and after a 200 ms silent pause at 2.0 s must be emitted
+    // exactly once across the neighboring half-open ownership spans.
+    const std::vector<BoundaryTokenPiece> pieces{
+        {"前", 100, 130, -0.1},
+        {"の", 130, 160, -0.1},
+        {"語", 160, 180, -0.1},
+        {"次", 200, 230, -0.1},
+        {"の", 230, 260, -0.1},
+        {"語", 260, 280, -0.1},
+    };
+    BoundaryTrimResult left;
+    BoundaryTrimResult right;
+    CHECK(trim_boundary_tokens_utf8(pieces, 0, 2000, left));
+    CHECK(trim_boundary_tokens_utf8(pieces, 2000, 4000, right));
+    CHECK(left.text == "前の語");
+    CHECK(right.text == "次の語");
+    CHECK(left.text + right.text == "前の語次の語");
+    CHECK(left.kept_token_count == 3);
+    CHECK(right.kept_token_count == 3);
+}
+
 void test_segment_fallback_requires_majority_overlap() {
     // Normal fallback: the segment midpoint is owned by this span and most of
     // the segment is inside it.
@@ -503,6 +525,7 @@ int main() {
     test_compute_draft_audio_ctx();
     test_boundary_midpoint();
     test_utf8_safe_boundary_trimming();
+    test_clean_pause_boundary_spans_partition_tokens_without_loss();
     test_segment_fallback_requires_majority_overlap();
     test_segment_scoped_vad_evidence();
     test_non_speech_segment_suppression();
