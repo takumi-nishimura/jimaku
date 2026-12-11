@@ -493,12 +493,20 @@ class Tokenizer:
     def apply_chat_template(self, *args, **kwargs):
         return 'prompt'
 
+    def encode(self, prompt, add_special_tokens=True):
+        return list(range(len(prompt)))
+
 def load(*args, **kwargs):
     return object(), Tokenizer()
 
 def stream_generate(*args, **kwargs):
+    prompt_cache = kwargs.get('prompt_cache')
+    if prompt_cache is None:
+        raise RuntimeError('prompt cache missing')
+    prompt_cache[0].offset += len(kwargs['prompt'])
     for _ in range(1000):
         time.sleep(0.005)
+        prompt_cache[0].offset += 1
         yield 'x'
 
 def generate(*args, **kwargs):
@@ -508,6 +516,29 @@ def generate(*args, **kwargs):
             )
             (package / "sample_utils.py").write_text(
                 "def make_sampler(*args, **kwargs):\n    return None\n",
+                encoding="utf-8",
+            )
+            models = package / "models"
+            models.mkdir()
+            (models / "__init__.py").write_text("", encoding="utf-8")
+            (models / "cache.py").write_text(
+                """class PromptCacheLayer:
+    def __init__(self):
+        self.offset = 0
+
+    def trim(self, count):
+        self.offset -= count
+        return count
+
+def make_prompt_cache(model):
+    return [PromptCacheLayer()]
+
+def can_trim_prompt_cache(cache):
+    return True
+
+def trim_prompt_cache(cache, count):
+    return cache[0].trim(count)
+""",
                 encoding="utf-8",
             )
 
