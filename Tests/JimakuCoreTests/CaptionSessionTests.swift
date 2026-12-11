@@ -1388,6 +1388,424 @@ final class CaptionSessionTests: XCTestCase {
         while await events.next() != nil {}
     }
 
+    func testStableSourcePrefixCommitsBeforeFinalAndSurvivesDivergence() async throws {
+        let divergentDraft = "My father bought me the watch, but I was"
+        let correctedFinal = "I was given a watch by my father, but I was late."
+        let recognizer = SequenceRecognizer(
+            drafts: [
+                "My father bought me a watch, but",
+                "My father bought me a watch, but I",
+                divergentDraft,
+            ],
+            finalText: correctedFinal
+        )
+        let session = CaptionSession(recognizer: recognizer, translator: nil)
+        var events = session.events.makeAsyncIterator()
+
+        await session.append(audio(0.6))
+        let first = caption(await events.next())
+        XCTAssertEqual(first?.stage, .draft)
+        XCTAssertNil(first?.committedSource)
+
+        await session.append(audio(0.6))
+        let second = caption(await events.next())
+        XCTAssertEqual(second?.stage, .draft)
+        let committed = try XCTUnwrap(second?.committedSource)
+        XCTAssertEqual(committed, "My father bought me a watch,")
+        XCTAssertTrue(second?.source.hasPrefix(committed) == true)
+
+        await session.append(audio(0.6))
+        let divergent = caption(await events.next())
+        XCTAssertEqual(divergent?.stage, .draft)
+        XCTAssertEqual(divergent?.committedSource, committed)
+        XCTAssertTrue(divergent?.source.hasPrefix(committed) == true)
+        XCTAssertFalse(divergent?.source.hasPrefix(divergentDraft) == true)
+
+        await session.finish()
+        let final = caption(await events.next())
+        XCTAssertEqual(final?.stage, .final)
+        XCTAssertEqual(final?.source, correctedFinal)
+        XCTAssertEqual(final?.committedSource, committed)
+        let end = await events.next()
+        XCTAssertNil(end)
+    }
+
+    func testUnsafePartialWordIsNotCommittedFromExactAgreement() async throws {
+        let recognizer = SequenceRecognizer(
+            drafts: ["hello wor", "hello world increased"],
+            finalText: "hello world increased again"
+        )
+        let session = CaptionSession(recognizer: recognizer, translator: nil)
+        var events = session.events.makeAsyncIterator()
+
+        await session.append(audio(0.6))
+        let first = caption(await events.next())
+        XCTAssertNil(first?.committedSource)
+
+        await session.append(audio(0.6))
+        let second = caption(await events.next())
+        let committed = try XCTUnwrap(second?.committedSource)
+        XCTAssertEqual(committed, "hello")
+        XCTAssertFalse(committed.hasSuffix("wor"))
+
+        await session.finish()
+        while await events.next() != nil {}
+    }
+
+    func testCommittedTranslationSurvivesDraftDivergenceAndFinalCorrection() async throws {
+        let firstSource = "父が時計を買ってくれましたが、"
+        let secondSource = "父が時計を買ってくれましたが、私は"
+        let thirdSource = "父が時計を買ってくれましたが、私は急い"
+        let finalSource = "父が時計を買ってくれましたが、私は急いでいました。"
+        let divergentTranslation = "I was given a watch by my father, but I was"
+        let correctedTranslation = "I received a watch from my father, but I was in a hurry."
+        let translator = DictionaryTranslator(translations: [
+            firstSource: "My father bought me a watch, but",
+            secondSource: "My father bought me a watch, but I",
+            thirdSource: divergentTranslation,
+            finalSource: correctedTranslation,
+        ])
+        let recognizer = SequenceRecognizer(
+            drafts: [firstSource, secondSource, thirdSource],
+            finalText: finalSource
+        )
+        let session = CaptionSession(
+            recognizer: recognizer,
+            translator: translator,
+            translationSettings: immediateTranslationSettings()
+        )
+        var events = session.events.makeAsyncIterator()
+
+        await session.append(audio(0.6))
+        _ = caption(await events.next())
+        let firstTranslation = caption(await events.next())
+        XCTAssertEqual(firstTranslation?.stage, .draft)
+        XCTAssertNil(firstTranslation?.committedTranslation)
+
+        await session.append(audio(0.6))
+        _ = caption(await events.next())
+        let secondTranslation = caption(await events.next())
+        let committed = try XCTUnwrap(secondTranslation?.committedTranslation)
+        XCTAssertEqual(committed, "My father bought me a watch,")
+        XCTAssertTrue(secondTranslation?.translation?.hasPrefix(committed) == true)
+
+        await session.append(audio(0.6))
+        _ = caption(await events.next())
+        let divergent = caption(await events.next())
+        XCTAssertEqual(divergent?.stage, .draft)
+        XCTAssertEqual(divergent?.committedTranslation, committed)
+        XCTAssertTrue(divergent?.translation?.hasPrefix(committed) == true)
+        XCTAssertNotEqual(divergent?.translation, divergentTranslation)
+
+        await session.finish()
+        let finalSourceCaption = caption(await events.next())
+        XCTAssertEqual(finalSourceCaption?.stage, .final)
+        let finalTranslation = caption(await events.next())
+        XCTAssertEqual(finalTranslation?.stage, .final)
+        XCTAssertEqual(finalTranslation?.translation, correctedTranslation)
+        XCTAssertEqual(finalTranslation?.committedTranslation, committed)
+        XCTAssertFalse(finalTranslation?.translation?.hasPrefix(committed) == true)
+        let end = await events.next()
+        XCTAssertNil(end)
+    }
+
+    func testCommittedTranslationIsAdditiveInCaptionJSON() async throws {
+        let firstSource = "父が時計を買ってくれましたが、"
+        let secondSource = "父が時計を買ってくれましたが、私は"
+        let translator = DictionaryTranslator(translations: [
+            firstSource: "My father bought me a watch, but",
+            secondSource: "My father bought me a watch, but I",
+        ])
+        let recognizer = SequenceRecognizer(drafts: [firstSource, secondSource], finalText: secondSource)
+        let session = CaptionSession(
+            recognizer: recognizer,
+            translator: translator,
+            translationSettings: immediateTranslationSettings()
+        )
+        var events = session.events.makeAsyncIterator()
+
+        await session.append(audio(0.6))
+        _ = caption(await events.next())
+        let firstTranslation = caption(await events.next())
+        let firstData = try JSONEncoder().encode(firstTranslation)
+        let firstObject = try XCTUnwrap(JSONSerialization.jsonObject(with: firstData) as? [String: Any])
+        XCTAssertFalse(firstObject.keys.contains("committedSource"))
+        XCTAssertFalse(firstObject.keys.contains("committedTranslation"))
+
+        await session.append(audio(0.6))
+        _ = caption(await events.next())
+        let secondTranslation = caption(await events.next())
+        let data = try JSONEncoder().encode(secondTranslation)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(object["committedSource"] as? String, firstSource)
+        XCTAssertEqual(object["committedTranslation"] as? String, "My father bought me a watch,")
+
+        var legacyObject = object
+        legacyObject.removeValue(forKey: "committedSource")
+        legacyObject.removeValue(forKey: "committedTranslation")
+        let legacyData = try JSONSerialization.data(withJSONObject: legacyObject)
+        let decoded = try JSONDecoder().decode(Caption.self, from: legacyData)
+        XCTAssertNil(decoded.committedSource)
+        XCTAssertNil(decoded.committedTranslation)
+        XCTAssertEqual(decoded.translation, secondTranslation?.translation)
+
+        await session.finish()
+        while await events.next() != nil {}
+    }
+
+    func testStreamingTranslationPartialsDoNotDuplicateACommittedPrefix() async throws {
+        let firstSource = "父が時計を買ってくれましたが、"
+        let secondSource = "父が時計を買ってくれましたが、私は"
+        let thirdSource = "父が時計を買ってくれましたが、私は急い"
+        let thirdTranslation = "My father bought me a watch, but I was"
+        let translator = ScriptedStreamingTranslator(results: [
+            firstSource: ([], "My father bought me a watch, but"),
+            secondSource: ([], "My father bought me a watch, but I"),
+            thirdSource: (["My", "My father"], thirdTranslation),
+        ])
+        let recognizer = SequenceRecognizer(
+            drafts: [firstSource, secondSource, thirdSource],
+            finalText: thirdSource
+        )
+        let session = CaptionSession(
+            recognizer: recognizer,
+            translator: translator,
+            translationSettings: immediateTranslationSettings()
+        )
+        var events = session.events.makeAsyncIterator()
+
+        await session.append(audio(0.6))
+        _ = caption(await events.next())
+        _ = caption(await events.next())
+        await session.append(audio(0.6))
+        _ = caption(await events.next())
+        let committedCaption = caption(await events.next())
+        let committed = try XCTUnwrap(committedCaption?.committedTranslation)
+
+        await session.append(audio(0.6))
+        _ = caption(await events.next())
+        let completed = caption(await events.next())
+        XCTAssertEqual(completed?.stage, .draft)
+        XCTAssertEqual(completed?.source, thirdSource)
+        XCTAssertEqual(completed?.translation, thirdTranslation)
+        XCTAssertEqual(completed?.committedTranslation, committed)
+        XCTAssertTrue(completed?.translation?.hasPrefix(committed) == true)
+
+        await session.finish()
+        while await events.next() != nil {}
+    }
+
+    func testStreamingRecognitionPartialsDoNotDuplicateACommittedSourcePrefix() async throws {
+        let fullDraft = "My father bought me a watch, but I was"
+        let recognizer = ScriptedStreamingRecognizer(
+            drafts: [
+                ([], "My father bought me a watch, but"),
+                ([], "My father bought me a watch, but I"),
+                (["My", "My father"], fullDraft),
+            ],
+            finalText: fullDraft
+        )
+        let session = CaptionSession(recognizer: recognizer, translator: nil)
+        var events = session.events.makeAsyncIterator()
+
+        await session.append(audio(0.6))
+        _ = caption(await events.next())
+        await session.append(audio(0.6))
+        let committedCaption = caption(await events.next())
+        let committed = try XCTUnwrap(committedCaption?.committedSource)
+
+        await session.append(audio(0.6))
+        let completed = caption(await events.next())
+        XCTAssertEqual(completed?.stage, .draft)
+        XCTAssertEqual(completed?.source, fullDraft)
+        XCTAssertTrue(completed?.committedSource?.hasPrefix(committed) == true)
+        XCTAssertTrue(completed?.source.hasPrefix(committed) == true)
+
+        await session.finish()
+        while await events.next() != nil {}
+    }
+
+    func testLateDraftTranslationCannotRepublishSourceOutsideCommittedPrefix() async throws {
+        let firstSource = "alpha start"
+        let secondSource = "beta stable prefix,"
+        let thirdSource = "beta stable prefix, plus"
+        let finalSource = "Corrected final."
+        let recognizer = SequenceRecognizer(
+            drafts: [firstSource, secondSource, thirdSource],
+            finalText: finalSource
+        )
+        let translator = GatedDraftTranslator()
+        let session = CaptionSession(
+            recognizer: recognizer,
+            translator: translator,
+            translationSettings: immediateTranslationSettings()
+        )
+        var events = session.events.makeAsyncIterator()
+
+        await session.append(audio(0.6))
+        let first = caption(await events.next())
+        XCTAssertEqual(first?.source, firstSource)
+        await translator.waitUntilStarted(firstSource)
+
+        await session.append(audio(0.6))
+        _ = caption(await events.next())
+        await session.append(audio(0.6))
+        let committedDraft = caption(await events.next())
+        let committed = try XCTUnwrap(committedDraft?.committedSource)
+        XCTAssertEqual(committed, secondSource)
+
+        await translator.release(firstSource, translation: "late translation")
+        let lateTranslation = caption(await events.next())
+        XCTAssertEqual(lateTranslation?.stage, .draft)
+        XCTAssertTrue(lateTranslation?.source.hasPrefix(committed) == true)
+        XCTAssertNotEqual(lateTranslation?.source, firstSource)
+        XCTAssertEqual(lateTranslation?.committedSource, committed)
+
+        await translator.release(thirdSource, translation: "latest translation")
+        await session.finish()
+        await translator.release(finalSource, translation: "final translation")
+        while await events.next() != nil {}
+    }
+
+    func testReusedFinalRecognitionUsesRawDraftRatherThanEnforcedMerge() async throws {
+        let divergentDraft = "My father bought me the watch, but I"
+        let recognizer = ReusableSequenceRecognizer(drafts: [
+            "My father bought me a watch, but",
+            "My father bought me a watch, but I",
+            divergentDraft,
+        ])
+        let session = CaptionSession(recognizer: recognizer, translator: nil)
+        var events = session.events.makeAsyncIterator()
+
+        await session.append(audio(0.6))
+        _ = caption(await events.next())
+        await session.append(audio(0.6))
+        let committedCaption = caption(await events.next())
+        let committed = try XCTUnwrap(committedCaption?.committedSource)
+        await session.append(audio(0.6))
+        let enforcedDraft = caption(await events.next())
+        XCTAssertTrue(enforcedDraft?.source.hasPrefix(committed) == true)
+        XCTAssertNotEqual(enforcedDraft?.source, divergentDraft)
+
+        await session.finish()
+        let final = caption(await events.next())
+        XCTAssertEqual(final?.stage, .final)
+        XCTAssertEqual(final?.source, divergentDraft)
+        XCTAssertEqual(final?.committedSource, committed)
+        let end = await events.next()
+        XCTAssertNil(end)
+    }
+
+    func testDraftTranslationCompletingAfterCloseIsNotReusedForFinal() async throws {
+        let source = "Stable draft."
+        let recognizer = SequenceRecognizer(drafts: [source], finalText: source)
+        let translator = FirstCallGatedTranslator()
+        let session = CaptionSession(
+            recognizer: recognizer,
+            translator: translator,
+            translationSettings: immediateTranslationSettings()
+        )
+        var events = session.events.makeAsyncIterator()
+
+        await session.append(audio(0.6))
+        let draft = caption(await events.next())
+        XCTAssertEqual(draft?.stage, .draft)
+        await translator.waitUntilFirstStarted()
+        await session.append(audio(0.6, amplitude: 0))
+        let finalSource = caption(await events.next())
+        XCTAssertEqual(finalSource?.stage, .final)
+        XCTAssertEqual(finalSource?.translation, nil)
+
+        await translator.releaseFirst()
+        let finalTranslation = caption(await events.next())
+        XCTAssertEqual(finalTranslation?.stage, .final)
+        XCTAssertEqual(finalTranslation?.translation, "final translation")
+        let callCount = await translator.callCount
+        XCTAssertEqual(callCount, 2)
+
+        await session.finish()
+        let end = await events.next()
+        XCTAssertNil(end)
+    }
+
+    func testAgreementStateDoesNotUsePreviousBlockAsEvidence() async {
+        let session = CaptionSession(recognizer: RepeatedBlockDraftRecognizer(), translator: nil)
+        var events = session.events.makeAsyncIterator()
+
+        await session.append(audio(0.6))
+        _ = caption(await events.next())
+        await session.append(audio(0.6))
+        let committedFirstBlockDraft = caption(await events.next())
+        await session.append(audio(0.8, amplitude: 0))
+        await session.append(audio(0.6))
+
+        var secondBlockDraft: Caption?
+        while secondBlockDraft == nil {
+            guard let next = caption(await events.next()) else { return }
+            if next.block == 2, next.stage == .draft {
+                secondBlockDraft = next
+            }
+        }
+        XCTAssertNotNil(committedFirstBlockDraft?.committedSource)
+        XCTAssertNil(secondBlockDraft?.committedSource)
+
+        await session.finish()
+        while await events.next() != nil {}
+    }
+
+    func testForcedContinuationDoesNotUsePreviousBlockAsAgreementEvidence() async {
+        let session = CaptionSession(
+            recognizer: RepeatedBlockDraftRecognizer(),
+            translator: nil,
+            previewForcedContinuations: true
+        )
+        var events = session.events.makeAsyncIterator()
+
+        await session.append(audio(0.6))
+        _ = caption(await events.next())
+        await session.append(audio(0.6))
+        let committedFirstBlockDraft = caption(await events.next())
+        XCTAssertNotNil(committedFirstBlockDraft?.committedSource)
+
+        await session.append(audio(7.8))
+        var continuationDraft: Caption?
+        while continuationDraft == nil {
+            guard let next = caption(await events.next()) else { return }
+            if next.block == 2, next.stage == .draft {
+                continuationDraft = next
+            }
+        }
+        XCTAssertNil(continuationDraft?.committedSource)
+
+        await session.finish()
+        while await events.next() != nil {}
+    }
+
+    func testDraftRecognitionCompletingAfterCloseDoesNotCommitHiddenPrefix() async {
+        let recognizer = SecondDraftGatedRecognizer()
+        let session = CaptionSession(recognizer: recognizer, translator: nil)
+        var events = session.events.makeAsyncIterator()
+
+        await session.append(audio(0.6))
+        let first = caption(await events.next())
+        XCTAssertEqual(first?.stage, .draft)
+        XCTAssertNil(first?.committedSource)
+
+        await session.append(audio(0.6))
+        await recognizer.waitUntilSecondDraft()
+        await session.append(audio(0.6, amplitude: 0))
+        await recognizer.releaseSecondDraft()
+
+        let final = caption(await events.next())
+        XCTAssertEqual(final?.stage, .final)
+        XCTAssertEqual(final?.source, "Corrected final.")
+        XCTAssertNil(final?.committedSource)
+
+        await session.finish()
+        let end = await events.next()
+        XCTAssertNil(end)
+    }
+
     private func caption(_ event: CaptionEvent?) -> Caption? {
         guard case let .caption(value) = event else {
             XCTFail("Expected a caption, received \(String(describing: event))")
@@ -1521,6 +1939,38 @@ private actor ResettableBilingualRecognizer: LanguageDetectingSpeechRecognizer, 
     }
 }
 
+private actor SecondDraftGatedRecognizer: SpeechRecognizer {
+    private var draftCount = 0
+    private var secondStarted = false
+    private var secondStartWaiter: CheckedContinuation<Void, Never>?
+    private var secondReleased = false
+    private var secondReleaseWaiter: CheckedContinuation<Void, Never>?
+
+    func recognize(_ window: AudioWindow) async throws -> String {
+        guard window.stage == .draft else { return "Corrected final." }
+        draftCount += 1
+        if draftCount == 1 { return "Stable committed draft," }
+        secondStarted = true
+        secondStartWaiter?.resume()
+        secondStartWaiter = nil
+        if !secondReleased {
+            await withCheckedContinuation { secondReleaseWaiter = $0 }
+        }
+        return "Stable committed draft,"
+    }
+
+    func waitUntilSecondDraft() async {
+        if secondStarted { return }
+        await withCheckedContinuation { secondStartWaiter = $0 }
+    }
+
+    func releaseSecondDraft() {
+        secondReleased = true
+        secondReleaseWaiter?.resume()
+        secondReleaseWaiter = nil
+    }
+}
+
 private actor ScriptedRecognizer: SpeechRecognizer {
     private(set) var submitted: [CaptionStage] = []
 
@@ -1557,12 +2007,50 @@ private actor NaturalOverlapRecognizer: SpeechRecognizer {
     }
 }
 
+private actor ReusableSequenceRecognizer: DraftRecognitionReusable {
+    private var drafts: [String]
+
+    init(drafts: [String]) {
+        self.drafts = drafts
+    }
+
+    func recognize(_ window: AudioWindow) async throws -> String {
+        drafts.isEmpty ? "unused final" : drafts.removeFirst()
+    }
+}
+
 private actor StageIndependentRecognizer: DraftRecognitionReusable {
     private(set) var submitted: [CaptionStage] = []
 
     func recognize(_ window: AudioWindow) async throws -> String {
         submitted.append(window.stage)
         return "This is the recognition."
+    }
+}
+
+private actor ScriptedStreamingRecognizer: StreamingSpeechRecognizer {
+    private var drafts: [([String], String)]
+    private let finalText: String
+
+    init(drafts: [([String], String)], finalText: String) {
+        self.drafts = drafts
+        self.finalText = finalText
+    }
+
+    func recognize(_ window: AudioWindow) async throws -> String {
+        finalText
+    }
+
+    func recognizeStreaming(
+        _ window: AudioWindow,
+        onPartial: @escaping @Sendable (String) async -> Void
+    ) async throws -> String {
+        guard window.stage == .draft, !drafts.isEmpty else { return finalText }
+        let result = drafts.removeFirst()
+        for partial in result.0 {
+            await onPartial(partial)
+        }
+        return result.1
     }
 }
 
@@ -1730,6 +2218,37 @@ private actor DelayedTranslator: CaptionTranslator {
     }
 }
 
+private actor FirstCallGatedTranslator: CaptionTranslator {
+    private(set) var callCount = 0
+    private var firstStarted = false
+    private var firstStartWaiter: CheckedContinuation<Void, Never>?
+    private var firstReleased = false
+    private var firstReleaseWaiter: CheckedContinuation<Void, Never>?
+
+    func translate(_ text: String, context: String) async throws -> String {
+        callCount += 1
+        guard callCount == 1 else { return "final translation" }
+        firstStarted = true
+        firstStartWaiter?.resume()
+        firstStartWaiter = nil
+        if !firstReleased {
+            await withCheckedContinuation { firstReleaseWaiter = $0 }
+        }
+        return "stale draft translation"
+    }
+
+    func waitUntilFirstStarted() async {
+        if firstStarted { return }
+        await withCheckedContinuation { firstStartWaiter = $0 }
+    }
+
+    func releaseFirst() {
+        firstReleased = true
+        firstReleaseWaiter?.resume()
+        firstReleaseWaiter = nil
+    }
+}
+
 private actor GatedDraftTranslator: CaptionTranslator {
     private var started: Set<String> = []
     private var startWaiters: [String: CheckedContinuation<Void, Never>] = [:]
@@ -1834,6 +2353,24 @@ private actor CancellationAwareTranslator: CooperativelyCancellableCaptionTransl
     }
 }
 
+private struct RepeatedBlockDraftRecognizer: SpeechRecognizer {
+    func recognize(_ window: AudioWindow) async throws -> String {
+        window.stage == .draft ? "Repeated stable draft," : "Final block \(window.block)."
+    }
+}
+
+private actor DictionaryTranslator: CaptionTranslator {
+    private let translations: [String: String]
+
+    init(translations: [String: String]) {
+        self.translations = translations
+    }
+
+    func translate(_ text: String, context: String) async throws -> String {
+        translations[text] ?? "unexpected: \(text)"
+    }
+}
+
 private actor ImmediateTranslator: CaptionTranslator {
     struct Call: Sendable {
         let source: String
@@ -1845,6 +2382,30 @@ private actor ImmediateTranslator: CaptionTranslator {
     func translate(_ text: String, context: String) async throws -> String {
         calls.append(Call(source: text, context: context))
         return "訳: \(text)"
+    }
+}
+
+private actor ScriptedStreamingTranslator: StreamingCaptionTranslator {
+    private let results: [String: ([String], String)]
+
+    init(results: [String: ([String], String)]) {
+        self.results = results
+    }
+
+    func translate(_ text: String, context: String) async throws -> String {
+        results[text]?.1 ?? "unexpected: \(text)"
+    }
+
+    func translateStreaming(
+        _ text: String,
+        context: String,
+        onPartial: @escaping @Sendable (String) async -> Void
+    ) async throws -> String {
+        let result = results[text] ?? ([], "unexpected: \(text)")
+        for partial in result.0 {
+            await onPartial(partial)
+        }
+        return result.1
     }
 }
 

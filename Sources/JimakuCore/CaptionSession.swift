@@ -242,15 +242,22 @@ public struct Caption: Codable, Sendable, Equatable {
     public let source: String
     public let sourceLanguage: CaptionLanguage?
     public var translation: String?
+    /// Stable draft prefix committed by exact LocalAgreement. Finals keep this
+    /// value even when their corrected source no longer starts with it.
+    public let committedSource: String?
+    /// Stable draft translation prefix committed before final correction.
+    public let committedTranslation: String?
     public private(set) var translationComplete = false
 
     private enum CodingKeys: String, CodingKey {
         case block, revision, stage, start, end, source, sourceLanguage, translation
+        case committedSource, committedTranslation
     }
 
     fileprivate init(
         window: AudioWindow, revision: Int, source: String,
-        sourceLanguage: CaptionLanguage? = nil, endSample: Int? = nil
+        sourceLanguage: CaptionLanguage? = nil, endSample: Int? = nil,
+        committedSource: String? = nil, committedTranslation: String? = nil
     ) {
         let rate = Double(AudioWindows.sampleRate)
         self.block = window.block
@@ -260,6 +267,8 @@ public struct Caption: Codable, Sendable, Equatable {
         self.end = Double(endSample ?? window.span.upperBound) / rate
         self.source = source
         self.sourceLanguage = sourceLanguage
+        self.committedSource = committedSource
+        self.committedTranslation = committedTranslation
     }
 
     fileprivate init(
@@ -271,6 +280,8 @@ public struct Caption: Codable, Sendable, Equatable {
         source: String,
         sourceLanguage: CaptionLanguage?,
         translation: String?,
+        committedSource: String?,
+        committedTranslation: String?,
         translationComplete: Bool
     ) {
         self.block = block
@@ -281,19 +292,30 @@ public struct Caption: Codable, Sendable, Equatable {
         self.source = source
         self.sourceLanguage = sourceLanguage
         self.translation = translation
+        self.committedSource = committedSource
+        self.committedTranslation = committedTranslation
         self.translationComplete = translationComplete
     }
 
-    fileprivate func updating(revision: Int? = nil, translation: String?, complete: Bool = false) -> Caption {
+    fileprivate func updating(
+        revision: Int? = nil,
+        source: String? = nil,
+        translation: String?,
+        complete: Bool = false,
+        committedSource: String?,
+        committedTranslation: String?
+    ) -> Caption {
         Caption(
             block: block,
             revision: revision ?? self.revision,
             stage: stage,
             start: start,
             end: end,
-            source: source,
+            source: source ?? self.source,
             sourceLanguage: sourceLanguage,
             translation: translation,
+            committedSource: committedSource,
+            committedTranslation: committedTranslation,
             translationComplete: complete
         )
     }
@@ -314,6 +336,7 @@ public actor CaptionSession {
         var caption: Caption
         let context: String
         let translator: any CaptionTranslator
+        var rawTranslation: String?
     }
 
     private struct TranslationContext {
@@ -406,6 +429,7 @@ public actor CaptionSession {
     private var lastFinalBoundary: FinalBoundaryLink?
     private var nextBlockStart: (block: Int, sample: Int)?
     private var lastTranslation: Translation?
+    private var draftAgreement = DraftBlockAgreement()
     private var lockedSourceLanguage: CaptionLanguage?
     private var lastSpeechEnd: Double?
     private var asrContext = ""
@@ -640,12 +664,23 @@ public actor CaptionSession {
         return start - lastSpeechEnd >= Self.languageRedetectionGap
     }
 
+    private func commitments(for block: Int) -> (source: String?, translation: String?) {
+        guard draftAgreement.block == block else { return (nil, nil) }
+        return (draftAgreement.committedSource, draftAgreement.committedTranslation)
+    }
+
+    private func enforcingCommittedSource(in caption: Caption, commitment: String?) -> String {
+        guard caption.stage == .draft, let commitment else { return caption.source }
+        return DraftPrefixAgreement.enforcing(committed: commitment, hypothesis: caption.source)
+    }
+
     private func recognizedPartial(_ job: AudioWindow, id: Int, text: String) {
         guard !failed, id == activeRecognitionID, job.stage == .draft, job.block > closedThrough else {
             return
         }
-        let partial = CaptionTextFilter.clean(text)
-        guard !partial.isEmpty, partial != activeRecognitionLastPartial else { return }
+        let cleaned = CaptionTextFilter.clean(text)
+        guard let partial = draftAgreement.enforceSourcePartial(block: job.block, hypothesis: cleaned),
+              !partial.isEmpty, partial != activeRecognitionLastPartial else { return }
         if lastDraftSourceBlock == job.block,
            partial.count < lastDraftSourceText.count,
            lastDraftSourceText.lowercased().hasPrefix(partial.lowercased()) {
@@ -657,7 +692,11 @@ public actor CaptionSession {
         lastDraftSourceText = partial
         revision += 1
         latestDraftRevision = revision
-        let caption = Caption(window: job, revision: revision, source: partial)
+        let commitment = commitments(for: job.block)
+        let caption = Caption(
+            window: job, revision: revision, source: partial,
+            committedSource: commitment.source, committedTranslation: commitment.translation
+        )
         eventSink.yield(.caption(caption))
     }
 
@@ -697,7 +736,11 @@ public actor CaptionSession {
         let jobEnd = Double(endSample) / Double(AudioWindows.sampleRate)
         lastSpeechEnd = max(lastSpeechEnd ?? jobEnd, jobEnd)
 
+        let recognizedSource = source
         if job.stage == .draft {
+            if job.block > closedThrough {
+                source = draftAgreement.observeSource(block: job.block, hypothesis: source)
+            }
             windows.updateDraftEndpoint(block: job.block, source: source, audioEnd: job.span.upperBound)
         } else {
             source = reconcileForcedBoundaryOverlap(
@@ -711,11 +754,17 @@ public actor CaptionSession {
                 language: effectiveLanguage
             )
         }
-        lastRecognition = RecognitionCache(window: job, text: source, language: effectiveLanguage)
+        lastRecognition = RecognitionCache(
+            window: job,
+            text: job.stage == .draft ? recognizedSource : source,
+            language: effectiveLanguage
+        )
         if job.stage == .final || (job.block > closedThrough && !source.isEmpty) {
             revision += 1
+            let commitment = commitments(for: job.block)
             let caption = Caption(
-                window: job, revision: revision, source: source, sourceLanguage: effectiveLanguage, endSample: endSample
+                window: job, revision: revision, source: source, sourceLanguage: effectiveLanguage,
+                endSample: endSample, committedSource: commitment.source, committedTranslation: commitment.translation
             )
             if job.stage == .draft {
                 latestDraftRevision = revision
@@ -891,7 +940,7 @@ public actor CaptionSession {
 
         if let cached = lastTranslation, cached.caption.source == request.caption.source,
            cached.caption.sourceLanguage == request.caption.sourceLanguage,
-           cached.context == request.context, let translation = cached.caption.translation {
+           cached.context == request.context, let translation = cached.rawTranslation {
             translated(request, id: translationID, text: translation, elapsedSeconds: nil)
             return
         }
@@ -947,10 +996,16 @@ public actor CaptionSession {
             return
         }
         let caption = request.caption
+        var presented = partial
         if caption.stage == .draft {
             guard canDeliverDraftTranslation(caption) else { return }
+            guard let enforced = draftAgreement.enforceTranslationPartial(
+                block: caption.block,
+                hypothesis: partial
+            ) else { return }
+            presented = enforced
         }
-        activeTranslationLastPartial = partial
+        activeTranslationLastPartial = presented
         activeTranslationEmittedPartial = true
         lastTranslationPartialEmittedAt = now
         revision += 1
@@ -959,7 +1014,16 @@ public actor CaptionSession {
             lastDraftTranslationBlock = caption.block
             lastDraftTranslationSourceRevision = caption.revision
         }
-        eventSink.yield(.caption(caption.updating(revision: revision, translation: partial)))
+        let commitment = caption.stage == .final
+            ? (source: caption.committedSource, translation: caption.committedTranslation)
+            : commitments(for: caption.block)
+        eventSink.yield(.caption(caption.updating(
+            revision: revision,
+            source: enforcingCommittedSource(in: caption, commitment: commitment.source),
+            translation: presented,
+            committedSource: commitment.source,
+            committedTranslation: commitment.translation
+        )))
     }
 
     private func translated(_ request: Translation, id: Int, text: String, elapsedSeconds: Double?) {
@@ -984,24 +1048,66 @@ public actor CaptionSession {
             ))
         }
 
+        var presented = text
+        var deliverDraft = false
+        if request.caption.stage == .draft {
+            deliverDraft = canDeliverDraftTranslation(request.caption)
+            if deliverDraft {
+                // This captioner only translates between English and Japanese, so
+                // every draft translation uses the stricter reordering-safe rule.
+                presented = draftAgreement.observeTranslation(
+                    block: request.caption.block,
+                    hypothesis: text,
+                    requiresPhraseBoundary: true
+                )
+            }
+        }
         var response = request
-        response.caption.translation = text
-        lastTranslation = response
+        response.rawTranslation = text
+        response.caption.translation = presented
+        if response.caption.stage == .final || deliverDraft {
+            lastTranslation = response
+        }
         let caption = response.caption
+        let commitment = caption.stage == .final
+            ? (source: caption.committedSource, translation: caption.committedTranslation)
+            : commitments(for: caption.block)
         if caption.stage == .final {
             if hadPartial {
                 revision += 1
-                eventSink.yield(.caption(caption.updating(revision: revision, translation: text, complete: true)))
+                eventSink.yield(.caption(caption.updating(
+                    revision: revision,
+                    translation: presented,
+                    complete: true,
+                    committedSource: commitment.source,
+                    committedTranslation: commitment.translation
+                )))
             } else {
-                eventSink.yield(.caption(caption.updating(translation: text, complete: true)))
+                eventSink.yield(.caption(caption.updating(
+                    translation: presented,
+                    complete: true,
+                    committedSource: commitment.source,
+                    committedTranslation: commitment.translation
+                )))
             }
-        } else if canDeliverDraftTranslation(caption) {
+        } else if deliverDraft {
             if caption.revision < (latestDraftRevision ?? 0) {
                 revision += 1
                 latestDraftRevision = revision
-                eventSink.yield(.caption(caption.updating(revision: revision, translation: text)))
+                eventSink.yield(.caption(caption.updating(
+                    revision: revision,
+                    source: enforcingCommittedSource(in: caption, commitment: commitment.source),
+                    translation: presented,
+                    committedSource: commitment.source,
+                    committedTranslation: commitment.translation
+                )))
             } else {
-                eventSink.yield(.caption(caption))
+                eventSink.yield(.caption(caption.updating(
+                    source: enforcingCommittedSource(in: caption, commitment: commitment.source),
+                    translation: presented,
+                    committedSource: commitment.source,
+                    committedTranslation: commitment.translation
+                )))
             }
             lastDraftTranslationBlock = caption.block
             lastDraftTranslationSourceRevision = caption.revision
