@@ -602,6 +602,7 @@ public actor CaptionSession {
             return
         }
         activeRecognitionLastPartial = partial
+        windows.updateDraftEndpoint(block: job.block, source: partial, audioEnd: job.span.upperBound)
         lastDraftSourceBlock = job.block
         lastDraftSourceText = partial
         revision += 1
@@ -646,6 +647,9 @@ public actor CaptionSession {
         let jobEnd = Double(endSample) / Double(AudioWindows.sampleRate)
         lastSpeechEnd = max(lastSpeechEnd ?? jobEnd, jobEnd)
 
+        if job.stage == .draft {
+            windows.updateDraftEndpoint(block: job.block, source: source, audioEnd: job.span.upperBound)
+        }
         lastRecognition = RecognitionCache(window: job, text: source, language: effectiveLanguage)
         if job.stage == .final || (job.block > closedThrough && !source.isEmpty) {
             revision += 1

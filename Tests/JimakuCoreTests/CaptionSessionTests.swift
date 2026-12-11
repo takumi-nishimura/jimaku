@@ -77,6 +77,57 @@ final class CaptionSessionTests: XCTestCase {
         ])
     }
 
+    func testClosingSilenceIsMeasuredFromRawSpeechEndWithoutHangoverPadding() {
+        var windows = AudioWindows()
+        XCTAssertTrue(windows.append(audio(1.0) + audio(0.48, amplitude: 0)).filter { $0.stage == .final }.isEmpty)
+        let events = windows.append(audio(0.02, amplitude: 0))
+        XCTAssertEqual(events.filter { $0.stage == .final }.count, 1)
+    }
+
+    func testNaturalPauseShorterThanDefaultSilenceBudgetDoesNotSplitSpeech() {
+        var windows = AudioWindows()
+        let events = windows.append(audio(0.6) + audio(0.3, amplitude: 0) + audio(0.6))
+        XCTAssertTrue(events.filter { $0.stage == .final }.isEmpty)
+        let finals = windows.finish().filter { $0.stage == .final }
+        XCTAssertEqual(finals.count, 1)
+    }
+
+    func testTerminalPunctuationDraftClosesAfterShortSilence() {
+        var windows = AudioWindows()
+        XCTAssertFalse(windows.append(audio(0.6)).isEmpty)
+        windows.updateDraftEndpoint(block: 1, source: "これで終わりです。", audioEnd: 9_600)
+        XCTAssertTrue(windows.append(audio(0.22, amplitude: 0)).filter { $0.stage == .final }.isEmpty)
+        let events = windows.append(audio(0.02, amplitude: 0))
+        XCTAssertEqual(events.filter { $0.stage == .final }.count, 1)
+    }
+
+    func testNonTerminalAndStaleDraftPunctuationDoNotShortenClosing() {
+        var windows = AudioWindows()
+        XCTAssertFalse(windows.append(audio(0.6)).isEmpty)
+        windows.updateDraftEndpoint(block: 1, source: "まだ続きます", audioEnd: 9_600)
+        XCTAssertTrue(windows.append(audio(0.24, amplitude: 0)).filter { $0.stage == .final }.isEmpty)
+
+        var stale = AudioWindows()
+        XCTAssertFalse(stale.append(audio(0.6) + audio(0.5, amplitude: 0) + audio(0.6)).isEmpty)
+        stale.updateDraftEndpoint(block: 1, source: "前の文です。", audioEnd: 9_600)
+        XCTAssertTrue(stale.append(audio(0.24, amplitude: 0)).filter { $0.stage == .final }.isEmpty)
+    }
+
+    func testOutdatedOrReplacedDraftPunctuationDoesNotShortenClosing() {
+        var outdated = AudioWindows()
+        XCTAssertFalse(outdated.append(audio(0.6)).isEmpty)
+        outdated.updateDraftEndpoint(block: 1, source: "一区切りです。", audioEnd: 9_600)
+        XCTAssertFalse(outdated.append(audio(0.7)).isEmpty)
+        XCTAssertTrue(outdated.append(audio(0.24, amplitude: 0)).filter { $0.stage == .final }.isEmpty)
+
+        var replaced = AudioWindows()
+        XCTAssertFalse(replaced.append(audio(0.6)).isEmpty)
+        replaced.updateDraftEndpoint(block: 1, source: "一区切りです。", audioEnd: 9_600)
+        XCTAssertFalse(replaced.append(audio(0.6)).isEmpty)
+        replaced.updateDraftEndpoint(block: 1, source: "しかし話は続き", audioEnd: 19_200)
+        XCTAssertTrue(replaced.append(audio(0.24, amplitude: 0)).filter { $0.stage == .final }.isEmpty)
+    }
+
     func testForcedBoundaryUsesNearbyLowEnergyPause() {
         var windows = AudioWindows()
         let pauseStart = Int(7.2 * Double(AudioWindows.sampleRate))
@@ -214,6 +265,28 @@ final class CaptionSessionTests: XCTestCase {
         XCTAssertEqual(submitted, [.final])
     }
 
+    func testCaptionSessionUsesTerminalDraftPunctuationToCloseAfterShortSilence() async {
+        let recognizer = PunctuationEndpointRecognizer()
+        let session = CaptionSession(recognizer: recognizer, translator: nil)
+        var events = session.events.makeAsyncIterator()
+
+        await session.append(audio(0.6))
+        let draft = caption(await events.next())
+        XCTAssertEqual(draft?.stage, .draft)
+        XCTAssertEqual(draft?.source, "これで終わりです。")
+
+        await session.append(audio(0.24, amplitude: 0))
+        for _ in 0..<20 {
+            if await recognizer.submitted.contains(.final) { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        let submitted = await recognizer.submitted
+        XCTAssertEqual(submitted, [.draft, .final])
+
+        await session.finish()
+        while await events.next() != nil {}
+    }
+
     func testForcedCompletionTrimsImmediateDraftAndFinalWithOrWithoutTranslation() async {
         for translate in [false, true] {
             let recognizer = BoundaryCompletionRecognizer()
@@ -249,7 +322,7 @@ final class CaptionSessionTests: XCTestCase {
             XCTAssertEqual(sources.map(\.stage), [.final, .draft, .final])
             XCTAssertEqual(sources.map(\.source), ["That is a good thing,", "and we agree.", "and we agree."])
             XCTAssertEqual(sources.map(\.start), [0, 8.1, 8.1])
-            XCTAssertEqual(sources.map(\.end), [8.1, 9, 9.83])
+            XCTAssertEqual(sources.map(\.end), [8.1, 9, 9.64])
             XCTAssertEqual(sources.map(\.sourceLanguage), [nil, nil, nil])
             let continuationWindows = await recognizer.windows.filter { $0.block == 2 }
             XCTAssertEqual(continuationWindows.map(\.audioStart), [115_200, 115_200])
@@ -313,13 +386,13 @@ final class CaptionSessionTests: XCTestCase {
 
     func testSoftPauseClosesAfterSoftMaximumButNotEarly() {
         var windows = AudioWindows()
-        // Short 1.5s speech + 0.30s silence (accounting for 4 hangover frames = 0.08s -> 0.22s silence):
-        // must NOT close early.
+        // Short 1.5s speech + 0.30s silence: before the soft-maximum path the
+        // explicit 0.50s closing budget must not close early.
         let early = windows.append(audio(1.5) + audio(0.30, amplitude: 0) + audio(2.2))
         XCTAssertTrue(early.filter { $0.stage == .final }.isEmpty)
 
-        // Now total elapsed >= 3.5s (4.0s). A 0.36s silence (0.08s hangover + 0.28s > 0.26s softClosingSilence)
-        // MUST close cleanly at the clause boundary!
+        // Now total elapsed >= 3.5s (4.0s). A 0.36s silence exceeds the explicit
+        // 0.26s soft closing budget and must close cleanly at the clause boundary.
         let closed = windows.append(audio(0.36, amplitude: 0))
         let finals = closed.filter { $0.stage == .final }
         XCTAssertEqual(finals.count, 1)
@@ -1253,6 +1326,15 @@ private actor ScriptedRecognizer: SpeechRecognizer {
     func recognize(_ window: AudioWindow) async throws -> String {
         submitted.append(window.stage)
         return window.stage == .draft ? "This is the draft." : "This is the corrected text."
+    }
+}
+
+private actor PunctuationEndpointRecognizer: SpeechRecognizer {
+    private(set) var submitted: [CaptionStage] = []
+
+    func recognize(_ window: AudioWindow) async throws -> String {
+        submitted.append(window.stage)
+        return window.stage == .draft ? "これで終わりです。" : "確定しました。"
     }
 }
 

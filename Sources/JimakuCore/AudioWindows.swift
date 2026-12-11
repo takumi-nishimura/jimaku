@@ -48,6 +48,8 @@ public struct AudioWindows {
     private static let forcedBoundarySearchNearestTail = 9_600
     private static let forcedBoundarySearchFarthestTail = 40_000
     private static let forcedBoundaryMinimumPause = 1_600
+    private static let terminalPunctuationClosingSilence = 3_840
+    private static let terminalPunctuationMaximumDraftLag = 9_600
 
     private static let minimumThreshold: Float = 0.000025
     private static let noiseFloorMultiplier: Float = 4.0
@@ -55,13 +57,17 @@ public struct AudioWindows {
     private static let noiseFloorFallRate: Float = 0.15
     private static let noiseFloorUnvoicedRiseRate: Float = 0.05
     private static let noiseFloorVoicedRiseRate: Float = 0.015
-    private static let hangoverFrames = 4
 
     private struct FrameObservation {
         let start: Int
         let end: Int
         let energy: Float
         let rawVoiced: Bool
+    }
+
+    private struct DraftEndpoint {
+        let audioEnd: Int
+        let endsWithTerminalPunctuation: Bool
     }
 
     private struct Block {
@@ -74,6 +80,7 @@ public struct AudioWindows {
         var speechSamples: Int
         var newSpeech: Int
         var frames: [FrameObservation] = []
+        var draftEndpoint: DraftEndpoint?
     }
 
     private var position = 0
@@ -82,7 +89,6 @@ public struct AudioWindows {
     private var preRoll: [Float] = []
     private var remainder: [Float] = []
     private var noiseFloor: Float = 0
-    private var hangover = 0
     private let enableDrafts: Bool
     private let previewForcedContinuations: Bool
 
@@ -101,6 +107,14 @@ public struct AudioWindows {
         }
         remainder.removeFirst(complete)
         return events
+    }
+
+    mutating func updateDraftEndpoint(block id: Int, source: String, audioEnd: Int) {
+        guard block?.id == id else { return }
+        block?.draftEndpoint = DraftEndpoint(
+            audioEnd: audioEnd,
+            endsWithTerminalPunctuation: Self.endsWithTerminalPunctuation(source)
+        )
     }
 
     public mutating func finish() -> [AudioWindow] {
@@ -123,20 +137,10 @@ public struct AudioWindows {
         let energy = frame.reduce(Float(0)) { $0 + $1 * $1 } / Float(frame.count)
         let threshold = max(Self.minimumThreshold, noiseFloor * Self.noiseFloorMultiplier)
         let rawVoiced = energy >= threshold
-        let voiced: Bool
-        if rawVoiced {
-            hangover = Self.hangoverFrames
-            voiced = true
-        } else if hangover > 0 {
-            hangover -= 1
-            voiced = true
-        } else {
-            voiced = false
-        }
         updateNoiseFloor(energy: energy, rawVoiced: rawVoiced)
 
         if block == nil {
-            guard voiced else {
+            guard rawVoiced else {
                 preRoll.append(contentsOf: frame)
                 preRoll = Array(preRoll.suffix(Self.leadingAudio))
                 return
@@ -151,7 +155,7 @@ public struct AudioWindows {
         }
         block?.samples.append(contentsOf: frame)
         block?.frames.append(FrameObservation(start: start, end: position, energy: energy, rawVoiced: rawVoiced))
-        if voiced {
+        if rawVoiced {
             block?.lastSpeechEnd = position
             block?.speechSamples += frame.count
             block?.newSpeech += frame.count
@@ -159,7 +163,7 @@ public struct AudioWindows {
 
         guard let active = block else { return }
         let elapsed = position - active.start
-        let silenceLimit = elapsed >= Self.softMaximumAudio ? Self.softClosingSilence : Self.closingSilence
+        let silenceLimit = closingSilenceLimit(for: active, elapsed: elapsed)
         if position - active.lastSpeechEnd >= silenceLimit {
             if let job = close(active) {
                 events.append(job)
@@ -195,6 +199,28 @@ public struct AudioWindows {
             block: block.id, stage: .draft, samples: samples,
             audioStart: audioStart, span: first..<position, retainsTail: false
         )
+    }
+
+    private func closingSilenceLimit(for active: Block, elapsed: Int) -> Int {
+        let standard = elapsed >= Self.softMaximumAudio ? Self.softClosingSilence : Self.closingSilence
+        guard let endpoint = active.draftEndpoint, endpoint.endsWithTerminalPunctuation else {
+            return standard
+        }
+        let draftLag = max(0, active.lastSpeechEnd - endpoint.audioEnd)
+        guard draftLag <= Self.terminalPunctuationMaximumDraftLag else {
+            return standard
+        }
+        return min(standard, Self.terminalPunctuationClosingSilence)
+    }
+
+    private static func endsWithTerminalPunctuation(_ source: String) -> Bool {
+        let terminal: Set<Character> = [".", "?", "!", "。", "？", "！"]
+        let closers: Set<Character> = [")", "]", "}", "”", "’", "」", "』", "）", "］", "｝", "»"]
+        let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        for character in trimmed.reversed() where !closers.contains(character) {
+            return terminal.contains(character)
+        }
+        return false
     }
 
     private static func pauseAwareForcedBoundary(in block: Block, fallback: Int, trigger: Int) -> Int {
