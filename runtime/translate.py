@@ -530,11 +530,9 @@ def main():
                     )
                     prompt = prepared.suffix_tokens
                     prompt_cache = prepared.prompt_cache
-                    cache_finalizer = (
-                        lambda status, prepared=prepared: prompt_cache_manager.finish(
-                            prepared, status
-                        )
-                    )
+
+                    def cache_finalizer(status, prepared=prepared):
+                        prompt_cache_manager.finish(prepared, status)
                 else:
                     prompt = tokenizer.apply_chat_template(
                         [{"role": "user", "content": source}],

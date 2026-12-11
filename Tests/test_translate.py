@@ -150,9 +150,7 @@ class FakeTokenizer:
         return tokens
 
     def decode(self, tokens):
-        return "".join(
-            chr(token) for token in tokens if 0 <= token <= 0x10FFFF
-        )
+        return "".join(chr(token) for token in tokens if 0 <= token <= 0x10FFFF)
 
     def apply_chat_template(
         self,
@@ -165,9 +163,7 @@ class FakeTokenizer:
     ):
         context = kwargs.get("context", "")
         extras = "".join(
-            f"|{name}:{kwargs[name]}"
-            for name in sorted(kwargs)
-            if name != "context"
+            f"|{name}:{kwargs[name]}" for name in sorted(kwargs) if name != "context"
         )
         return (
             f"{self.bos_token}|ctx:{context}|src:{source_lang}|dst:{target_lang}"
@@ -234,9 +230,7 @@ class PromptCacheTests(unittest.TestCase):
     def make_manager(self, layer_factory=FakeCacheLayer):
         return translate.PromptCacheManager(
             make_cache=lambda model: [layer_factory()],
-            can_trim_cache=lambda cache: all(
-                layer.is_trimmable() for layer in cache
-            ),
+            can_trim_cache=lambda cache: all(layer.is_trimmable() for layer in cache),
             trim_cache=lambda cache, count: cache[0].trim(count),
         )
 
@@ -292,9 +286,7 @@ class PromptCacheTests(unittest.TestCase):
         stream_generate = FakeStreamGenerate(self.tokenizer)
 
         self.run_cached(manager, "hello", stream_generate)
-        result, cancelled, prepared = self.run_cached(
-            manager, "hello", stream_generate
-        )
+        result, cancelled, prepared = self.run_cached(manager, "hello", stream_generate)
 
         self.assertFalse(cancelled)
         self.assertEqual(result, "T:hello")
@@ -374,9 +366,7 @@ class PromptCacheTests(unittest.TestCase):
         original_reply = translate.reply
         translate.reply = lambda **message: messages.append(message)
         try:
-            with patch.object(
-                translate.time, "monotonic", side_effect=[100.0, 100.01]
-            ):
+            with patch.object(translate.time, "monotonic", side_effect=[100.0, 100.01]):
                 result, cancelled, _ = self.run_cached(
                     manager,
                     "hello",
@@ -448,9 +438,7 @@ class PromptCacheTests(unittest.TestCase):
             manager.stats["processed_prompt_tokens"],
             len(first.tokens) + len(second.suffix_tokens),
         )
-        self.assertEqual(
-            manager.stats["reused_prompt_tokens"], second.reused_tokens
-        )
+        self.assertEqual(manager.stats["reused_prompt_tokens"], second.reused_tokens)
 
     def test_generation_error_discards_candidate_and_preserves_prior_cache(self):
         manager = self.make_manager()
@@ -476,9 +464,7 @@ class PromptCacheTests(unittest.TestCase):
         stream_generate = FakeStreamGenerate(self.tokenizer)
 
         self.run_cached(manager, "hello", stream_generate)
-        result, cancelled, prepared = self.run_cached(
-            manager, "hello", stream_generate
-        )
+        result, cancelled, prepared = self.run_cached(manager, "hello", stream_generate)
 
         self.assertFalse(cancelled)
         self.assertEqual(result, "T:hello")
