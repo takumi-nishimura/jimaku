@@ -348,6 +348,14 @@ public actor CaptionSession {
         let language: CaptionLanguage?
     }
 
+    private struct FinalBoundaryLink {
+        let block: Int
+        let endSample: Int
+        let retainedTail: Bool
+        let source: String
+        let language: CaptionLanguage?
+    }
+
     private let eventSink: AsyncStream<CaptionEvent>.Continuation
     private let recognizer: any SpeechRecognizer
     private let translator: (any CaptionTranslator)?
@@ -394,6 +402,7 @@ public actor CaptionSession {
     private var draftTranslationTimer: Task<Void, Never>?
     private var draftTranslationTimerGeneration = 0
     private var lastRecognition: RecognitionCache?
+    private var lastFinalBoundary: FinalBoundaryLink?
     private var nextBlockStart: (block: Int, sample: Int)?
     private var lastTranslation: Translation?
     private var lockedSourceLanguage: CaptionLanguage?
@@ -585,6 +594,19 @@ public actor CaptionSession {
         }
     }
 
+    private func reconcileForcedBoundaryOverlap(
+        source: String, job: AudioWindow, language: CaptionLanguage?
+    ) -> String {
+        guard let previous = lastFinalBoundary,
+              previous.retainedTail,
+              previous.block + 1 == job.block,
+              previous.endSample == job.span.lowerBound,
+              previous.language == language else {
+            return source
+        }
+        return BoundaryTextReconciler.removingDuplicatedPrefix(previous: previous.source, current: source)
+    }
+
     private func canReuseDraftRecognition(_ cached: RecognitionCache, for job: AudioWindow) -> Bool {
         let draft = cached.window
         guard !job.retainsTail,
@@ -671,6 +693,17 @@ public actor CaptionSession {
 
         if job.stage == .draft {
             windows.updateDraftEndpoint(block: job.block, source: source, audioEnd: job.span.upperBound)
+        } else {
+            source = reconcileForcedBoundaryOverlap(
+                source: source, job: job, language: effectiveLanguage
+            )
+            lastFinalBoundary = FinalBoundaryLink(
+                block: job.block,
+                endSample: endSample,
+                retainedTail: job.retainsTail,
+                source: source,
+                language: effectiveLanguage
+            )
         }
         lastRecognition = RecognitionCache(window: job, text: source, language: effectiveLanguage)
         if job.stage == .final || (job.block > closedThrough && !source.isEmpty) {

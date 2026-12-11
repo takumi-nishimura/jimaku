@@ -298,6 +298,61 @@ final class CaptionSessionTests: XCTestCase {
         while await events.next() != nil {}
     }
 
+    func testBoundaryTextReconciliationIsExactAndConservative() {
+        XCTAssertEqual(
+            BoundaryTextReconciler.removingDuplicatedPrefix(
+                previous: "This is a good thing", current: "thing continues here"
+            ),
+            "continues here"
+        )
+        XCTAssertEqual(
+            BoundaryTextReconciler.removingDuplicatedPrefix(
+                previous: "hello wor", current: "world continues"
+            ),
+            "ld continues"
+        )
+        XCTAssertEqual(
+            BoundaryTextReconciler.removingDuplicatedPrefix(
+                previous: "カメラにフィルムを入れ", current: "入れます"
+            ),
+            "ます"
+        )
+        XCTAssertEqual(
+            BoundaryTextReconciler.removingDuplicatedPrefix(
+                previous: "This is it", current: "it continues"
+            ),
+            "it continues"
+        )
+        XCTAssertEqual(
+            BoundaryTextReconciler.removingDuplicatedPrefix(
+                previous: "hello wo", current: "rld continues"
+            ),
+            "rld continues"
+        )
+        XCTAssertEqual(
+            BoundaryTextReconciler.removingDuplicatedPrefix(
+                previous: "認識結果は違います", current: "違う文章です"
+            ),
+            "違う文章です"
+        )
+    }
+
+    func testForcedBoundaryFinalDropsDuplicatedContinuationPrefix() async {
+        let recognizer = OverlappingBoundaryRecognizer()
+        let session = CaptionSession(recognizer: recognizer, translator: nil)
+        await session.append(audio(9))
+        await session.append(audio(0.4) + audio(0.8, amplitude: 0))
+        await session.finish()
+
+        var finals: [Caption] = []
+        for await event in session.events {
+            if let caption = caption(event), caption.stage == .final {
+                finals.append(caption)
+            }
+        }
+        XCTAssertEqual(finals.map(\.source), ["This is a good thing", "continues here"])
+    }
+
     func testForcedCompletionTrimsImmediateDraftAndFinalWithOrWithoutTranslation() async {
         for translate in [false, true] {
             let recognizer = BoundaryCompletionRecognizer()
@@ -1407,6 +1462,18 @@ private actor PunctuationEndpointRecognizer: SpeechRecognizer {
     func recognize(_ window: AudioWindow) async throws -> String {
         submitted.append(window.stage)
         return window.stage == .draft ? "これで終わりです。" : "確定しました。"
+    }
+}
+
+private actor OverlappingBoundaryRecognizer: SpeechRecognizer {
+    func recognize(_ window: AudioWindow) async throws -> String {
+        if window.retainsTail {
+            return "This is a good thing"
+        }
+        if window.block == 2 {
+            return "thing continues here"
+        }
+        return "This is a good"
     }
 }
 
