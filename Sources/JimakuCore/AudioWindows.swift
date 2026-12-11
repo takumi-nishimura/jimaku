@@ -45,6 +45,9 @@ public struct AudioWindows {
     private static let minimumSpeech = 1_920
     private static let retainedTail = 19_200
     private static let boundaryContext = 9_600
+    private static let forcedBoundarySearchNearestTail = 9_600
+    private static let forcedBoundarySearchFarthestTail = 40_000
+    private static let forcedBoundaryMinimumPause = 1_600
 
     private static let minimumThreshold: Float = 0.000025
     private static let noiseFloorMultiplier: Float = 4.0
@@ -53,6 +56,13 @@ public struct AudioWindows {
     private static let noiseFloorUnvoicedRiseRate: Float = 0.05
     private static let noiseFloorVoicedRiseRate: Float = 0.015
     private static let hangoverFrames = 4
+
+    private struct FrameObservation {
+        let start: Int
+        let end: Int
+        let energy: Float
+        let rawVoiced: Bool
+    }
 
     private struct Block {
         let id: Int
@@ -63,6 +73,7 @@ public struct AudioWindows {
         var lastSpeechEnd: Int
         var speechSamples: Int
         var newSpeech: Int
+        var frames: [FrameObservation] = []
     }
 
     private var position = 0
@@ -139,6 +150,7 @@ public struct AudioWindows {
             preRoll.removeAll(keepingCapacity: true)
         }
         block?.samples.append(contentsOf: frame)
+        block?.frames.append(FrameObservation(start: start, end: position, energy: energy, rawVoiced: rawVoiced))
         if voiced {
             block?.lastSpeechEnd = position
             block?.speechSamples += frame.count
@@ -155,9 +167,10 @@ public struct AudioWindows {
             preRoll = Array(active.samples.suffix(Self.leadingAudio))
             block = nil
         } else if elapsed >= Self.maximumAudio {
-            let boundary = position - Self.retainedTail
+            let fallback = position - Self.retainedTail
+            let boundary = Self.pauseAwareForcedBoundary(in: active, fallback: fallback, trigger: position)
             events.append(window(active, stage: .final, span: active.start..<boundary, retainsTail: true))
-            let contextStart = boundary - Self.boundaryContext
+            let contextStart = max(active.audioStart, boundary - Self.boundaryContext)
             let continuation = Block(
                 id: nextID, start: boundary, audioStart: contextStart, speechStart: active.speechStart,
                 samples: Array(active.samples[(contextStart - active.audioStart)...]),
@@ -182,6 +195,55 @@ public struct AudioWindows {
             block: block.id, stage: .draft, samples: samples,
             audioStart: audioStart, span: first..<position, retainsTail: false
         )
+    }
+
+    private static func pauseAwareForcedBoundary(in block: Block, fallback: Int, trigger: Int) -> Int {
+        let lower = max(block.start + minimumSpeech, trigger - forcedBoundarySearchFarthestTail)
+        let upper = trigger - forcedBoundarySearchNearestTail
+        guard lower < upper else { return fallback }
+
+        let searchFrames = block.frames.filter { $0.end > lower && $0.start < upper }
+        guard let peakEnergy = searchFrames.map(\.energy).max(), peakEnergy > 0 else { return fallback }
+        let quietEnergyLimit = max(minimumThreshold, peakEnergy * 0.005)
+        let isQuiet = { (frame: FrameObservation) in
+            !frame.rawVoiced || frame.energy <= quietEnergyLimit
+        }
+
+        var runs: [(start: Int, end: Int)] = []
+        var runStart: Int?
+        var runEnd = 0
+        for frame in searchFrames {
+            if isQuiet(frame) {
+                if runStart == nil { runStart = frame.start }
+                runEnd = frame.end
+            } else if let start = runStart {
+                runs.append((start, runEnd))
+                runStart = nil
+            }
+        }
+        if let start = runStart {
+            runs.append((start, runEnd))
+        }
+
+        var best: (center: Int, duration: Int, distance: Int)?
+        for run in runs {
+            let overlapStart = max(run.start, lower)
+            let overlapEnd = min(run.end, upper)
+            let overlap = overlapEnd - overlapStart
+            guard overlap >= forcedBoundaryMinimumPause else { continue }
+            let fullDuration = run.end - run.start
+            let unclampedCenter = run.start + fullDuration / 2
+            let center = min(max(unclampedCenter, overlapStart), overlapEnd)
+            let distance = abs(center - fallback)
+            if let current = best {
+                if fullDuration < current.duration ||
+                    (fullDuration == current.duration && distance >= current.distance) {
+                    continue
+                }
+            }
+            best = (center, fullDuration, distance)
+        }
+        return best?.center ?? fallback
     }
 
     private static func previewHop(speechElapsed: Int) -> Int {

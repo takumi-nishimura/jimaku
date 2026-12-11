@@ -77,6 +77,26 @@ final class CaptionSessionTests: XCTestCase {
         ])
     }
 
+    func testForcedBoundaryUsesNearbyLowEnergyPause() {
+        var windows = AudioWindows()
+        let pauseStart = Int(7.2 * Double(AudioWindows.sampleRate))
+        let pauseEnd = pauseStart + Int(0.2 * Double(AudioWindows.sampleRate))
+        let input = audio(7.2) + audio(0.2, amplitude: 0) + audio(1.6)
+        let events = windows.append(input) + windows.finish()
+        let finals = events.filter { $0.stage == .final }
+        XCTAssertEqual(finals.count, 2)
+        guard finals.count == 2 else { return }
+        let first = finals[0]
+        let continuation = finals[1]
+        XCTAssertTrue(first.retainsTail)
+        XCTAssertGreaterThanOrEqual(first.span.upperBound, pauseStart)
+        XCTAssertLessThanOrEqual(first.span.upperBound, pauseEnd)
+        XCTAssertNotEqual(first.span.upperBound, Int(7.8 * Double(AudioWindows.sampleRate)))
+        XCTAssertEqual(first.span.upperBound, continuation.span.lowerBound)
+        XCTAssertFalse(continuation.retainsTail)
+        XCTAssertLessThan(continuation.audioStart, continuation.span.lowerBound)
+    }
+
     func testDraftCadenceAdaptsAsUtteranceGetsLonger() {
         var windows = AudioWindows()
         let drafts = windows.append(audio(8.9)).filter { $0.stage == .draft }
