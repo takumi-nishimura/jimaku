@@ -366,6 +366,21 @@ final class CaptionSessionTests: XCTestCase {
         XCTAssertEqual(finals.map(\.source), ["This is a good thing", "continues here"])
     }
 
+    func testNaturalBoundaryDoesNotReconcileLookalikeOverlapText() async {
+        let recognizer = NaturalOverlapRecognizer()
+        let session = CaptionSession(recognizer: recognizer, translator: nil)
+        await session.append(audio(0.6) + audio(0.5, amplitude: 0) + audio(0.6))
+        await session.finish()
+
+        var finals: [Caption] = []
+        for await event in session.events {
+            if let caption = caption(event), caption.stage == .final {
+                finals.append(caption)
+            }
+        }
+        XCTAssertEqual(finals.map(\.source), ["This is a good thing", "thing continues here"])
+    }
+
     func testForcedCompletionTrimsImmediateDraftAndFinalWithOrWithoutTranslation() async {
         for translate in [false, true] {
             let recognizer = BoundaryCompletionRecognizer()
@@ -1533,6 +1548,12 @@ private actor OverlappingBoundaryRecognizer: SpeechRecognizer {
             return "thing continues here"
         }
         return "This is a good"
+    }
+}
+
+private actor NaturalOverlapRecognizer: SpeechRecognizer {
+    func recognize(_ window: AudioWindow) async throws -> String {
+        window.block == 1 ? "This is a good thing" : "thing continues here"
     }
 }
 
