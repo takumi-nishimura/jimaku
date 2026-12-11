@@ -8,7 +8,9 @@ import signal
 import sys
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 OUT = sys.stdout
 MARKERS = ("<|plamo:tag|>", "<|plamo:bos|>", "<|plamo:eos|>")
@@ -196,9 +198,9 @@ class _PromptCacheEntry:
 class PromptCacheManager:
     def __init__(
         self,
-        make_cache=None,
-        can_trim_cache=None,
-        trim_cache=None,
+        make_cache: Callable[..., Any] | None = None,
+        can_trim_cache: Callable[..., Any] | None = None,
+        trim_cache: Callable[..., Any] | None = None,
         copier=None,
     ):
         self._make_cache = make_cache
@@ -230,19 +232,27 @@ class PromptCacheManager:
         )
 
     def _fresh_cache(self, model):
+        make_cache = self._make_cache
+        if make_cache is None:
+            self.stats["fallbacks"] += 1
+            return None
         try:
-            return self._make_cache(model)
+            return make_cache(model)
         except Exception:
             self.stats["fallbacks"] += 1
             return None
 
     def _copy_reusable_cache(self, entry, reuse_length):
+        can_trim_cache = self._can_trim_cache
+        trim_cache = self._trim_cache
+        if can_trim_cache is None or trim_cache is None:
+            raise ValueError("cache trim operations are unavailable")
         candidate = self._copier(entry.cache)
         trim_count = len(entry.tokens) - reuse_length
         if trim_count:
-            if not self._can_trim_cache(candidate):
+            if not can_trim_cache(candidate):
                 raise ValueError("cached prompt state is not trimmable")
-            trimmed = self._trim_cache(candidate, trim_count)
+            trimmed = trim_cache(candidate, trim_count)
             if trimmed != trim_count:
                 raise ValueError("cached prompt state trimmed incompletely")
         if cache_token_count(candidate) != reuse_length:
@@ -304,9 +314,13 @@ class PromptCacheManager:
             if trim_count < 0:
                 raise ValueError("cache does not contain the whole prompt")
             if trim_count:
-                if not self._can_trim_cache(prepared.prompt_cache):
+                can_trim_cache = self._can_trim_cache
+                trim_cache = self._trim_cache
+                if can_trim_cache is None or trim_cache is None:
+                    raise ValueError("cache trim operations are unavailable")
+                if not can_trim_cache(prepared.prompt_cache):
                     raise ValueError("generated cache state is not trimmable")
-                trimmed = self._trim_cache(prepared.prompt_cache, trim_count)
+                trimmed = trim_cache(prepared.prompt_cache, trim_count)
                 if trimmed != trim_count:
                     raise ValueError("generated cache state trimmed incompletely")
             if cache_token_count(prepared.prompt_cache) != len(target_tokens):
@@ -456,16 +470,17 @@ def main():
             from mlx_lm import generate, load
             from mlx_lm.sample_utils import make_sampler
 
+            can_trim_prompt_cache_impl: Callable[..., Any] | None = None
+            make_prompt_cache_impl: Callable[..., Any] | None = None
+            trim_prompt_cache_impl: Callable[..., Any] | None = None
             try:
                 from mlx_lm.models.cache import (
-                    can_trim_prompt_cache,
-                    make_prompt_cache,
-                    trim_prompt_cache,
+                    can_trim_prompt_cache as can_trim_prompt_cache_impl,
+                    make_prompt_cache as make_prompt_cache_impl,
+                    trim_prompt_cache as trim_prompt_cache_impl,
                 )
             except Exception:
-                can_trim_prompt_cache = None
-                make_prompt_cache = None
-                trim_prompt_cache = None
+                pass
 
             stream_generate = getattr(mlx_lm, "stream_generate", None)
             loaded = load(
@@ -476,9 +491,9 @@ def main():
             model, tokenizer = loaded[:2]
             sampler = make_sampler(temp=0)
             prompt_cache_manager = PromptCacheManager(
-                make_cache=make_prompt_cache,
-                can_trim_cache=can_trim_prompt_cache,
-                trim_cache=trim_prompt_cache,
+                make_cache=make_prompt_cache_impl,
+                can_trim_cache=can_trim_prompt_cache_impl,
+                trim_cache=trim_prompt_cache_impl,
             )
     except Exception as exc:
         reply(error=f"PLaMo の読み込みに失敗した．{exc}")
