@@ -347,12 +347,21 @@ class CohereWorkerTests(unittest.TestCase):
         head = [word("これは", 0.1, 0.2), word("良い", 0.2, 0.5)]
         for tail in (
             [word("ですが", 0.5, 0.73), word("次も", 0.8, 0.95)],
-            [word("ですが", 0.5, 0.62), word("とても", 0.62, 0.8), word("良いです、", 0.8, 1.16), word("次も", 1.2, 1.3)],
+            [
+                word("ですが", 0.5, 0.62),
+                word("とても", 0.62, 0.8),
+                word("良いです、", 0.8, 1.16),
+                word("次も", 1.2, 1.3),
+            ],
         ):
             with self.subTest(tail=tail):
                 words = head + tail
                 events, _ = self.run_worker(
-                    frame(flags=FORCED_BOUNDARY_FLAGS, span=(0, 550), samples=(0.0,) * 22400),
+                    frame(
+                        flags=FORCED_BOUNDARY_FLAGS,
+                        span=(0, 550),
+                        samples=(0.0,) * 22400,
+                    ),
                     [{"text": "".join(w["word"] for w in words), "words": words}],
                     "ja",
                 )

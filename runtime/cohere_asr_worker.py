@@ -203,7 +203,11 @@ def complete_boundary(
             continue
         # Require an aligned word beyond the break. The last word of the audio
         # window may be clipped or have punctuation supplied by the recognizer.
-        max_words = MAX_CONTINUATION_JAPANESE_WORDS if script == "ja" else MAX_CONTINUATION_WORDS
+        max_words = (
+            MAX_CONTINUATION_JAPANESE_WORDS
+            if script == "ja"
+            else MAX_CONTINUATION_WORDS
+        )
         for i in range(split, min(split + max_words, len(words) - 1)):
             end_ms = math.ceil(words[i]["end"] * 1000)
             end = end_ms / 1000
@@ -264,7 +268,10 @@ def recognize(
                 completion_script = None
             if request.complete_forced_boundary and completion_script in ("en", "ja"):
                 continuation = complete_boundary(
-                    result.segments, text, last // (SAMPLE_RATE // 1000), completion_script
+                    result.segments,
+                    text,
+                    last // (SAMPLE_RATE // 1000),
+                    completion_script,
                 )
             return text, continuation
 
