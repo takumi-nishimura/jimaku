@@ -57,4 +57,16 @@ final class DraftPrefixAgreementTests: XCTestCase {
 
         XCTAssertEqual(agreement.observe("My father", requiresPhraseBoundary: true), committed)
     }
+
+    func testBlockCommitmentsRemainAvailableAfterNextBlockStarts() {
+        var agreement = DraftBlockAgreement()
+        _ = agreement.observeSource(block: 1, hypothesis: "My father bought me a watch, but")
+        _ = agreement.observeSource(block: 1, hypothesis: "My father bought me a watch, but I")
+        let committed = "My father bought me a watch,"
+
+        _ = agreement.observeSource(block: 2, hypothesis: "Next block")
+
+        XCTAssertEqual(agreement.committedSource(for: 1), committed)
+        XCTAssertNil(agreement.committedSource(for: 2))
+    }
 }

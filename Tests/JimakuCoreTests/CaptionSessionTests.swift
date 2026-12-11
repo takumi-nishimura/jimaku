@@ -1534,14 +1534,14 @@ final class CaptionSessionTests: XCTestCase {
 
     func testStableSourcePrefixCommitsBeforeFinalAndSurvivesDivergence() async throws {
         let divergentDraft = "My father bought me the watch, but I was"
-        let correctedFinal = "I was given a watch by my father, but I was late."
+        let rewrittenFinal = "I was given a watch by my father, but I was late."
         let recognizer = SequenceRecognizer(
             drafts: [
                 "My father bought me a watch, but",
                 "My father bought me a watch, but I",
                 divergentDraft,
             ],
-            finalText: correctedFinal
+            finalText: rewrittenFinal
         )
         let session = CaptionSession(recognizer: recognizer, translator: nil)
         var events = session.events.makeAsyncIterator()
@@ -1568,7 +1568,9 @@ final class CaptionSessionTests: XCTestCase {
         await session.finish()
         let final = caption(await events.next())
         XCTAssertEqual(final?.stage, .final)
-        XCTAssertEqual(final?.source, correctedFinal)
+        XCTAssertNotEqual(final?.source, rewrittenFinal)
+        XCTAssertTrue(final?.source.hasPrefix(committed) == true)
+        XCTAssertTrue(final?.source.contains("late.") == true)
         XCTAssertEqual(final?.committedSource, committed)
         let end = await events.next()
         XCTAssertNil(end)
@@ -1596,18 +1598,18 @@ final class CaptionSessionTests: XCTestCase {
         while await events.next() != nil {}
     }
 
-    func testCommittedTranslationSurvivesDraftDivergenceAndFinalCorrection() async throws {
+    func testCommittedTranslationIsNotRewrittenByFinal() async throws {
         let firstSource = "父が時計を買ってくれましたが、"
         let secondSource = "父が時計を買ってくれましたが、私は"
         let thirdSource = "父が時計を買ってくれましたが、私は急い"
         let finalSource = "父が時計を買ってくれましたが、私は急いでいました。"
         let divergentTranslation = "I was given a watch by my father, but I was"
-        let correctedTranslation = "I received a watch from my father, but I was in a hurry."
+        let rewrittenTranslation = "I received a watch from my father, but I was in a hurry."
         let translator = DictionaryTranslator(translations: [
             firstSource: "My father bought me a watch, but",
             secondSource: "My father bought me a watch, but I",
             thirdSource: divergentTranslation,
-            finalSource: correctedTranslation,
+            finalSource: rewrittenTranslation,
         ])
         let recognizer = SequenceRecognizer(
             drafts: [firstSource, secondSource, thirdSource],
@@ -1646,9 +1648,10 @@ final class CaptionSessionTests: XCTestCase {
         XCTAssertEqual(finalSourceCaption?.stage, .final)
         let finalTranslation = caption(await events.next())
         XCTAssertEqual(finalTranslation?.stage, .final)
-        XCTAssertEqual(finalTranslation?.translation, correctedTranslation)
+        XCTAssertNotEqual(finalTranslation?.translation, rewrittenTranslation)
+        XCTAssertTrue(finalTranslation?.translation?.hasPrefix(committed) == true)
+        XCTAssertTrue(finalTranslation?.translation?.contains("in a hurry.") == true)
         XCTAssertEqual(finalTranslation?.committedTranslation, committed)
-        XCTAssertFalse(finalTranslation?.translation?.hasPrefix(committed) == true)
         let end = await events.next()
         XCTAssertNil(end)
     }
@@ -1774,6 +1777,46 @@ final class CaptionSessionTests: XCTestCase {
         let finalTranslation = caption(await events.next())
         XCTAssertEqual(finalTranslation?.stage, .final)
         XCTAssertEqual(finalTranslation?.translation, completedFinalTranslation)
+        XCTAssertTrue(finalTranslation?.translationComplete == true)
+        let end = await events.next()
+        XCTAssertNil(end)
+    }
+
+    func testDivergentFinalTranslationPartialPreservesCommittedPrefix() async throws {
+        let firstSource = "認識も、"
+        let secondSource = "認識も、翻訳も"
+        let finalSource = "認識も、翻訳も、話者分離も。"
+        let translator = ScriptedStreamingTranslator(results: [
+            firstSource: ([], "Recognition, but"),
+            secondSource: ([], "Recognition, but I"),
+            finalSource: (["I"], "I recognize speech."),
+        ])
+        let recognizer = SequenceRecognizer(
+            drafts: [firstSource, secondSource],
+            finalText: finalSource
+        )
+        let session = CaptionSession(
+            recognizer: recognizer,
+            translator: translator,
+            translationSettings: immediateTranslationSettings()
+        )
+        var events = session.events.makeAsyncIterator()
+
+        await session.append(audio(0.6))
+        _ = caption(await events.next())
+        _ = caption(await events.next())
+        await session.append(audio(0.6))
+        _ = caption(await events.next())
+        let committedCaption = caption(await events.next())
+        XCTAssertEqual(committedCaption?.committedTranslation, "Recognition,")
+
+        await session.finish()
+        let finalCaption = caption(await events.next())
+        XCTAssertEqual(finalCaption?.stage, .final)
+        let partial = caption(await events.next())
+        XCTAssertEqual(partial?.translation, "Recognition, I")
+        let finalTranslation = caption(await events.next())
+        XCTAssertEqual(finalTranslation?.translation, "Recognition, I recognize speech.")
         XCTAssertTrue(finalTranslation?.translationComplete == true)
         let end = await events.next()
         XCTAssertNil(end)

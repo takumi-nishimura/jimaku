@@ -242,10 +242,11 @@ public struct Caption: Codable, Sendable, Equatable {
     public let source: String
     public let sourceLanguage: CaptionLanguage?
     public var translation: String?
-    /// Stable draft prefix committed by exact LocalAgreement. Finals keep this
-    /// value even when their corrected source no longer starts with it.
+    /// Stable draft prefix committed by exact LocalAgreement. Once committed,
+    /// emitted source text preserves this prefix even in the final caption.
     public let committedSource: String?
-    /// Stable draft translation prefix committed before final correction.
+    /// Stable draft translation prefix committed by exact LocalAgreement. Once
+    /// committed, emitted translation text preserves this prefix even in the final caption.
     public let committedTranslation: String?
     public private(set) var translationComplete = false
 
@@ -677,8 +678,7 @@ public actor CaptionSession {
     }
 
     private func commitments(for block: Int) -> (source: String?, translation: String?) {
-        guard draftAgreement.block == block else { return (nil, nil) }
-        return (draftAgreement.committedSource, draftAgreement.committedTranslation)
+        (draftAgreement.committedSource(for: block), draftAgreement.committedTranslation(for: block))
     }
 
     private func enforcingCommittedSource(in caption: Caption, commitment: String?) -> String {
@@ -758,6 +758,9 @@ public actor CaptionSession {
             source = reconcileForcedBoundaryOverlap(
                 source: source, job: job, language: effectiveLanguage
             )
+            if let committedSource = commitments(for: job.block).source {
+                source = DraftPrefixAgreement.enforcing(committed: committedSource, hypothesis: source)
+            }
             lastFinalBoundary = FinalBoundaryLink(
                 block: job.block,
                 endSample: endSample,
@@ -1016,10 +1019,12 @@ public actor CaptionSession {
                 hypothesis: partial
             ) else { return }
             presented = enforced
-        } else if let committed = caption.committedTranslation,
-                  partial.unicodeScalars.count < committed.unicodeScalars.count,
-                  DraftPrefixAgreement.hasExactPrefix(committed, prefix: partial) {
-            return
+        } else if let committed = caption.committedTranslation {
+            if partial.unicodeScalars.count < committed.unicodeScalars.count,
+               DraftPrefixAgreement.hasExactPrefix(committed, prefix: partial) {
+                return
+            }
+            presented = DraftPrefixAgreement.enforcing(committed: committed, hypothesis: partial)
         }
         activeTranslationLastPartial = presented
         activeTranslationEmittedPartial = true
@@ -1077,6 +1082,9 @@ public actor CaptionSession {
                     requiresPhraseBoundary: true
                 )
             }
+        }
+        if request.caption.stage == .final, let committed = request.caption.committedTranslation {
+            presented = DraftPrefixAgreement.enforcing(committed: committed, hypothesis: presented)
         }
         var response = request
         response.rawTranslation = text

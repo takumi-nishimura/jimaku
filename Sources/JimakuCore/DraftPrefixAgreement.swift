@@ -170,9 +170,17 @@ struct DraftPrefixAgreement: Sendable, Equatable {
 /// Per-block source/translation agreement state. A new block can never reuse
 /// hypotheses from the preceding block as evidence.
 struct DraftBlockAgreement: Sendable, Equatable {
+    private static let retainedArchivedBlocks = 8
+
+    private struct ArchivedCommitments: Sendable, Equatable {
+        var source: String?
+        var translation: String?
+    }
+
     private(set) var block: Int?
     private var sourceAgreement = DraftPrefixAgreement()
     private var translationAgreement = DraftPrefixAgreement()
+    private var archivedCommitments: [Int: ArchivedCommitments] = [:]
 
     var committedSource: String? {
         sourceAgreement.committed.isEmpty ? nil : sourceAgreement.committed
@@ -180,6 +188,18 @@ struct DraftBlockAgreement: Sendable, Equatable {
 
     var committedTranslation: String? {
         translationAgreement.committed.isEmpty ? nil : translationAgreement.committed
+    }
+
+    func committedSource(for block: Int) -> String? {
+        if self.block == block { return committedSource }
+        guard let archived = archivedCommitments[block] else { return nil }
+        return archived.source
+    }
+
+    func committedTranslation(for block: Int) -> String? {
+        if self.block == block { return committedTranslation }
+        guard let archived = archivedCommitments[block] else { return nil }
+        return archived.translation
     }
 
     mutating func observeSource(block: Int, hypothesis: String) -> String {
@@ -208,8 +228,16 @@ struct DraftBlockAgreement: Sendable, Equatable {
 
     private mutating func prepare(block: Int) {
         guard self.block != block else { return }
+        if let previous = self.block {
+            archivedCommitments[previous] = ArchivedCommitments(
+                source: committedSource,
+                translation: committedTranslation
+            )
+        }
         self.block = block
         sourceAgreement.reset()
         translationAgreement.reset()
+        let oldestRetained = block - Self.retainedArchivedBlocks
+        archivedCommitments = archivedCommitments.filter { $0.key >= oldestRetained }
     }
 }
