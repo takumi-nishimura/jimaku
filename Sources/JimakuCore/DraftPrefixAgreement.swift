@@ -78,7 +78,7 @@ struct DraftPrefixAgreement: Sendable, Equatable {
         character.unicodeScalars.allSatisfy { $0.value < 0x80 }
     }
 
-    private static func hasExactPrefix(_ text: String, prefix: String) -> Bool {
+    static func hasExactPrefix(_ text: String, prefix: String) -> Bool {
         var textIndex = text.unicodeScalars.startIndex
         for scalar in prefix.unicodeScalars {
             guard textIndex < text.unicodeScalars.endIndex, text.unicodeScalars[textIndex] == scalar else {

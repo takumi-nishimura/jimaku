@@ -1004,6 +1004,10 @@ public actor CaptionSession {
                 hypothesis: partial
             ) else { return }
             presented = enforced
+        } else if let committed = caption.committedTranslation,
+                  partial.unicodeScalars.count < committed.unicodeScalars.count,
+                  DraftPrefixAgreement.hasExactPrefix(committed, prefix: partial) {
+            return
         }
         activeTranslationLastPartial = presented
         activeTranslationEmittedPartial = true

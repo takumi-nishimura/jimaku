@@ -1595,6 +1595,46 @@ final class CaptionSessionTests: XCTestCase {
         while await events.next() != nil {}
     }
 
+    func testFinalTranslationPartialDoesNotRepublishIncompleteCommittedPrefix() async throws {
+        let firstSource = "認識も、"
+        let secondSource = "認識も、翻訳も"
+        let finalSource = "認識も、翻訳も、話者分離も。"
+        let completedFinalTranslation = "Recognition, translation, and speaker separation."
+        let translator = ScriptedStreamingTranslator(results: [
+            firstSource: ([], "Recognition, but"),
+            secondSource: ([], "Recognition, but I"),
+            finalSource: (["Re"], completedFinalTranslation),
+        ])
+        let recognizer = SequenceRecognizer(
+            drafts: [firstSource, secondSource],
+            finalText: finalSource
+        )
+        let session = CaptionSession(
+            recognizer: recognizer,
+            translator: translator,
+            translationSettings: immediateTranslationSettings()
+        )
+        var events = session.events.makeAsyncIterator()
+
+        await session.append(audio(0.6))
+        _ = caption(await events.next())
+        _ = caption(await events.next())
+        await session.append(audio(0.6))
+        _ = caption(await events.next())
+        let committedCaption = caption(await events.next())
+        XCTAssertEqual(committedCaption?.committedTranslation, "Recognition,")
+
+        await session.finish()
+        let finalCaption = caption(await events.next())
+        XCTAssertEqual(finalCaption?.stage, .final)
+        let finalTranslation = caption(await events.next())
+        XCTAssertEqual(finalTranslation?.stage, .final)
+        XCTAssertEqual(finalTranslation?.translation, completedFinalTranslation)
+        XCTAssertTrue(finalTranslation?.translationComplete == true)
+        let end = await events.next()
+        XCTAssertNil(end)
+    }
+
     func testStreamingRecognitionPartialsDoNotDuplicateACommittedSourcePrefix() async throws {
         let fullDraft = "My father bought me a watch, but I was"
         let recognizer = ScriptedStreamingRecognizer(
