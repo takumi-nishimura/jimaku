@@ -81,7 +81,12 @@ final class CaptionSessionTests: XCTestCase {
         var windows = AudioWindows()
         XCTAssertTrue(windows.append(audio(1.0) + audio(0.48, amplitude: 0)).filter { $0.stage == .final }.isEmpty)
         let events = windows.append(audio(0.02, amplitude: 0))
-        XCTAssertEqual(events.filter { $0.stage == .final }.count, 1)
+        let finals = events.filter { $0.stage == .final }
+        XCTAssertEqual(finals.count, 1)
+        XCTAssertEqual(finals[0].diagnostics?.closeReason, .silence)
+        XCTAssertEqual(finals[0].diagnostics?.closingSilence, 8_000)
+        XCTAssertEqual(finals[0].diagnostics?.speechEnd, AudioWindows.sampleRate)
+        XCTAssertEqual(finals[0].diagnostics?.decisionPosition, Int(1.5 * Double(AudioWindows.sampleRate)))
     }
 
     func testNaturalPauseShorterThanDefaultSilenceBudgetDoesNotSplitSpeech() {
@@ -98,7 +103,11 @@ final class CaptionSessionTests: XCTestCase {
         windows.updateDraftEndpoint(block: 1, source: "これで終わりです。", audioEnd: 9_600)
         XCTAssertTrue(windows.append(audio(0.22, amplitude: 0)).filter { $0.stage == .final }.isEmpty)
         let events = windows.append(audio(0.02, amplitude: 0))
-        XCTAssertEqual(events.filter { $0.stage == .final }.count, 1)
+        let finals = events.filter { $0.stage == .final }
+        XCTAssertEqual(finals.count, 1)
+        XCTAssertEqual(finals[0].diagnostics?.closeReason, .terminalPunctuation)
+        XCTAssertEqual(finals[0].diagnostics?.closingSilence, 3_840)
+        XCTAssertEqual(finals[0].diagnostics?.decisionPosition, Int(0.84 * Double(AudioWindows.sampleRate)))
     }
 
     func testNonTerminalAndStaleDraftPunctuationDoNotShortenClosing() {
@@ -144,6 +153,8 @@ final class CaptionSessionTests: XCTestCase {
         XCTAssertLessThanOrEqual(first.span.upperBound, pauseEnd)
         XCTAssertNotEqual(first.span.upperBound, Int(7.8 * Double(AudioWindows.sampleRate)))
         XCTAssertEqual(first.span.upperBound, continuation.span.lowerBound)
+        XCTAssertEqual(first.diagnostics?.closeReason, .forcedPause)
+        XCTAssertEqual(first.diagnostics?.forcedBoundaryFallback, Int(7.8 * Double(AudioWindows.sampleRate)))
         XCTAssertFalse(continuation.retainsTail)
         XCTAssertLessThan(continuation.audioStart, continuation.span.lowerBound)
     }
@@ -708,6 +719,49 @@ final class CaptionSessionTests: XCTestCase {
         XCTAssertEqual(draft?.source, final?.source)
         let submitted = await recognizer.submitted
         XCTAssertEqual(submitted, [.draft])
+    }
+
+    func testNaturalCloseReusesDraftWhenOnlyTrailingSilenceFollows() async {
+        let recognizer = StageIndependentRecognizer()
+        let session = CaptionSession(recognizer: recognizer, translator: nil)
+        var events = session.events.makeAsyncIterator()
+
+        await session.append(audio(0.6))
+        let draft = caption(await events.next())
+        XCTAssertEqual(draft?.stage, .draft)
+        XCTAssertEqual(draft?.end, 0.6)
+
+        await session.append(audio(0.5, amplitude: 0))
+        let final = caption(await events.next())
+        XCTAssertEqual(final?.stage, .final)
+        XCTAssertEqual(final?.end, 0.84)
+        XCTAssertEqual(final?.source, draft?.source)
+        let submitted = await recognizer.submitted
+        XCTAssertEqual(submitted, [.draft])
+
+        await session.finish()
+        let end = await events.next()
+        XCTAssertNil(end)
+    }
+
+    func testNaturalCloseDoesNotReuseDraftWhenSpeechContinuesAfterDraft() async {
+        let recognizer = StageIndependentRecognizer()
+        let session = CaptionSession(recognizer: recognizer, translator: nil)
+        var events = session.events.makeAsyncIterator()
+
+        await session.append(audio(0.6))
+        let draft = caption(await events.next())
+        XCTAssertEqual(draft?.stage, .draft)
+
+        await session.append(audio(0.2) + audio(0.5, amplitude: 0))
+        let final = caption(await events.next())
+        XCTAssertEqual(final?.stage, .final)
+        let submitted = await recognizer.submitted
+        XCTAssertEqual(submitted, [.draft, .final])
+
+        await session.finish()
+        let end = await events.next()
+        XCTAssertNil(end)
     }
 
     func testStopDoesNotPromoteDraftResultWhenDecodingDependsOnStage() async {

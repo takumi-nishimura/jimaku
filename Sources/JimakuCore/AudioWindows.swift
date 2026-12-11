@@ -5,6 +5,36 @@ public enum CaptionStage: String, Codable, Sendable {
     case final
 }
 
+public enum AudioWindowCloseReason: String, Sendable, Equatable {
+    case silence
+    case terminalPunctuation
+    case forcedPause
+    case forcedFallback
+    case inputFinished
+}
+
+public struct AudioWindowDiagnostics: Sendable, Equatable {
+    public let speechEnd: Int
+    public let decisionPosition: Int
+    public let closeReason: AudioWindowCloseReason?
+    public let closingSilence: Int?
+    public let forcedBoundaryFallback: Int?
+
+    public init(
+        speechEnd: Int,
+        decisionPosition: Int,
+        closeReason: AudioWindowCloseReason?,
+        closingSilence: Int?,
+        forcedBoundaryFallback: Int? = nil
+    ) {
+        self.speechEnd = speechEnd
+        self.decisionPosition = decisionPosition
+        self.closeReason = closeReason
+        self.closingSilence = closingSilence
+        self.forcedBoundaryFallback = forcedBoundaryFallback
+    }
+}
+
 public struct AudioWindow: Sendable {
     public let block: Int
     public let stage: CaptionStage
@@ -12,6 +42,7 @@ public struct AudioWindow: Sendable {
     public let audioStart: Int
     public let span: Range<Int>
     public let retainsTail: Bool
+    public let diagnostics: AudioWindowDiagnostics?
 
     public var audioEnd: Int { audioStart + samples.count }
     public var hasBoundaryContext: Bool { audioStart < span.lowerBound || audioEnd > span.upperBound }
@@ -21,7 +52,8 @@ public struct AudioWindow: Sendable {
         // Both passes use the overlap for decoding and alignment. Only ownership moves.
         return AudioWindow(
             block: block, stage: stage, samples: samples,
-            audioStart: audioStart, span: sample..<span.upperBound, retainsTail: retainsTail
+            audioStart: audioStart, span: sample..<span.upperBound, retainsTail: retainsTail,
+            diagnostics: diagnostics
         )
     }
 }
@@ -124,7 +156,7 @@ public struct AudioWindows {
             remainder.removeAll()
             advance(last[...], into: &events)
         }
-        if let block, let job = close(block) {
+        if let block, let job = close(block, reason: .inputFinished, closingSilence: nil) {
             events.append(job)
         }
         block = nil
@@ -163,9 +195,13 @@ public struct AudioWindows {
 
         guard let active = block else { return }
         let elapsed = position - active.start
-        let silenceLimit = closingSilenceLimit(for: active, elapsed: elapsed)
-        if position - active.lastSpeechEnd >= silenceLimit {
-            if let job = close(active) {
+        let silencePolicy = closingSilencePolicy(for: active, elapsed: elapsed)
+        if position - active.lastSpeechEnd >= silencePolicy.limit {
+            if let job = close(
+                active,
+                reason: silencePolicy.terminalPunctuation ? .terminalPunctuation : .silence,
+                closingSilence: silencePolicy.limit
+            ) {
                 events.append(job)
             }
             preRoll = Array(active.samples.suffix(Self.leadingAudio))
@@ -173,7 +209,14 @@ public struct AudioWindows {
         } else if elapsed >= Self.maximumAudio {
             let fallback = position - Self.retainedTail
             let boundary = Self.pauseAwareForcedBoundary(in: active, fallback: fallback, trigger: position)
-            events.append(window(active, stage: .final, span: active.start..<boundary, retainsTail: true))
+            events.append(window(
+                active,
+                stage: .final,
+                span: active.start..<boundary,
+                retainsTail: true,
+                closeReason: boundary == fallback ? .forcedFallback : .forcedPause,
+                forcedBoundaryFallback: fallback
+            ))
             let contextStart = max(active.audioStart, boundary - Self.boundaryContext)
             let continuation = Block(
                 id: nextID, start: boundary, audioStart: contextStart, speechStart: active.speechStart,
@@ -197,20 +240,26 @@ public struct AudioWindows {
         let samples = Array(block.samples[(audioStart - block.audioStart)...])
         return AudioWindow(
             block: block.id, stage: .draft, samples: samples,
-            audioStart: audioStart, span: first..<position, retainsTail: false
+            audioStart: audioStart, span: first..<position, retainsTail: false,
+            diagnostics: AudioWindowDiagnostics(
+                speechEnd: block.lastSpeechEnd,
+                decisionPosition: position,
+                closeReason: nil,
+                closingSilence: nil
+            )
         )
     }
 
-    private func closingSilenceLimit(for active: Block, elapsed: Int) -> Int {
+    private func closingSilencePolicy(for active: Block, elapsed: Int) -> (limit: Int, terminalPunctuation: Bool) {
         let standard = elapsed >= Self.softMaximumAudio ? Self.softClosingSilence : Self.closingSilence
         guard let endpoint = active.draftEndpoint, endpoint.endsWithTerminalPunctuation else {
-            return standard
+            return (standard, false)
         }
         let draftLag = max(0, active.lastSpeechEnd - endpoint.audioEnd)
         guard draftLag <= Self.terminalPunctuationMaximumDraftLag else {
-            return standard
+            return (standard, false)
         }
-        return min(standard, Self.terminalPunctuationClosingSilence)
+        return (min(standard, Self.terminalPunctuationClosingSilence), true)
     }
 
     private static func endsWithTerminalPunctuation(_ source: String) -> Bool {
@@ -289,19 +338,41 @@ public struct AudioWindows {
         }
     }
 
-    private func close(_ active: Block) -> AudioWindow? {
+    private func close(
+        _ active: Block, reason: AudioWindowCloseReason, closingSilence: Int?
+    ) -> AudioWindow? {
         let end = min(position, active.lastSpeechEnd + Self.trailingAudio)
         guard active.speechSamples >= Self.minimumSpeech, end > active.start else { return nil }
-        return window(active, stage: .final, span: active.start..<end, retainsTail: false)
+        return window(
+            active,
+            stage: .final,
+            span: active.start..<end,
+            retainsTail: false,
+            closeReason: reason,
+            closingSilence: closingSilence
+        )
     }
 
     private func window(
-        _ block: Block, stage: CaptionStage, span: Range<Int>, retainsTail: Bool
+        _ block: Block,
+        stage: CaptionStage,
+        span: Range<Int>,
+        retainsTail: Bool,
+        closeReason: AudioWindowCloseReason,
+        closingSilence: Int? = nil,
+        forcedBoundaryFallback: Int? = nil
     ) -> AudioWindow {
         let samples = retainsTail ? block.samples : Array(block.samples.prefix(span.upperBound - block.audioStart))
         return AudioWindow(
             block: block.id, stage: stage, samples: samples, audioStart: block.audioStart,
-            span: span, retainsTail: retainsTail
+            span: span, retainsTail: retainsTail,
+            diagnostics: AudioWindowDiagnostics(
+                speechEnd: block.lastSpeechEnd,
+                decisionPosition: position,
+                closeReason: closeReason,
+                closingSilence: closingSilence,
+                forcedBoundaryFallback: forcedBoundaryFallback
+            )
         )
     }
 }

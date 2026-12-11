@@ -462,7 +462,7 @@ public actor CaptionSession {
         guard !inputEnded, !failed, !samples.isEmpty else { return }
         let window = AudioWindow(
             block: block, stage: .final, samples: samples, audioStart: start,
-            span: start..<(start + samples.count), retainsTail: false
+            span: start..<(start + samples.count), retainsTail: false, diagnostics: nil
         )
         await enqueueOffline([window])
     }
@@ -529,8 +529,7 @@ public actor CaptionSession {
         let recognitionID = activeRecognitionID
         activeRecognitionLastPartial = nil
         if job.stage == .final, recognizer is any DraftRecognitionReusable, let cached = lastRecognition,
-           cached.window.block == job.block, cached.window.span == job.span,
-           cached.window.audioStart == job.audioStart, cached.window.audioEnd == job.audioEnd {
+           canReuseDraftRecognition(cached, for: job) {
             recognized(job, text: cached.text, language: cached.language, elapsedSeconds: nil)
             return
         }
@@ -582,6 +581,27 @@ public actor CaptionSession {
                 fail("音声認識に失敗した．\(error.localizedDescription)")
             }
         }
+    }
+
+    private func canReuseDraftRecognition(_ cached: RecognitionCache, for job: AudioWindow) -> Bool {
+        let draft = cached.window
+        guard !job.retainsTail,
+              draft.stage == .draft,
+              draft.block == job.block,
+              draft.audioStart == job.audioStart,
+              draft.span.lowerBound == job.span.lowerBound else {
+            return false
+        }
+        if draft.span == job.span, draft.audioEnd == job.audioEnd {
+            return true
+        }
+        guard job.span.upperBound >= draft.span.upperBound,
+              job.audioEnd >= draft.audioEnd,
+              let draftDiagnostics = draft.diagnostics,
+              let finalDiagnostics = job.diagnostics else {
+            return false
+        }
+        return draftDiagnostics.speechEnd == finalDiagnostics.speechEnd
     }
 
     private func shouldResetLanguageDetection(for job: AudioWindow) -> Bool {

@@ -399,6 +399,33 @@ actor ASRWorkerRecognizer: ContextualSpeechRecognizer, ForcedBoundarySpeechRecog
     }
 }
 
+/// Identity wrapper used only when the worker really decodes draft and final
+/// windows through the same model and same inference path.
+struct FinalQualityDraftASRRecognizer: DraftRecognitionReusable, ContextualSpeechRecognizer,
+    ForcedBoundarySpeechRecognizer, LanguageDetectionResetting {
+    let base: ASRWorkerRecognizer
+
+    func recognize(_ window: AudioWindow) async throws -> String {
+        try await base.recognize(window)
+    }
+
+    func recognize(_ window: AudioWindow, prompt: String) async throws -> String {
+        try await base.recognize(window, prompt: prompt)
+    }
+
+    func recognizeWithLanguage(_ window: AudioWindow) async throws -> DetectedSpeech {
+        try await base.recognizeWithLanguage(window)
+    }
+
+    func recognizeCompletingForcedBoundary(_ window: AudioWindow) async throws -> DetectedSpeech {
+        try await base.recognizeCompletingForcedBoundary(window)
+    }
+
+    func resetLanguageDetection() async {
+        await base.resetLanguageDetection()
+    }
+}
+
 struct MLXCaptionTranslator: StreamingCaptionTranslator, CooperativelyCancellableCaptionTranslator {
     let worker: MLXTranslator
     let sourceLanguage: CaptionLanguage
