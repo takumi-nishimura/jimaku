@@ -54,6 +54,7 @@ struct DraftPrefixAgreement: Sendable, Equatable {
 
     static func enforcing(committed: String, hypothesis: String) -> String {
         guard !committed.isEmpty, !hasExactPrefix(hypothesis, prefix: committed) else { return hypothesis }
+        if hasExactPrefix(committed, prefix: hypothesis) { return committed }
         let overlap = BoundaryTextReconciler.duplicatedPrefixCharacterCount(
             previous: committed,
             current: hypothesis

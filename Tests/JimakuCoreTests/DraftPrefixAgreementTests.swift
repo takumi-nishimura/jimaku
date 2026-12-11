@@ -48,4 +48,13 @@ final class DraftPrefixAgreementTests: XCTestCase {
             "My father bought me a watch, but"
         )
     }
+
+    func testCompletedHypothesisShrinkingToCommittedPrefixDoesNotDuplicateIt() {
+        var agreement = DraftPrefixAgreement()
+        _ = agreement.observe("My father bought me a watch, but", requiresPhraseBoundary: true)
+        _ = agreement.observe("My father bought me a watch, but I", requiresPhraseBoundary: true)
+        let committed = agreement.committed
+
+        XCTAssertEqual(agreement.observe("My father", requiresPhraseBoundary: true), committed)
+    }
 }
