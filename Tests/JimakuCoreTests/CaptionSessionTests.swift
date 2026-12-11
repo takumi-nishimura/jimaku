@@ -1504,7 +1504,11 @@ final class CaptionSessionTests: XCTestCase {
         await session.finish()
         while await events.next() != nil {}
         let calls = await translator.calls
-        XCTAssertEqual(calls.map(\.source), [first, finalText])
+        let enforcedFinalSource = DraftPrefixAgreement.enforcing(
+            committed: "First draft",
+            hypothesis: finalText
+        )
+        XCTAssertEqual(calls.map(\.source), [first, enforcedFinalSource])
     }
 
     func testTranslationPartialsAreLimitedToPublishInterval() async {
@@ -1880,6 +1884,7 @@ final class CaptionSessionTests: XCTestCase {
         let committedDraft = caption(await events.next())
         let committed = try XCTUnwrap(committedDraft?.committedSource)
         XCTAssertEqual(committed, secondSource)
+        let enforcedFinalSource = DraftPrefixAgreement.enforcing(committed: committed, hypothesis: finalSource)
 
         await translator.release(firstSource, translation: "late translation")
         let lateTranslation = caption(await events.next())
@@ -1890,11 +1895,11 @@ final class CaptionSessionTests: XCTestCase {
 
         await translator.release(thirdSource, translation: "latest translation")
         await session.finish()
-        await translator.release(finalSource, translation: "final translation")
+        await translator.release(enforcedFinalSource, translation: "final translation")
         while await events.next() != nil {}
     }
 
-    func testReusedFinalRecognitionUsesRawDraftRatherThanEnforcedMerge() async throws {
+    func testReusedFinalRecognitionStillEnforcesTheCommittedPrefix() async throws {
         let divergentDraft = "My father bought me the watch, but I"
         let recognizer = ReusableSequenceRecognizer(drafts: [
             "My father bought me a watch, but",
@@ -1917,7 +1922,10 @@ final class CaptionSessionTests: XCTestCase {
         await session.finish()
         let final = caption(await events.next())
         XCTAssertEqual(final?.stage, .final)
-        XCTAssertEqual(final?.source, divergentDraft)
+        XCTAssertEqual(
+            final?.source,
+            DraftPrefixAgreement.enforcing(committed: committed, hypothesis: divergentDraft)
+        )
         XCTAssertEqual(final?.committedSource, committed)
         let end = await events.next()
         XCTAssertNil(end)
