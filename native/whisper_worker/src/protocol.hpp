@@ -480,6 +480,18 @@ inline size_t valid_utf8_sequence_length(const std::string& text, size_t pos) {
     return 0;
 }
 
+inline bool is_valid_utf8(const std::string& text) {
+    size_t pos = 0;
+    while (pos < text.size()) {
+        const size_t length = valid_utf8_sequence_length(text, pos);
+        if (length == 0) {
+            return false;
+        }
+        pos += length;
+    }
+    return true;
+}
+
 // Select whole UTF-8 scalar values rather than byte-level token pieces. A
 // scalar split across pieces is assigned using the midpoint of the combined
 // time interval of every piece that contributes one of its bytes. If the full

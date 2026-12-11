@@ -24,6 +24,7 @@ using jimaku_whisper::build_segment_event;
 using jimaku_whisper::canonical_draft_model_filename;
 using jimaku_whisper::compute_audio_ctx;
 using jimaku_whisper::compute_draft_audio_ctx;
+using jimaku_whisper::is_valid_utf8;
 using jimaku_whisper::json_escape;
 using jimaku_whisper::kHeaderSize;
 using jimaku_whisper::kLiveFlagBoundaryContext;
@@ -293,6 +294,8 @@ void test_utf8_safe_boundary_trimming() {
         {"x", 140, 180, 0.0},
     };
     CHECK(!trim_boundary_tokens_utf8(invalid, 1000, 2000, trimmed));
+    CHECK(!is_valid_utf8(invalid[0].text + invalid[1].text));
+    CHECK(is_valid_utf8(split_character[0].text + split_character[1].text + split_character[2].text));
 
     const std::vector<BoundaryTokenPiece> missing_timestamps{
         {"あ", -1, 20, 0.0},

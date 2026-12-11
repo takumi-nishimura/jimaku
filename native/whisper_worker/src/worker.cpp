@@ -579,7 +579,8 @@ int main(int argc, char** argv) {
                 } else {
                     // Without trustworthy token timestamps, use the segment only
                     // when most of it belongs to this ownership span.
-                    if (!jimaku_whisper::segment_fallback_in_span(
+                    if (!jimaku_whisper::is_valid_utf8(seg_text) ||
+                        !jimaku_whisper::segment_fallback_in_span(
                             seg_t0, seg_t1, live_meta.span_start_ms, live_meta.span_end_ms)) {
                         continue;
                     }
