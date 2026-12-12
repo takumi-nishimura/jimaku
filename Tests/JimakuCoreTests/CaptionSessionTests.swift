@@ -459,53 +459,18 @@ final class CaptionSessionTests: XCTestCase {
         while await events.next() != nil {}
     }
 
-    func testBoundaryTextReconciliationIsExactAndConservative() {
-        XCTAssertEqual(
-            BoundaryTextReconciler.removingDuplicatedPrefix(
-                previous: "This is a good thing", current: "thing continues here"
-            ),
-            "continues here"
-        )
-        XCTAssertEqual(
-            BoundaryTextReconciler.removingDuplicatedPrefix(
-                previous: "hello wor", current: "world continues"
-            ),
-            "world continues"
-        )
-        XCTAssertEqual(
-            BoundaryTextReconciler.removingDuplicatedPrefix(
-                previous: "カメラにフィルムを入れ", current: "入れます"
-            ),
-            "ます"
-        )
-        XCTAssertEqual(
-            BoundaryTextReconciler.removingDuplicatedPrefix(
-                previous: "This is it", current: "it continues"
-            ),
-            "it continues"
-        )
-        XCTAssertEqual(
-            BoundaryTextReconciler.removingDuplicatedPrefix(
-                previous: "hello wo", current: "rld continues"
-            ),
-            "rld continues"
-        )
-        XCTAssertEqual(
-            BoundaryTextReconciler.removingDuplicatedPrefix(
-                previous: "認識結果は違います", current: "違う文章です"
-            ),
-            "違う文章です"
-        )
-    }
-
-    func testOverlapRequiresWholeEnglishWordsOnBothSides() {
-        for (previous, current) in [
-            ("We breathe", "the air"), ("This car", "carpet is blue"),
-            ("Cost 1234", "234 units"), ("I can't", "n't wait"),
+    func testWithinBlockOverlapRequiresWholeEnglishWordsOnBothSides() {
+        for (previous, current, length) in [
+            ("This is a good thing", "thing continues here", 5),
+            ("カメラにフィルムを入れ", "入れます", 2),
+            ("This is it", "it continues", 0), ("hello wo", "rld continues", 0),
+            ("認識結果は違います", "違う文章です", 0), ("hello wor", "world continues", 0),
+            ("We breathe", "the air", 0), ("This car", "carpet is blue", 0),
+            ("Cost 1234", "234 units", 0), ("I can't", "n't wait", 0),
         ] {
-            XCTAssertEqual(BoundaryTextReconciler.removingDuplicatedPrefix(
+            XCTAssertEqual(BoundaryTextReconciler.duplicatedPrefixCharacterCount(
                 previous: previous, current: current
-            ), current)
+            ), length)
         }
     }
 
@@ -546,23 +511,26 @@ final class CaptionSessionTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(finals.first).end, 6.58, accuracy: 0.001)
     }
 
-    func testForcedBoundaryFinalDropsDuplicatedContinuationPrefix() async {
-        let recognizer = OverlappingBoundaryRecognizer()
-        let session = CaptionSession(recognizer: recognizer, translator: nil)
-        await session.append(audio(9))
-        await session.append(audio(0.4) + audio(0.8, amplitude: 0))
-        await session.finish()
-
-        var finals: [Caption] = []
-        for await event in session.events {
-            if let caption = caption(event), caption.stage == .final {
-                finals.append(caption)
+    func testForcedBoundaryPreservesRepeatedWordsOwnedByAdjacentSpans() async {
+        for words in [
+            ["Thank you.", "Thank you. Next question."],
+            ["It is very", "very important"],
+            ["はい。", "はい。次の質問です。"],
+        ] {
+            let session = CaptionSession(recognizer: BlockTextRecognizer(finals: words), translator: nil)
+            await session.append(audio(9))
+            await session.append(audio(0.4) + audio(0.8, amplitude: 0))
+            await session.finish()
+            var finals: [Caption] = []
+            for await event in session.events {
+                if let caption = caption(event), caption.stage == .final { finals.append(caption) }
             }
+            XCTAssertEqual(finals.map(\.source), words)
+            XCTAssertEqual(finals.first?.end, finals.last?.start)
         }
-        XCTAssertEqual(finals.map(\.source), ["This is a good thing", "continues here"])
     }
 
-    func testForcedBoundaryDraftsDoNotCommitDuplicatedOverlap() async throws {
+    func testForcedBoundaryDraftsPreserveRepetitionsInTheirOwnSpan() async throws {
         let recognizer = OverlappingBoundaryRecognizer()
         let session = CaptionSession(recognizer: recognizer, translator: nil)
         var events = session.events.makeAsyncIterator()
@@ -581,7 +549,7 @@ final class CaptionSessionTests: XCTestCase {
             let next = await nextCaption(&events)
             if next?.stage == .draft, next?.block == 2 { firstDraft = next }
         }
-        XCTAssertEqual(firstDraft?.source, "continues here")
+        XCTAssertEqual(firstDraft?.source, "thing continues here")
         XCTAssertNil(firstDraft?.committedSource)
 
         await session.append(audio(1.5))
@@ -592,8 +560,8 @@ final class CaptionSessionTests: XCTestCase {
                 secondDraft = next
             }
         }
-        XCTAssertEqual(secondDraft?.source, "continues here")
-        XCTAssertEqual(secondDraft?.committedSource, "continues")
+        XCTAssertEqual(secondDraft?.source, "thing continues here")
+        XCTAssertEqual(secondDraft?.committedSource, "thing continues")
 
         await session.append(audio(0.5, amplitude: 0))
         await session.finish()
@@ -602,7 +570,7 @@ final class CaptionSessionTests: XCTestCase {
             let next = await nextCaption(&events)
             if next?.stage == .final, next?.block == 2 { secondFinal = next }
         }
-        XCTAssertEqual(secondFinal?.source, "continues here")
+        XCTAssertEqual(secondFinal?.source, "thing continues here")
         while await events.next() != nil {}
     }
 

@@ -17,10 +17,13 @@ from runtime.cohere_asr_worker import (
     COHERE_ENGLISH,
     COHERE_JAPANESE,
     COMPLETE_FORCED_BOUNDARY,
+    TimedSegment,
+    Word,
     infer_language,
     main,
     read_request,
     serve,
+    trim_segment,
 )
 
 FORCED_BOUNDARY_FLAGS = BOUNDARY_CONTEXT | COMPLETE_FORCED_BOUNDARY
@@ -35,11 +38,23 @@ def frame(job=12, *, flags=0, span=(0, 0), prompt=b"", samples=(0.5, -0.25)):
     )
 
 
-def word(text, start, end):
+def word(text, start, end) -> Word:
     return {"word": text, "start": start, "end": end}
 
 
 class CohereWorkerTests(unittest.TestCase):
+    def test_timestamp_trim_assigns_each_repeated_word_once(self):
+        segment: TimedSegment = {
+            "text": "very very important",
+            "words": [
+                word("very", 0.0, 0.3),
+                word("very", 0.3, 0.6),
+                word("important", 0.6, 1.0),
+            ],
+        }
+        self.assertEqual(trim_segment(segment, 0.0, 0.3, " "), "very")
+        self.assertEqual(trim_segment(segment, 0.3, 1.0, " "), "very important")
+
     def test_transcript_mode_reaches_model_for_normal_and_alignment_retry_requests(
         self,
     ):
