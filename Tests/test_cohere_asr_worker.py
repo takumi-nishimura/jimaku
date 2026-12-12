@@ -15,11 +15,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from runtime.cohere_asr_worker import (
     BOUNDARY_CONTEXT,
     COHERE_ENGLISH,
+    COHERE_JAPANESE,
     COMPLETE_FORCED_BOUNDARY,
+    TimedSegment,
+    Word,
     infer_language,
     main,
     read_request,
     serve,
+    trim_segment,
 )
 
 FORCED_BOUNDARY_FLAGS = BOUNDARY_CONTEXT | COMPLETE_FORCED_BOUNDARY
@@ -34,11 +38,23 @@ def frame(job=12, *, flags=0, span=(0, 0), prompt=b"", samples=(0.5, -0.25)):
     )
 
 
-def word(text, start, end):
+def word(text, start, end) -> Word:
     return {"word": text, "start": start, "end": end}
 
 
 class CohereWorkerTests(unittest.TestCase):
+    def test_timestamp_trim_assigns_each_repeated_word_once(self):
+        segment: TimedSegment = {
+            "text": "very very important",
+            "words": [
+                word("very", 0.0, 0.3),
+                word("very", 0.3, 0.6),
+                word("important", 0.6, 1.0),
+            ],
+        }
+        self.assertEqual(trim_segment(segment, 0.0, 0.3, " "), "very")
+        self.assertEqual(trim_segment(segment, 0.3, 1.0, " "), "very important")
+
     def test_transcript_mode_reaches_model_for_normal_and_alignment_retry_requests(
         self,
     ):
@@ -287,6 +303,85 @@ class CohereWorkerTests(unittest.TestCase):
                     None if language == "ja" else 730,
                 )
                 self.assertEqual(len(calls), 1)
+
+    def test_forced_boundary_can_complete_a_japanese_phrase(self):
+        phrase = {
+            "text": "これは良いですが、次も確認します。",
+            "words": [
+                word("これは", 0.1, 0.2),
+                word("良い", 0.2, 0.5),
+                word("ですが", 0.5, 0.73),
+                word("次も", 0.8, 0.95),
+                word("確認します。", 0.95, 1.2),
+            ],
+        }
+        for language, hint in (
+            ("ja", 0),
+            ("auto", 0),
+            ("auto", COHERE_JAPANESE),
+        ):
+            with self.subTest(language=language, hint=hint):
+                events, calls = self.run_worker(
+                    frame(
+                        flags=FORCED_BOUNDARY_FLAGS | hint,
+                        span=(0, 550),
+                        samples=(0.0,) * 19200,
+                    ),
+                    [phrase],
+                    language,
+                )
+                self.assertEqual(events[1]["raw_text"], "これは良い")
+                self.assertEqual(events[1]["continuation_text"], "これは良いですが、")
+                self.assertEqual(events[1]["continuation_end_ms"], 730)
+                self.assertEqual(len(calls), 1)
+
+    def test_japanese_completion_allows_enough_pieces_for_a_verb_ending(self):
+        phrase = {
+            "text": "これは良いと思いますが、次も確認します。",
+            "words": [
+                word("これは", 0.1, 0.2),
+                word("良い", 0.2, 0.5),
+                word("と", 0.5, 0.62),
+                word("思い", 0.62, 0.78),
+                word("ます", 0.78, 0.94),
+                word("が", 0.94, 1.05),
+                word("次も", 1.1, 1.25),
+                word("確認します。", 1.25, 1.45),
+            ],
+        }
+        events, _ = self.run_worker(
+            frame(flags=FORCED_BOUNDARY_FLAGS, span=(0, 550), samples=(0.0,) * 23200),
+            [phrase],
+            "ja",
+        )
+        self.assertEqual(events[1]["raw_text"], "これは良い")
+        self.assertEqual(events[1]["continuation_text"], "これは良いと思いますが、")
+        self.assertEqual(events[1]["continuation_end_ms"], 1050)
+
+    def test_japanese_boundary_stays_put_without_a_nearby_phrase_break(self):
+        head = [word("これは", 0.1, 0.2), word("良い", 0.2, 0.5)]
+        for tail in (
+            [word("ですが", 0.5, 0.73), word("次も", 0.8, 0.95)],
+            [
+                word("ですが", 0.5, 0.62),
+                word("とても", 0.62, 0.8),
+                word("良いです、", 0.8, 1.16),
+                word("次も", 1.2, 1.3),
+            ],
+        ):
+            with self.subTest(tail=tail):
+                words = head + tail
+                events, _ = self.run_worker(
+                    frame(
+                        flags=FORCED_BOUNDARY_FLAGS,
+                        span=(0, 550),
+                        samples=(0.0,) * 22400,
+                    ),
+                    [{"text": "".join(w["word"] for w in words), "words": words}],
+                    "ja",
+                )
+                self.assertEqual(events[1]["raw_text"], "これは良い")
+                self.assertNotIn("continuation_text", events[1])
 
     def test_boundary_stays_put_without_a_nearby_supported_break(self):
         head = [word("A", 0.1, 0.2), word("good", 0.2, 0.5)]

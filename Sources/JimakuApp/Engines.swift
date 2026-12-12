@@ -275,7 +275,7 @@ actor ASRWorkerRecognizer: ContextualSpeechRecognizer, ForcedBoundarySpeechRecog
         if window.stage == .draft { flags |= Self.flagDraft }
         if window.hasBoundaryContext { flags |= Self.flagBoundaryContext }
         if completeForcedBoundary { flags |= Self.flagCompleteForcedBoundary }
-        if useVad { flags |= Self.flagUseVad }
+        if useVad, !window.requiresWholeWindowDecoding { flags |= Self.flagUseVad }
         if shareDetectedLanguage {
             // Both models decode with the session's language lock. With no lock,
             // ignore either worker's previous hypothesis and detect again.
@@ -396,6 +396,33 @@ actor ASRWorkerRecognizer: ContextualSpeechRecognizer, ForcedBoundarySpeechRecog
             out.append(contentsOf: encoded)
         }
         return out
+    }
+}
+
+/// Identity wrapper used only when the worker really decodes draft and final
+/// windows through the same model and same inference path.
+struct FinalQualityDraftASRRecognizer: DraftRecognitionReusable, ContextualSpeechRecognizer,
+    ForcedBoundarySpeechRecognizer, LanguageDetectionResetting {
+    let base: ASRWorkerRecognizer
+
+    func recognize(_ window: AudioWindow) async throws -> String {
+        try await base.recognize(window)
+    }
+
+    func recognize(_ window: AudioWindow, prompt: String) async throws -> String {
+        try await base.recognize(window, prompt: prompt)
+    }
+
+    func recognizeWithLanguage(_ window: AudioWindow) async throws -> DetectedSpeech {
+        try await base.recognizeWithLanguage(window)
+    }
+
+    func recognizeCompletingForcedBoundary(_ window: AudioWindow) async throws -> DetectedSpeech {
+        try await base.recognizeCompletingForcedBoundary(window)
+    }
+
+    func resetLanguageDetection() async {
+        await base.resetLanguageDetection()
     }
 }
 

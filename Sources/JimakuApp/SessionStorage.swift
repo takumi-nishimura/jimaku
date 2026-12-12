@@ -34,6 +34,8 @@ struct SessionEvent: Encodable {
     var source: String?
     var language: String?
     var translation: String?
+    var committedSource: String?
+    var committedTranslation: String?
     var turns: [SpeakerTurn]?
     var status: String?
     var message: String?
@@ -147,7 +149,9 @@ final class SessionStorage {
             utterance: caption.block, revision: caption.revision, start: caption.start, end: caption.end,
             source: caption.translation == nil ? caption.source : nil,
             language: caption.sourceLanguage?.rawValue ?? (metadata.language == "auto" ? nil : metadata.language),
-            translation: caption.translation
+            translation: caption.translation,
+            committedSource: caption.committedSource,
+            committedTranslation: caption.committedTranslation
         ))
     }
 

@@ -21,6 +21,7 @@
 #include <cstring>
 #include <iomanip>
 #include <locale>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -390,12 +391,208 @@ inline int compute_audio_ctx(uint32_t sample_count, uint32_t hint, bool is_draft
 }
 
 // Check whether a whisper centisecond span [t0_cs, t1_cs] has its midpoint
-// inside [span_start_ms, span_end_ms].
+// inside the half-open ownership span [span_start_ms, span_end_ms).
 inline bool midpoint_in_span_ms(int64_t t0_cs, int64_t t1_cs,
                                 uint32_t span_start_ms, uint32_t span_end_ms) {
     const double mid_ms = (static_cast<double>(t0_cs) + static_cast<double>(t1_cs)) * 0.5 * 10.0;
     return mid_ms >= static_cast<double>(span_start_ms) &&
-           mid_ms <= static_cast<double>(span_end_ms);
+           mid_ms < static_cast<double>(span_end_ms);
+}
+
+struct BoundaryTokenPiece {
+    std::string text;
+    int64_t t0_cs = 0;
+    int64_t t1_cs = 0;
+    double plog = 0.0;
+};
+
+struct BoundaryTrimResult {
+    std::string text;
+    double avg_logprob = 0.0;
+    int64_t t0_cs = 0;
+    int64_t t1_cs = 0;
+    int kept_token_count = 0;
+};
+
+inline bool boundary_token_timestamps_reliable(const std::vector<BoundaryTokenPiece>& pieces) {
+    bool any_text = false;
+    int64_t previous_t0 = std::numeric_limits<int64_t>::min();
+    int64_t first_t0 = std::numeric_limits<int64_t>::max();
+    int64_t last_t1 = std::numeric_limits<int64_t>::min();
+    for (const BoundaryTokenPiece& piece : pieces) {
+        if (piece.text.empty()) {
+            continue;
+        }
+        any_text = true;
+        if (piece.t0_cs < 0 || piece.t1_cs < piece.t0_cs) {
+            return false;
+        }
+        if (previous_t0 != std::numeric_limits<int64_t>::min() && piece.t0_cs < previous_t0) {
+            return false;
+        }
+        previous_t0 = piece.t0_cs;
+        first_t0 = std::min(first_t0, piece.t0_cs);
+        last_t1 = std::max(last_t1, piece.t1_cs);
+    }
+    return any_text && last_t1 > first_t0;
+}
+
+// Returns the length of the valid UTF-8 sequence starting at pos, or zero for
+// invalid input. The explicit leading-byte checks reject overlong sequences,
+// UTF-16 surrogates, and scalar values above U+10FFFF.
+inline size_t valid_utf8_sequence_length(const std::string& text, size_t pos) {
+    if (pos >= text.size()) {
+        return 0;
+    }
+    const auto byte = [&](size_t offset) {
+        return static_cast<unsigned char>(text[pos + offset]);
+    };
+    const auto continuation = [&](size_t offset) {
+        const unsigned char c = byte(offset);
+        return c >= 0x80 && c <= 0xbf;
+    };
+    const unsigned char first = byte(0);
+    if (first <= 0x7f) {
+        return 1;
+    }
+    const size_t remaining = text.size() - pos;
+    if (first >= 0xc2 && first <= 0xdf) {
+        return remaining >= 2 && continuation(1) ? 2 : 0;
+    }
+    if (first == 0xe0) {
+        return remaining >= 3 && byte(1) >= 0xa0 && byte(1) <= 0xbf && continuation(2) ? 3 : 0;
+    }
+    if ((first >= 0xe1 && first <= 0xec) || (first >= 0xee && first <= 0xef)) {
+        return remaining >= 3 && continuation(1) && continuation(2) ? 3 : 0;
+    }
+    if (first == 0xed) {
+        return remaining >= 3 && byte(1) >= 0x80 && byte(1) <= 0x9f && continuation(2) ? 3 : 0;
+    }
+    if (first == 0xf0) {
+        return remaining >= 4 && byte(1) >= 0x90 && byte(1) <= 0xbf && continuation(2) && continuation(3) ? 4 : 0;
+    }
+    if (first >= 0xf1 && first <= 0xf3) {
+        return remaining >= 4 && continuation(1) && continuation(2) && continuation(3) ? 4 : 0;
+    }
+    if (first == 0xf4) {
+        return remaining >= 4 && byte(1) >= 0x80 && byte(1) <= 0x8f && continuation(2) && continuation(3) ? 4 : 0;
+    }
+    return 0;
+}
+
+inline bool is_valid_utf8(const std::string& text) {
+    size_t pos = 0;
+    while (pos < text.size()) {
+        const size_t length = valid_utf8_sequence_length(text, pos);
+        if (length == 0) {
+            return false;
+        }
+        pos += length;
+    }
+    return true;
+}
+
+// Select whole UTF-8 scalar values rather than byte-level token pieces. A
+// scalar split across pieces is assigned using the midpoint of the combined
+// time interval of every piece that contributes one of its bytes. If the full
+// token text itself is not valid UTF-8, return false so the caller can use its
+// segment-level fallback instead of emitting malformed JSON text.
+inline bool trim_boundary_tokens_utf8(const std::vector<BoundaryTokenPiece>& pieces,
+                                      uint32_t span_start_ms,
+                                      uint32_t span_end_ms,
+                                      BoundaryTrimResult& out) {
+    out = BoundaryTrimResult{};
+    if (!boundary_token_timestamps_reliable(pieces)) {
+        return false;
+    }
+
+    std::string combined;
+    std::vector<size_t> offsets;
+    offsets.reserve(pieces.size() + 1);
+    offsets.push_back(0);
+    for (const BoundaryTokenPiece& piece : pieces) {
+        combined += piece.text;
+        offsets.push_back(combined.size());
+    }
+    if (combined.empty()) {
+        return true;
+    }
+
+    std::vector<bool> kept(pieces.size(), false);
+    int64_t kept_t0 = std::numeric_limits<int64_t>::max();
+    int64_t kept_t1 = std::numeric_limits<int64_t>::min();
+    size_t pos = 0;
+    while (pos < combined.size()) {
+        const size_t length = valid_utf8_sequence_length(combined, pos);
+        if (length == 0) {
+            return false;
+        }
+        const size_t end = pos + length;
+        size_t first_piece = pieces.size();
+        size_t last_piece = pieces.size();
+        for (size_t index = 0; index < pieces.size(); ++index) {
+            if (offsets[index] < end && pos < offsets[index + 1]) {
+                if (first_piece == pieces.size()) {
+                    first_piece = index;
+                }
+                last_piece = index;
+            }
+        }
+        if (first_piece == pieces.size()) {
+            return false;
+        }
+
+        int64_t unit_t0 = std::numeric_limits<int64_t>::max();
+        int64_t unit_t1 = std::numeric_limits<int64_t>::min();
+        for (size_t index = first_piece; index <= last_piece; ++index) {
+            unit_t0 = std::min(unit_t0, pieces[index].t0_cs);
+            unit_t1 = std::max(unit_t1, pieces[index].t1_cs);
+        }
+        if (midpoint_in_span_ms(unit_t0, unit_t1, span_start_ms, span_end_ms)) {
+            out.text.append(combined, pos, length);
+            for (size_t index = first_piece; index <= last_piece; ++index) {
+                kept[index] = true;
+            }
+            kept_t0 = std::min(kept_t0, unit_t0);
+            kept_t1 = std::max(kept_t1, unit_t1);
+        }
+        pos = end;
+    }
+
+    double logprob_sum = 0.0;
+    for (size_t index = 0; index < pieces.size(); ++index) {
+        if (!kept[index]) {
+            continue;
+        }
+        logprob_sum += pieces[index].plog;
+        ++out.kept_token_count;
+    }
+    if (out.kept_token_count > 0) {
+        out.avg_logprob = logprob_sum / static_cast<double>(out.kept_token_count);
+        out.t0_cs = kept_t0;
+        out.t1_cs = std::max(kept_t0, kept_t1);
+    }
+    return true;
+}
+
+// Without trustworthy token timestamps, keep a whole segment only when its
+// midpoint is owned by the target span and at least half of its duration
+// overlaps that span. This avoids copying a long boundary-crossing segment
+// wholesale into whichever side happens to contain its midpoint.
+inline bool segment_fallback_in_span(int64_t t0_cs, int64_t t1_cs,
+                                     uint32_t span_start_ms, uint32_t span_end_ms) {
+    if (t0_cs < 0 || t1_cs <= t0_cs || span_end_ms <= span_start_ms ||
+        !midpoint_in_span_ms(t0_cs, t1_cs, span_start_ms, span_end_ms)) {
+        return false;
+    }
+    const double segment_start_ms = static_cast<double>(t0_cs) * 10.0;
+    const double segment_end_ms = static_cast<double>(t1_cs) * 10.0;
+    const double overlap_ms = std::max(
+        0.0,
+        std::min(segment_end_ms, static_cast<double>(span_end_ms)) -
+            std::max(segment_start_ms, static_cast<double>(span_start_ms)));
+    const double duration_ms = segment_end_ms - segment_start_ms;
+    return overlap_ms * 2.0 >= duration_ms;
 }
 
 inline std::string json_escape(const std::string& in) {

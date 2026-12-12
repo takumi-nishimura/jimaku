@@ -493,23 +493,37 @@ private final class LiveSession {
         let emitTranslationPartials = !options.headless || options.json
         let translationSettings = CaptionTranslationSettings(translateDrafts: !options.translateFinalOnly)
         let hasAlignedContinuations = options.engine == .cohere
+        // Cohere drafts use the primary worker unless Nano was explicitly loaded.
+        // whisper.cpp drafts intentionally use cheaper decode parameters even when
+        // no separate draft model exists, so they are not final-quality reusable.
+        let draftDecodeIsFinalQuality = options.engine == .cohere && draftModel == nil
+        let speechRecognizer: any SpeechRecognizer
+        let detectingRecognizer: any LanguageDetectingSpeechRecognizer
+        if draftDecodeIsFinalQuality {
+            let reusableRecognizer = FinalQualityDraftASRRecognizer(base: recognizer)
+            speechRecognizer = reusableRecognizer
+            detectingRecognizer = reusableRecognizer
+        } else {
+            speechRecognizer = recognizer
+            detectingRecognizer = recognizer
+        }
         let session: CaptionSession
         if let fixedLanguage {
             session = CaptionSession(
-                recognizer: recognizer, translator: translators[fixedLanguage],
+                recognizer: speechRecognizer, translator: translators[fixedLanguage],
                 emitTranslationPartials: emitTranslationPartials,
                 enableDrafts: options.enableDrafts,
                 previewForcedContinuations: hasAlignedContinuations,
-                completeEnglishForcedBoundaries: hasAlignedContinuations && fixedLanguage == .english,
+                completeForcedBoundaries: hasAlignedContinuations,
                 translationSettings: translationSettings, onTiming: timingHandler
             )
         } else {
             session = CaptionSession(
-                detecting: recognizer, translators: translators,
+                detecting: detectingRecognizer, translators: translators,
                 emitTranslationPartials: emitTranslationPartials,
                 enableDrafts: options.enableDrafts,
                 previewForcedContinuations: hasAlignedContinuations,
-                completeEnglishForcedBoundaries: hasAlignedContinuations,
+                completeForcedBoundaries: hasAlignedContinuations,
                 translationSettings: translationSettings, onTiming: timingHandler
             )
         }

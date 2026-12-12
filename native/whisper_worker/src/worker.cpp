@@ -547,55 +547,40 @@ int main(int argc, char** argv) {
             double avg_logprob = 0.0;
 
             if (apply_boundary_trim) {
-                bool token_ts_populated = false;
+                std::vector<jimaku_whisper::BoundaryTokenPiece> token_pieces;
                 if (params.token_timestamps && n_tokens > 0) {
+                    token_pieces.reserve(static_cast<size_t>(n_tokens));
                     for (int t = 0; t < n_tokens; ++t) {
                         const whisper_token_data td = accessor.token_data(i, t);
                         if (td.id >= eot_token) {
                             continue;
                         }
-                        if (td.t0 >= 0 && td.t1 >= td.t0 && (td.t0 > 0 || td.t1 > 0 || seg_t1 == 0)) {
-                            token_ts_populated = true;
-                            break;
-                        }
+                        const char* tok_text = accessor.token_text(i, t);
+                        token_pieces.push_back({
+                            tok_text ? std::string(tok_text) : std::string(),
+                            td.t0,
+                            td.t1,
+                            td.plog,
+                        });
                     }
                 }
 
-                if (token_ts_populated) {
-                    std::string trimmed_text;
-                    double kept_logprob_sum = 0.0;
-                    int kept_tokens = 0;
-                    int64_t kept_t0 = std::numeric_limits<int64_t>::max();
-                    int64_t kept_t1 = std::numeric_limits<int64_t>::min();
-
-                    for (int t = 0; t < n_tokens; ++t) {
-                        const whisper_token_data td = accessor.token_data(i, t);
-                        if (td.id >= eot_token) {
-                            continue;
-                        }
-                        if (jimaku_whisper::midpoint_in_span_ms(
-                                td.t0, td.t1, live_meta.span_start_ms, live_meta.span_end_ms)) {
-                            const char* tok_text = accessor.token_text(i, t);
-                            if (tok_text) {
-                                trimmed_text += tok_text;
-                            }
-                            kept_logprob_sum += td.plog;
-                            ++kept_tokens;
-                            kept_t0 = std::min(kept_t0, td.t0);
-                            kept_t1 = std::max(kept_t1, td.t1);
-                        }
-                    }
-
-                    if (kept_tokens == 0 || trimmed_text.empty()) {
+                jimaku_whisper::BoundaryTrimResult trimmed;
+                if (!token_pieces.empty() &&
+                    jimaku_whisper::trim_boundary_tokens_utf8(
+                        token_pieces, live_meta.span_start_ms, live_meta.span_end_ms, trimmed)) {
+                    if (trimmed.text.empty()) {
                         continue;
                     }
-                    seg_text = std::move(trimmed_text);
-                    avg_logprob = kept_logprob_sum / static_cast<double>(kept_tokens);
-                    seg_t0 = kept_t0;
-                    seg_t1 = std::max(kept_t0, kept_t1);
+                    seg_text = std::move(trimmed.text);
+                    avg_logprob = trimmed.avg_logprob;
+                    seg_t0 = trimmed.t0_cs;
+                    seg_t1 = trimmed.t1_cs;
                 } else {
-                    // Fallback to segment midpoint when token timestamps are not active or not populated.
-                    if (!jimaku_whisper::midpoint_in_span_ms(
+                    // Without trustworthy token timestamps, use the segment only
+                    // when most of it belongs to this ownership span.
+                    if (!jimaku_whisper::is_valid_utf8(seg_text) ||
+                        !jimaku_whisper::segment_fallback_in_span(
                             seg_t0, seg_t1, live_meta.span_start_ms, live_meta.span_end_ms)) {
                         continue;
                     }
