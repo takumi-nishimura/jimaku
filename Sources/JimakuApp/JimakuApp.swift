@@ -3,6 +3,76 @@ import Darwin
 import Foundation
 import JimakuCore
 
+private final class MachineReadableReporter {
+    private struct Line: Encodable {
+        let protocolName = "jimaku-machine-readable"
+        let version = 1
+        let provider = "jimaku"
+        let state: String
+        var session: String?
+        var status: String?
+        var reason: String?
+        var inputSeconds: Double?
+        var coverageSeconds: Double?
+        var unprocessedSeconds: Double?
+        var utterances: Int?
+        var translations: Int?
+        var inputGaps: Int?
+        var unprocessedRanges: Int?
+
+        enum CodingKeys: String, CodingKey {
+            case protocolName = "protocol"
+            case version, provider, state, session, status, reason
+            case inputSeconds, coverageSeconds, unprocessedSeconds
+            case utterances, translations, inputGaps, unprocessedRanges
+        }
+    }
+
+    private let encoder = JSONEncoder()
+    private var session: String?
+    private var ended = false
+
+    func state(_ state: String) {
+        emit(Line(state: state, session: session))
+    }
+
+    func sessionOpened(_ session: String) {
+        self.session = session
+        emit(Line(state: "session_open", session: session))
+    }
+
+    func end(status: String, reason: String) {
+        end(SessionEndSummary(
+            status: status, reason: reason, end: 0, coverageSeconds: 0, unprocessedSeconds: 0,
+            utterances: 0, translations: 0, inputGaps: 0, unprocessedRanges: 0
+        ), includeCounts: false)
+    }
+
+    func end(_ summary: SessionEndSummary, includeCounts: Bool = true) {
+        guard !ended else { return }
+        ended = true
+        emit(Line(
+            state: "ended",
+            session: session,
+            status: summary.status,
+            reason: summary.reason,
+            inputSeconds: includeCounts ? summary.end : nil,
+            coverageSeconds: includeCounts ? summary.coverageSeconds : nil,
+            unprocessedSeconds: includeCounts ? summary.unprocessedSeconds : nil,
+            utterances: includeCounts ? summary.utterances : nil,
+            translations: includeCounts ? summary.translations : nil,
+            inputGaps: includeCounts ? summary.inputGaps : nil,
+            unprocessedRanges: includeCounts ? summary.unprocessedRanges : nil
+        ))
+    }
+
+    private func emit(_ line: Line) {
+        guard var data = try? encoder.encode(line) else { return }
+        data.append(10)
+        try? FileHandle.standardOutput.write(contentsOf: data)
+    }
+}
+
 private struct LiveOptions {
     var source = "auto"
     var target: String? = "ja"
@@ -23,6 +93,7 @@ private struct LiveOptions {
     var draftsOverride: Bool?
     var draftModel: String?
     var translateFinalOnly = false
+    var machineReadable = false
 
     init(_ args: [String], defaults: SessionMetadata? = nil) throws {
         var index = 0
@@ -30,7 +101,7 @@ private struct LiveOptions {
         if let defaults {
             source = defaults.language
             target = defaults.target == "off" ? nil : defaults.target
-            if let storedEngine = defaults.engine, let selected = ASREngine(rawValue: storedEngine) {
+            if let selected = ASREngine(rawValue: defaults.engine) {
                 engine = selected
             }
             speakers = defaults.speakers
@@ -65,6 +136,9 @@ private struct LiveOptions {
                 draftsOverride = false
             case "--json":
                 json = true
+            case "--machine-readable":
+                machineReadable = true
+                headless = true
             case "--timing":
                 timing = true
             case "--translate-final-only":
@@ -136,6 +210,11 @@ private struct LiveOptions {
                 throw JimakuError("--whole-file と \(incompatible.joined(separator: "，")) は同時に指定できない．")
             }
         }
+        if machineReadable {
+            guard !json else { throw JimakuError("--machine-readable と --json は同時に指定できない．") }
+            guard !timing else { throw JimakuError("--machine-readable と --timing は同時に指定できない．") }
+            guard !checkAudio else { throw JimakuError("--machine-readable と --check-audio は同時に指定できない．") }
+        }
         if source == "auto", !targetSpecified {
             target = "auto"
         } else if source != "auto", source == target {
@@ -191,6 +270,8 @@ enum RuntimePaths {
 struct Jimaku {
     @MainActor
     static func main() {
+        // Restrict recordings, journals and diagnostics from creation, including child workers.
+        umask(0o077)
         signal(SIGPIPE, SIG_IGN)
         var arguments = Array(CommandLine.arguments.dropFirst())
         if arguments.first == "live" { arguments.removeFirst() }
@@ -204,10 +285,10 @@ struct Jimaku {
                    [--cohere-transcript-mode verbatim|clean]
                    [--headless] [--drafts] [--no-drafts]
                    [--json] [--timing] [--check-audio] [--translate-final-only]
-                   [--save [DIRECTORY] [--record] [--speakers]]
+                   [--machine-readable] [--save [DIRECTORY] [--record] [--speakers]]
             jimaku reprocess DIRECTORY [--engine whispercpp|cohere] [--from auto|en|ja]
                    [--to auto|en|ja|off] [--speakers|--no-speakers] [--json] [--timing]
-                   [--whole-file] [--cohere-transcript-mode verbatim|clean]
+                   [--machine-readable] [--whole-file] [--cohere-transcript-mode verbatim|clean]
 
             Use --engine cohere --draft-model nano for Nano drafts.
             Cohere transcript mode defaults to verbatim.
@@ -223,7 +304,12 @@ struct Jimaku {
                     throw JimakuError("Specify the saved session directory.")
                 }
                 let directory = URL(fileURLWithPath: arguments[1], isDirectory: true)
-                let metadata = try SessionStorage.metadata(in: directory)
+                if !arguments.contains("--machine-readable") {
+                    try SessionStorage.requireOrdinarySession(directory)
+                }
+                let metadata = try SessionStorage.metadata(
+                    in: directory, allowLegacy: !arguments.contains("--machine-readable")
+                )
                 let audio = directory.appendingPathComponent("audio.caf")
                 guard metadata.recording, FileManager.default.isReadableFile(atPath: audio.path),
                       FileManager.default.isReadableFile(atPath: directory.appendingPathComponent("end.json").path)
@@ -248,6 +334,9 @@ struct Jimaku {
                   !options.checkAudio || options.save == nil else {
                 throw JimakuError("--record and --speakers require --save, which cannot be used with --check-audio.")
             }
+            guard !options.machineReadable || options.save != nil else {
+                throw JimakuError("--machine-readable requires --save.")
+            }
             let state = RuntimePaths.resolveStateDirectory()
             let application = options.headless ? nil : NSApplication.shared
             application?.setActivationPolicy(.accessory)
@@ -265,7 +354,11 @@ struct Jimaku {
             }
             if let application { application.run() } else { dispatchMain() }
         } catch {
-            printError(error.localizedDescription)
+            if arguments.contains("--machine-readable") {
+                MachineReadableReporter().end(status: "failed", reason: "invalid_arguments")
+            } else {
+                printError(error.localizedDescription)
+            }
             exit(1)
         }
     }
@@ -287,11 +380,44 @@ private final class LiveSession {
     private var asrWorker: ASRWorkerRecognizer?
     private var mlx: MLXTranslator?
     private var wholeFileAudio: WholeFileAudio?
+    private var diagnostics: BackendDiagnostics?
+    private let machineReporter: MachineReadableReporter?
 
     init(options: LiveOptions, stateDirectory: URL, overlay: CaptionOverlay?) {
         self.options = options
         self.stateDirectory = stateDirectory
         self.overlay = overlay
+        machineReporter = options.machineReadable ? MachineReadableReporter() : nil
+    }
+
+    private func diagnostic(_ message: String) {
+        if let diagnostics {
+            diagnostics.write(message)
+        } else if !options.machineReadable {
+            printError(message)
+        }
+    }
+
+    private func failureReason(for error: Error) -> String {
+        (error as? JimakuError)?.failureReason ?? "processing_failure"
+    }
+
+    private func finishStorage(
+        _ storage: SessionStorage?, status: String, reason: String? = nil, message: String? = nil
+    ) throws {
+        guard let storage else {
+            if machineReporter != nil {
+                machineReporter?.end(status: status, reason: reason ?? (status == "stopped" ? "user_stop" : "processing_failure"))
+            }
+            return
+        }
+        do {
+            let summary = try storage.finish(status: status, reason: reason, message: message)
+            machineReporter?.end(summary)
+        } catch {
+            machineReporter?.end(status: "failed", reason: "storage_failure")
+            throw error
+        }
     }
 
     func requestStop() {
@@ -307,6 +433,7 @@ private final class LiveSession {
 
     func run() async -> Int32 {
         installSignals()
+        machineReporter?.state("starting")
         let status: Int32
         do {
             if options.checkAudio {
@@ -316,13 +443,17 @@ private final class LiveSession {
             }
             status = 0
         } catch {
-            if !interrupted { printError(error.localizedDescription) }
+            if !interrupted { diagnostic(error.localizedDescription) }
             status = userQuit ? 0 : (interrupted ? 130 : 1)
+            if status != 0 {
+                machineReporter?.end(status: "failed", reason: failureReason(for: error))
+            }
         }
         input?.stop()
         if let asr = asrWorker { await asr.stop() }
         if let mlx { await mlx.stop() }
         overlay?.close()
+        diagnostics?.close()
         signals.forEach { $0.cancel() }
         return status
     }
@@ -411,21 +542,33 @@ private final class LiveSession {
                 segmentation: options.wholeFile ? "whole-file" : nil
             )
         }
-        if let storage { printError("Session: \(storage.directory.path)") }
+        diagnostics = BackendDiagnostics(sessionDirectory: storage?.directory, machineReadable: options.machineReadable)
+        if let storage {
+            machineReporter?.sessionOpened(storage.id)
+            diagnostic("Session: \(storage.directory.path)")
+        }
         do {
             try await stream(storage: storage)
         } catch {
-            try storage?.finish(status: "failed", message: error.localizedDescription)
+            try finishStorage(
+                storage,
+                status: "failed",
+                reason: failureReason(for: error),
+                message: error.localizedDescription
+            )
             throw error
         }
-        try storage?.finish(status: interrupted ? "stopped" : "complete")
+        try finishStorage(storage, status: interrupted ? "stopped" : "complete")
     }
 
     private func stream(storage: SessionStorage?) async throws {
         let state = stateDirectory
         let models = state.appendingPathComponent("models")
         if options.wholeFile {
-            wholeFileAudio = try WholeFileAudio(state: state, models: models)
+            wholeFileAudio = try WholeFileAudio(
+                state: state, models: models,
+                errorOutput: diagnostics?.processStandardError ?? .standardError
+            )
         }
         defer {
             wholeFileAudio?.close()
@@ -435,25 +578,44 @@ private final class LiveSession {
 
         // Launch translator subprocess concurrently with ASR engine loading.
         if options.target != nil {
-            mlx = try MLXTranslator(state: state, models: models)
+            do {
+                mlx = try MLXTranslator(
+                    state: state, models: models,
+                    errorOutput: diagnostics?.processStandardError ?? .standardError
+                )
+            } catch {
+                throw JimakuError(error.localizedDescription, failureReason: "translator_unavailable")
+            }
         }
 
         let draftModel = options.engine == .cohere && !options.enableDrafts ? nil : options.draftModel
-        let recognizer = try ASRWorkerRecognizer(
-            engine: options.engine,
-            state: state,
-            models: models,
-            language: options.source,
-            enableVad: options.enableVad,
-            draftModel: draftModel,
-            cohereTranscriptMode: options.cohereTranscriptMode ?? .verbatim
-        )
-        asrWorker = recognizer
-        try await recognizer.waitUntilReady()
+        let recognizer: ASRWorkerRecognizer
+        do {
+            recognizer = try ASRWorkerRecognizer(
+                engine: options.engine,
+                state: state,
+                models: models,
+                language: options.source,
+                enableVad: options.enableVad,
+                draftModel: draftModel,
+                cohereTranscriptMode: options.cohereTranscriptMode ?? .verbatim,
+                errorOutput: diagnostics?.processStandardError ?? .standardError
+            )
+            asrWorker = recognizer
+            try await recognizer.waitUntilReady()
+        } catch {
+            if interrupted { return }
+            throw JimakuError(error.localizedDescription, failureReason: "asr_worker_unavailable")
+        }
         guard !interrupted else { return }
         if let worker = mlx {
             overlay?.status("翻訳モデルの準備完了を待っています")
-            try await worker.waitUntilReady()
+            do {
+                try await worker.waitUntilReady()
+            } catch {
+                if interrupted { return }
+                throw error
+            }
         }
         guard !interrupted else { return }
 
@@ -527,8 +689,16 @@ private final class LiveSession {
                 translationSettings: translationSettings, onTiming: timingHandler
             )
         }
-        let speakers = options.speakers ? storage.map { SpeakerAnalysis(state: state, storage: $0) } : nil
-        let source = try startInput()
+        let speakers = options.speakers ? storage.map {
+            SpeakerAnalysis(state: state, storage: $0, diagnostics: diagnostics)
+        } : nil
+        let source: any AudioInput
+        do {
+            source = try startInput()
+        } catch {
+            throw JimakuError(error.localizedDescription, failureReason: "input_unavailable")
+        }
+        machineReporter?.state("running")
         if let wholeFileAudio {
             do {
                 try await processWholeFile(
@@ -550,7 +720,7 @@ private final class LiveSession {
             waitMessage = "再生音声を待っています"
         }
         overlay?.status(waitMessage)
-        printError("字幕を開始した．停止は Ctrl+C またはメニューバーの「終了」．")
+        diagnostic("字幕を開始した．停止は Ctrl+C またはメニューバーの「終了」．")
         var receivedAudio = false
         var receivedSignal = false
         var checkingInput = true
@@ -561,14 +731,17 @@ private final class LiveSession {
             guard !interrupted, !receivedSignal else { return }
             let message = receivedAudio ? "無音データを受信しています" : "音声データが届いていません"
             overlay?.status(message)
-            printError("\(message)．\(checkAudioCmd) で取得状況を確認できる．")
+            diagnostic("\(message)．\(checkAudioCmd) で取得状況を確認できる．")
         }
         let feed = Task { @MainActor in
             do {
                 for try await packet in source.samples {
                     let samples = packet.samples
                     if let storage, let gap = packet.missingSeconds {
-                        try storage.append(SessionEvent(kind: "input_gap", start: storage.duration, missingSeconds: gap))
+                        try storage.append(SessionEvent(
+                            kind: "input_gap", start: storage.duration, missingSeconds: gap,
+                            startSample: storage.samples, reason: "capture_loss"
+                        ))
                     }
                     if checkingInput, !samples.isEmpty {
                         receivedAudio = true
@@ -612,7 +785,7 @@ private final class LiveSession {
         storage: SessionStorage?, speakers: SpeakerAnalysis?
     ) async throws {
         defer { source.stop() }
-        printError("録音全体を読み込み，発話区間を確定する．")
+        diagnostic("録音全体を読み込み，発話区間を確定する．")
         for try await packet in source.samples {
             try audio.append(packet.samples)
             try storage?.append(packet.samples)
@@ -630,18 +803,22 @@ private final class LiveSession {
         if options.timing {
             let elapsed = started.duration(to: .now)
             let milliseconds = elapsed.components.seconds * 1_000 + elapsed.components.attoseconds / 1_000_000_000_000_000
-            printError("[timing] segmentation whole-file utterances=\(utterances.count) elapsed=\(milliseconds)ms")
+            diagnostic("[timing] segmentation whole-file utterances=\(utterances.count) elapsed=\(milliseconds)ms")
         }
 
         // The utterance producer and caption consumer advance together, as in causal replay.
         let feed = Task { @MainActor in
             do {
                 for (index, span) in utterances.enumerated() {
-                    guard !Task.isCancelled, !interrupted else { break }
+                    guard !Task.isCancelled, !interrupted else {
+                        // Finish at the last submitted span, leaving the suffix unprocessed.
+                        await session.finish()
+                        return
+                    }
                     let samples = try audio.samples(in: span)
                     await session.appendFinalUtterance(samples, block: index + 1, start: span.lowerBound)
                 }
-                await session.finish()
+                await session.finish(inputEnd: audio.totalSamples)
             } catch {
                 await session.finish()
                 throw error
@@ -668,7 +845,9 @@ private final class LiveSession {
                     .map { translators[$0] != nil } ?? false
                 overlay?.update(caption, expectsTranslation: expectsTranslation)
                 try storage?.append(caption)
-                if options.json {
+                if options.machineReadable {
+                    break
+                } else if options.json {
                     var json = try encoder.encode(caption)
                     json.append(10)
                     try FileHandle.standardOutput.write(contentsOf: json)
@@ -676,8 +855,27 @@ private final class LiveSession {
                     (!expectsTranslation || caption.translation != nil) {
                     print(caption.translation ?? caption.source)
                 }
-            case .failure(let message):
-                throw JimakuError(message)
+            case .asrCoverage(let coverage):
+                let rate = Double(AudioWindows.sampleRate)
+                try storage?.append(SessionEvent(
+                    kind: "asr_coverage",
+                    start: Double(coverage.startSample) / rate,
+                    end: Double(coverage.endSample) / rate,
+                    startSample: coverage.startSample,
+                    endSample: coverage.endSample
+                ))
+            case .inputUnprocessed(let unprocessed):
+                let rate = Double(AudioWindows.sampleRate)
+                try storage?.append(SessionEvent(
+                    kind: "input_unprocessed",
+                    start: Double(unprocessed.startSample) / rate,
+                    end: Double(unprocessed.endSample) / rate,
+                    startSample: unprocessed.startSample,
+                    endSample: unprocessed.endSample,
+                    reason: unprocessed.reason.rawValue
+                ))
+            case .failure(let failure):
+                throw JimakuError(failure.message, failureReason: failure.reason.rawValue)
             }
         }
     }

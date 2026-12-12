@@ -7,8 +7,27 @@ from pathlib import Path
 
 
 def watch(directory: Path, cursor: int, wait: float, limit: int) -> dict:
+    directory = directory.resolve(strict=True)
+    for path in (directory, *directory.parents):
+        if not path.name:
+            continue
+        if path.name == "jimaku-providers":
+            raise ValueError("This recording is reserved for local minutes")
+        for marker in (
+            path / ".confidential",
+            path.with_name(f".{path.name}.confidential"),
+        ):
+            try:
+                marker.lstat()
+            except FileNotFoundError:
+                continue
+            raise ValueError("This recording is reserved for local minutes")
     metadata = json.loads((directory / "session.json").read_bytes())
-    if metadata["schema"] != 1:
+    schema = metadata["schema"]
+    if type(schema) is not int or not (
+        (schema == 1 and "provider" not in metadata)
+        or (schema == 2 and metadata.get("provider") == "jimaku")
+    ):
         raise ValueError("Unsupported session schema")
     deadline = time.monotonic() + wait
     terminal = directory / "end.json"
