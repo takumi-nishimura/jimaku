@@ -64,6 +64,7 @@ expect "$(printf 'launched\n<--engine>\n<cohere>\n<--draft-model>\n<nano>')" \
     --engine cohere --draft-model nano
 expect "$(printf 'launched\n<--engine>\n<whispercpp>')" --engine whispercpp
 expect "$(printf 'launched\n<--translate-final-only>')" --translate-final-only
+expect "$(printf 'launched\n<--machine-readable>')" --machine-readable
 "$cli" --help | grep -Fqx 'Live captions and two-way English–Japanese translation for macOS'
 "$cli" --help | grep -Fq -- '[--draft-model MODEL]'
 "$cli" --help | grep -Fq -- '[--engine whispercpp|cohere]'
@@ -72,6 +73,7 @@ expect "$(printf 'launched\n<--translate-final-only>')" --translate-final-only
 "$cli" --help | grep -Fq -- '--with-speakers'
 "$cli" --help | grep -Fq -- 'jimaku install [--with-cohere] [--with-speakers]'
 "$cli" --help | grep -Fq -- '[--whole-file]'
+"$cli" --help | grep -Fq -- '[--machine-readable]'
 expect_usage_error install unexpected
 expect_usage_error install --with-cohere unexpected
 expect_usage_error install --with-speakers unexpected

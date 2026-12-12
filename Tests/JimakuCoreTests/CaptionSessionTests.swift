@@ -443,7 +443,7 @@ final class CaptionSessionTests: XCTestCase {
         var events = session.events.makeAsyncIterator()
 
         await session.append(audio(0.6))
-        let draft = caption(await events.next())
+        let draft = await nextCaption(&events)
         XCTAssertEqual(draft?.stage, .draft)
         XCTAssertEqual(draft?.source, "これで終わりです。")
 
@@ -526,11 +526,11 @@ final class CaptionSessionTests: XCTestCase {
         var events = session.events.makeAsyncIterator()
         await session.append(audio(1.8) + audio(0.4, amplitude: 0) + audio(4.3)
             + audio(0.16, amplitude: 0) + audio(0.7))
-        _ = await events.next()
-        _ = await events.next()
+        _ = await nextCaption(&events)
+        _ = await nextCaption(&events)
         await session.append(audio(1.5))
-        let draft = caption(await events.next())
-        let translated = caption(await events.next())
+        let draft = await nextCaption(&events)
+        let translated = await nextCaption(&events)
         XCTAssertNil(draft?.committedSource)
         XCTAssertNil(translated?.committedTranslation)
         await session.append(audio(0.14))
@@ -570,7 +570,7 @@ final class CaptionSessionTests: XCTestCase {
         await session.append(audio(9.0))
         var firstFinal: Caption?
         while firstFinal == nil {
-            let next = caption(await events.next())
+            let next = await nextCaption(&events)
             if next?.stage == .final, next?.block == 1 { firstFinal = next }
         }
         XCTAssertEqual(firstFinal?.source, "This is a good thing")
@@ -578,7 +578,7 @@ final class CaptionSessionTests: XCTestCase {
         await session.append(audio(1.5))
         var firstDraft: Caption?
         while firstDraft == nil {
-            let next = caption(await events.next())
+            let next = await nextCaption(&events)
             if next?.stage == .draft, next?.block == 2 { firstDraft = next }
         }
         XCTAssertEqual(firstDraft?.source, "continues here")
@@ -587,7 +587,7 @@ final class CaptionSessionTests: XCTestCase {
         await session.append(audio(1.5))
         var secondDraft: Caption?
         while secondDraft == nil {
-            let next = caption(await events.next())
+            let next = await nextCaption(&events)
             if next?.stage == .draft, next?.block == 2, next?.revision != firstDraft?.revision {
                 secondDraft = next
             }
@@ -599,7 +599,7 @@ final class CaptionSessionTests: XCTestCase {
         await session.finish()
         var secondFinal: Caption?
         while secondFinal == nil {
-            let next = caption(await events.next())
+            let next = await nextCaption(&events)
             if next?.stage == .final, next?.block == 2 { secondFinal = next }
         }
         XCTAssertEqual(secondFinal?.source, "continues here")
@@ -663,7 +663,7 @@ final class CaptionSessionTests: XCTestCase {
             let collected = Task {
                 var captions: [Caption] = []
                 for await event in session.events {
-                    if case let .failure(message) = event { XCTFail(message) }
+                    if case let .failure(failure) = event { XCTFail(failure.message) }
                     guard case let .caption(caption) = event else { continue }
                     captions.append(caption)
                     if caption.block == 2 && caption.stage == .draft { preview.fulfill() }
@@ -705,7 +705,7 @@ final class CaptionSessionTests: XCTestCase {
         var events = session.events.makeAsyncIterator()
 
         await session.append(audio(9))
-        let final = caption(await events.next())
+        let final = await nextCaption(&events)
         XCTAssertEqual(final?.stage, .final)
         XCTAssertEqual(final?.source, "それは良いですが、")
 
@@ -753,8 +753,8 @@ final class CaptionSessionTests: XCTestCase {
         await session.finish()
 
         var events = session.events.makeAsyncIterator()
-        let final = caption(await events.next())
-        let end = await events.next()
+        let final = await nextCaption(&events)
+        let end = await nextTerminalEvent(&events)
         let completed = await recognizer.completed
         XCTAssertEqual(final?.source, "First sentence.")
         XCTAssertEqual(final?.start, 20)
@@ -846,12 +846,12 @@ final class CaptionSessionTests: XCTestCase {
         var events = session.events.makeAsyncIterator()
 
         await session.append(audio(1.64))
-        let draft = caption(await events.next())
+        let draft = await nextCaption(&events)
         XCTAssertEqual(draft?.stage, .draft)
         XCTAssertEqual(draft?.source, "This is the draft.")
 
         await session.append(audio(3.5) + audio(0.72, amplitude: 0))
-        let final = caption(await events.next())
+        let final = await nextCaption(&events)
         XCTAssertEqual(final?.stage, .final)
         XCTAssertEqual(final?.source, "This is the corrected text.")
         XCTAssertEqual(final?.block, draft?.block)
@@ -860,10 +860,10 @@ final class CaptionSessionTests: XCTestCase {
         await translator.releaseDraft()
         await session.finish()
 
-        let translated = caption(await events.next())
+        let translated = await nextCaption(&events)
         XCTAssertEqual(translated?.translation, "確定訳")
         XCTAssertEqual(translated?.revision, final?.revision)
-        let end = await events.next()
+        let end = await nextTerminalEvent(&events)
         XCTAssertNil(end)
     }
 
@@ -881,7 +881,7 @@ final class CaptionSessionTests: XCTestCase {
         var events = session.events.makeAsyncIterator()
 
         await session.append(audio(0.6))
-        let draft1 = caption(await events.next())
+        let draft1 = await nextCaption(&events)
         XCTAssertEqual(draft1?.stage, .draft)
         XCTAssertEqual(draft1?.source, "First draft.")
         XCTAssertNil(draft1?.translation)
@@ -890,7 +890,7 @@ final class CaptionSessionTests: XCTestCase {
 
         // While draft1 translation is still running, a newer ASR draft arrives in the same open block.
         await session.append(audio(0.7))
-        let draft2 = caption(await events.next())
+        let draft2 = await nextCaption(&events)
         XCTAssertEqual(draft2?.stage, .draft)
         XCTAssertEqual(draft2?.block, draft1?.block)
         XCTAssertEqual(draft2?.source, "First draft continues.")
@@ -899,7 +899,7 @@ final class CaptionSessionTests: XCTestCase {
 
         // Release draft1 translation: it must be delivered with monotonic revision > draft2.revision.
         await translator.release("First draft.", translation: "暫定訳1")
-        let translated1 = caption(await events.next())
+        let translated1 = await nextCaption(&events)
         XCTAssertEqual(translated1?.stage, .draft)
         XCTAssertEqual(translated1?.block, draft1?.block)
         XCTAssertEqual(translated1?.source, "First draft.")
@@ -909,7 +909,7 @@ final class CaptionSessionTests: XCTestCase {
         // Next queued draft translation (draft2) runs and also delivers monotonically.
         await translator.waitUntilStarted("First draft continues.")
         await translator.release("First draft continues.", translation: "暫定訳2")
-        let translated2 = caption(await events.next())
+        let translated2 = await nextCaption(&events)
         XCTAssertEqual(translated2?.stage, .draft)
         XCTAssertEqual(translated2?.block, draft1?.block)
         XCTAssertEqual(translated2?.source, "First draft continues.")
@@ -917,16 +917,16 @@ final class CaptionSessionTests: XCTestCase {
         XCTAssertGreaterThan(translated2?.revision ?? 0, translated1?.revision ?? 0)
 
         await session.finish()
-        let finalCaption = caption(await events.next())
+        let finalCaption = await nextCaption(&events)
         XCTAssertEqual(finalCaption?.stage, .final)
         XCTAssertEqual(finalCaption?.source, "First draft complete.")
 
         await translator.waitUntilStarted("First draft complete.")
         await translator.release("First draft complete.", translation: "確定訳")
-        let finalTranslated = caption(await events.next())
+        let finalTranslated = await nextCaption(&events)
         XCTAssertEqual(finalTranslated?.stage, .final)
         XCTAssertEqual(finalTranslated?.translation, "確定訳")
-        let end = await events.next()
+        let end = await nextTerminalEvent(&events)
         XCTAssertNil(end)
     }
 
@@ -941,21 +941,21 @@ final class CaptionSessionTests: XCTestCase {
         var events = session.events.makeAsyncIterator()
 
         await session.append(audio(0.6))
-        let draftASR = caption(await events.next())
+        let draftASR = await nextCaption(&events)
         XCTAssertEqual(draftASR?.stage, .draft)
         XCTAssertNil(draftASR?.translation)
 
-        let draftPartial1 = caption(await events.next())
+        let draftPartial1 = await nextCaption(&events)
         XCTAssertEqual(draftPartial1?.stage, .draft)
         XCTAssertEqual(draftPartial1?.translation, "暫定")
         XCTAssertGreaterThan(draftPartial1?.revision ?? 0, draftASR?.revision ?? 0)
 
-        let draftPartial2 = caption(await events.next())
+        let draftPartial2 = await nextCaption(&events)
         XCTAssertEqual(draftPartial2?.stage, .draft)
         XCTAssertEqual(draftPartial2?.translation, "暫定訳")
         XCTAssertGreaterThan(draftPartial2?.revision ?? 0, draftPartial1?.revision ?? 0)
 
-        let draftFinal = caption(await events.next())
+        let draftFinal = await nextCaption(&events)
         XCTAssertEqual(draftFinal?.stage, .draft)
         XCTAssertEqual(draftFinal?.translation, "暫定訳です")
         XCTAssertGreaterThan(draftFinal?.revision ?? 0, draftPartial2?.revision ?? 0)
@@ -963,23 +963,23 @@ final class CaptionSessionTests: XCTestCase {
         await session.append(audio(0.6) + audio(0.8, amplitude: 0))
         await session.finish()
 
-        let finalASR = caption(await events.next())
+        let finalASR = await nextCaption(&events)
         XCTAssertEqual(finalASR?.stage, .final)
         XCTAssertNil(finalASR?.translation)
 
-        let finalPartial1 = caption(await events.next())
+        let finalPartial1 = await nextCaption(&events)
         XCTAssertEqual(finalPartial1?.stage, .final)
         XCTAssertEqual(finalPartial1?.translation, "確定")
         XCTAssertGreaterThan(finalPartial1?.revision ?? 0, finalASR?.revision ?? 0)
 
-        let finalDone = caption(await events.next())
+        let finalDone = await nextCaption(&events)
         XCTAssertEqual(finalDone?.stage, .final)
         XCTAssertEqual(finalPartial1?.translationComplete, false)
         XCTAssertEqual(finalDone?.translation, "確定訳です")
         XCTAssertEqual(finalDone?.translationComplete, true)
         XCTAssertGreaterThan(finalDone?.revision ?? 0, finalPartial1?.revision ?? 0)
 
-        let end = await events.next()
+        let end = await nextTerminalEvent(&events)
         XCTAssertNil(end)
     }
 
@@ -993,7 +993,7 @@ final class CaptionSessionTests: XCTestCase {
 
         var completed: [Int] = []
         for await event in session.events {
-            if case .failure(let message) = event { XCTFail(message) }
+            if case .failure(let failure) = event { XCTFail(failure.message) }
             if let caption = caption(event) {
                 XCTAssertEqual(caption.stage, .final)
                 if caption.translationComplete { completed.append(caption.block) }
@@ -1009,11 +1009,11 @@ final class CaptionSessionTests: XCTestCase {
         await session.finish()
 
         var events = session.events.makeAsyncIterator()
-        let final = caption(await events.next())
+        let final = await nextCaption(&events)
         XCTAssertEqual(final?.stage, .final)
         XCTAssertEqual(final?.start, 20)
         XCTAssertEqual(final?.end, 34.3)
-        let end = await events.next()
+        let end = await nextTerminalEvent(&events)
         XCTAssertNil(end)
         let calls = await recognizer.calls
         XCTAssertEqual(calls.map(\.stage), [.final])
@@ -1049,26 +1049,26 @@ final class CaptionSessionTests: XCTestCase {
         var events = session.events.makeAsyncIterator()
 
         await session.append(audio(0.6))
-        let draft = caption(await events.next())
+        let draft = await nextCaption(&events)
         XCTAssertEqual(draft?.stage, .draft)
         await translator.waitUntilDraftStarted()
 
         await session.append(audio(0.6) + audio(0.8, amplitude: 0))
-        let finalASR = caption(await events.next())
+        let finalASR = await nextCaption(&events)
         XCTAssertEqual(finalASR?.stage, .final)
 
         // Draft translator now emits a stale partial and completes after final closed the block.
         await translator.releaseDraft()
         await session.finish()
 
-        let finalPartial = caption(await events.next())
+        let finalPartial = await nextCaption(&events)
         XCTAssertEqual(finalPartial?.stage, .final)
         XCTAssertEqual(finalPartial?.translation, "確定途中")
 
-        let finalDone = caption(await events.next())
+        let finalDone = await nextCaption(&events)
         XCTAssertEqual(finalDone?.stage, .final)
         XCTAssertEqual(finalDone?.translation, "確定訳")
-        let end = await events.next()
+        let end = await nextTerminalEvent(&events)
         XCTAssertNil(end)
     }
 
@@ -1077,10 +1077,10 @@ final class CaptionSessionTests: XCTestCase {
         let session = CaptionSession(recognizer: recognizer, translator: nil)
         var events = session.events.makeAsyncIterator()
         await session.append(audio(1.2))
-        let draft = caption(await events.next())
+        let draft = await nextCaption(&events)
         await session.finish()
-        let final = caption(await events.next())
-        let end = await events.next()
+        let final = await nextCaption(&events)
+        let end = await nextTerminalEvent(&events)
         XCTAssertNil(end)
         XCTAssertEqual(draft?.stage, .draft)
         XCTAssertEqual(final?.stage, .final)
@@ -1095,12 +1095,12 @@ final class CaptionSessionTests: XCTestCase {
         var events = session.events.makeAsyncIterator()
 
         await session.append(audio(0.6))
-        let draft = caption(await events.next())
+        let draft = await nextCaption(&events)
         XCTAssertEqual(draft?.stage, .draft)
         XCTAssertEqual(draft?.end, 0.6)
 
         await session.append(audio(0.5, amplitude: 0))
-        let final = caption(await events.next())
+        let final = await nextCaption(&events)
         XCTAssertEqual(final?.stage, .final)
         XCTAssertEqual(final?.end, 0.84)
         XCTAssertEqual(final?.source, draft?.source)
@@ -1108,7 +1108,7 @@ final class CaptionSessionTests: XCTestCase {
         XCTAssertEqual(submitted, [.draft])
 
         await session.finish()
-        let end = await events.next()
+        let end = await nextTerminalEvent(&events)
         XCTAssertNil(end)
     }
 
@@ -1123,9 +1123,9 @@ final class CaptionSessionTests: XCTestCase {
         var events = session.events.makeAsyncIterator()
 
         await session.append(audio(0.6))
-        _ = caption(await events.next())
+        _ = await nextCaption(&events)
         await session.append(audio(0.5, amplitude: 0))
-        let final = caption(await events.next())
+        let final = await nextCaption(&events)
         XCTAssertEqual(final?.stage, .final)
 
         let finals = recorder.snapshot().filter { $0.stage == .final }
@@ -1147,17 +1147,17 @@ final class CaptionSessionTests: XCTestCase {
         var events = session.events.makeAsyncIterator()
 
         await session.append(audio(0.6))
-        let draft = caption(await events.next())
+        let draft = await nextCaption(&events)
         XCTAssertEqual(draft?.stage, .draft)
 
         await session.append(audio(0.2) + audio(0.5, amplitude: 0))
-        let final = caption(await events.next())
+        let final = await nextCaption(&events)
         XCTAssertEqual(final?.stage, .final)
         let submitted = await recognizer.submitted
         XCTAssertEqual(submitted, [.draft, .final])
 
         await session.finish()
-        let end = await events.next()
+        let end = await nextTerminalEvent(&events)
         XCTAssertNil(end)
     }
 
@@ -1166,10 +1166,10 @@ final class CaptionSessionTests: XCTestCase {
         let session = CaptionSession(recognizer: recognizer, translator: nil)
         var events = session.events.makeAsyncIterator()
         await session.append(audio(1.2))
-        let draft = caption(await events.next())
+        let draft = await nextCaption(&events)
         await session.finish()
-        let final = caption(await events.next())
-        let end = await events.next()
+        let final = await nextCaption(&events)
+        let end = await nextTerminalEvent(&events)
         XCTAssertNil(end)
         XCTAssertEqual(draft?.stage, .draft)
         XCTAssertEqual(draft?.source, "This is the draft.")
@@ -1225,16 +1225,16 @@ final class CaptionSessionTests: XCTestCase {
         let utterance = audio(0.6) + audio(0.8, amplitude: 0)
         for source in finals.prefix(3) {
             await session.append(utterance)
-            let recognized = caption(await events.next())
-            let translated = caption(await events.next())
+            let recognized = await nextCaption(&events)
+            let translated = await nextCaption(&events)
             XCTAssertEqual(recognized?.stage, .final)
             XCTAssertEqual(recognized?.source, source)
             XCTAssertEqual(translated?.translation, "訳: \(source)")
         }
 
         await session.append(audio(0.6))
-        let recognizedDraft = caption(await events.next())
-        let translatedDraft = caption(await events.next())
+        let recognizedDraft = await nextCaption(&events)
+        let translatedDraft = await nextCaption(&events)
         XCTAssertEqual(recognizedDraft?.stage, .draft)
         XCTAssertEqual(recognizedDraft?.source, draft)
         XCTAssertEqual(translatedDraft?.translation, "訳: \(draft)")
@@ -1347,9 +1347,9 @@ final class CaptionSessionTests: XCTestCase {
         var events = session.events.makeAsyncIterator()
 
         await session.append(audio(0.6))
-        let first = caption(await events.next())
+        let first = await nextCaption(&events)
         await session.append(audio(0.6))
-        let second = caption(await events.next())
+        let second = await nextCaption(&events)
         await session.finish()
         while await events.next() != nil {}
 
@@ -1395,12 +1395,12 @@ final class CaptionSessionTests: XCTestCase {
         var events = session.events.makeAsyncIterator()
 
         await session.append(audio(0.6))
-        let partial1 = caption(await events.next())
-        let partial2 = caption(await events.next())
-        let draftDone = caption(await events.next())
+        let partial1 = await nextCaption(&events)
+        let partial2 = await nextCaption(&events)
+        let draftDone = await nextCaption(&events)
         await session.finish()
-        let finalCaption = caption(await events.next())
-        let end = await events.next()
+        let finalCaption = await nextCaption(&events)
+        let end = await nextTerminalEvent(&events)
 
         XCTAssertNil(end)
         XCTAssertEqual(partial1?.stage, .draft)
@@ -1429,32 +1429,32 @@ final class CaptionSessionTests: XCTestCase {
         var events = session.events.makeAsyncIterator()
 
         await session.append(audio(0.6))
-        let draft1 = caption(await events.next())
+        let draft1 = await nextCaption(&events)
         XCTAssertEqual(draft1?.source, "First draft.")
         await translator.waitUntilStarted("First draft.")
 
         await session.append(audio(0.6))
-        let draft2 = caption(await events.next())
+        let draft2 = await nextCaption(&events)
         XCTAssertEqual(draft2?.source, "First draft continues.")
         await translator.waitUntilCancelled("First draft.")
         await translator.waitUntilStarted("First draft continues.")
 
         await translator.release("First draft continues.", translation: "最新の暫定訳")
-        let translated = caption(await events.next())
+        let translated = await nextCaption(&events)
         XCTAssertEqual(translated?.stage, .draft)
         XCTAssertEqual(translated?.source, "First draft continues.")
         XCTAssertEqual(translated?.translation, "最新の暫定訳")
 
         await session.append(audio(0.2))
         await session.finish()
-        let finalCaption = caption(await events.next())
+        let finalCaption = await nextCaption(&events)
         XCTAssertEqual(finalCaption?.stage, .final)
         await translator.waitUntilStarted(finalText)
         await translator.release(finalText, translation: "確定訳")
-        let finalTranslated = caption(await events.next())
+        let finalTranslated = await nextCaption(&events)
         XCTAssertEqual(finalTranslated?.stage, .final)
         XCTAssertEqual(finalTranslated?.translation, "確定訳")
-        let end = await events.next()
+        let end = await nextTerminalEvent(&events)
         XCTAssertNil(end)
         let cancelledSources = await translator.cancelled
         XCTAssertEqual(cancelledSources, ["First draft."])
@@ -1542,16 +1542,16 @@ final class CaptionSessionTests: XCTestCase {
         var events = session.events.makeAsyncIterator()
 
         await session.append(audio(0.6))
-        let draft1 = caption(await events.next())
+        let draft1 = await nextCaption(&events)
         XCTAssertEqual(draft1?.source, first)
-        let translated1 = caption(await events.next())
+        let translated1 = await nextCaption(&events)
         XCTAssertEqual(translated1?.translation, "訳: \(first)")
         let firstTranslationAt = ContinuousClock.now
 
         await session.append(audio(0.6))
-        let draft2 = caption(await events.next())
+        let draft2 = await nextCaption(&events)
         XCTAssertEqual(draft2?.source, second)
-        let translated2 = caption(await events.next())
+        let translated2 = await nextCaption(&events)
         XCTAssertEqual(translated2?.translation, "訳: \(second)")
         let elapsed = firstTranslationAt.duration(to: .now)
         let elapsedSeconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) * 1e-18
@@ -1578,14 +1578,14 @@ final class CaptionSessionTests: XCTestCase {
 
         var events = session.events.makeAsyncIterator()
         await session.append(audio(0.6))
-        let firstDraft = caption(await events.next())
+        let firstDraft = await nextCaption(&events)
         XCTAssertEqual(firstDraft?.source, "First block draft")
 
         await session.append(audio(0.6) + audio(0.8, amplitude: 0))
         await session.append(audio(0.6))
         var sawSecondDraft = false
         while !sawSecondDraft {
-            let next = caption(await events.next())
+            let next = await nextCaption(&events)
             sawSecondDraft = next?.stage == .draft && next?.source == "Second block draft"
         }
         await session.finish()
@@ -1615,12 +1615,12 @@ final class CaptionSessionTests: XCTestCase {
         var events = session.events.makeAsyncIterator()
 
         await session.append(audio(0.6))
-        let firstCaption = caption(await events.next())
+        let firstCaption = await nextCaption(&events)
         XCTAssertEqual(firstCaption?.source, first)
-        let firstTranslation = caption(await events.next())
+        let firstTranslation = await nextCaption(&events)
         XCTAssertEqual(firstTranslation?.translation, "訳: \(first)")
         await session.append(audio(0.6))
-        let secondCaption = caption(await events.next())
+        let secondCaption = await nextCaption(&events)
         XCTAssertEqual(secondCaption?.source, second)
 
         await session.append(audio(0.2))
@@ -1643,11 +1643,11 @@ final class CaptionSessionTests: XCTestCase {
         var events = session.events.makeAsyncIterator()
 
         await session.append(audio(0.6))
-        let draft = caption(await events.next())
+        let draft = await nextCaption(&events)
         XCTAssertEqual(draft?.stage, .draft)
-        let partial = caption(await events.next())
+        let partial = await nextCaption(&events)
         XCTAssertEqual(partial?.translation, "暫定")
-        let completed = caption(await events.next())
+        let completed = await nextCaption(&events)
         XCTAssertEqual(completed?.stage, .draft)
         XCTAssertEqual(completed?.translation, "暫定訳です")
 
@@ -1670,30 +1670,30 @@ final class CaptionSessionTests: XCTestCase {
         var events = session.events.makeAsyncIterator()
 
         await session.append(audio(0.6))
-        let first = caption(await events.next())
+        let first = await nextCaption(&events)
         XCTAssertEqual(first?.stage, .draft)
         XCTAssertNil(first?.committedSource)
 
         await session.append(audio(0.6))
-        let second = caption(await events.next())
+        let second = await nextCaption(&events)
         XCTAssertEqual(second?.stage, .draft)
         let committed = try XCTUnwrap(second?.committedSource)
         XCTAssertEqual(committed, "My father bought me a watch,")
         XCTAssertTrue(second?.source.hasPrefix(committed) == true)
 
         await session.append(audio(0.6))
-        let divergent = caption(await events.next())
+        let divergent = await nextCaption(&events)
         XCTAssertEqual(divergent?.stage, .draft)
         XCTAssertEqual(divergent?.committedSource, committed)
         XCTAssertEqual(divergent?.source, "My father bought me a watch, but I was")
         XCTAssertFalse(divergent?.source.hasPrefix(divergentDraft) == true)
 
         await session.finish()
-        let final = caption(await events.next())
+        let final = await nextCaption(&events)
         XCTAssertEqual(final?.stage, .final)
         XCTAssertEqual(final?.source, "My father bought me a watch, but I was late.")
         XCTAssertEqual(final?.committedSource, committed)
-        let end = await events.next()
+        let end = await nextTerminalEvent(&events)
         XCTAssertNil(end)
     }
 
@@ -1706,11 +1706,11 @@ final class CaptionSessionTests: XCTestCase {
         var events = session.events.makeAsyncIterator()
 
         await session.append(audio(0.6))
-        let first = caption(await events.next())
+        let first = await nextCaption(&events)
         XCTAssertNil(first?.committedSource)
 
         await session.append(audio(0.6))
-        let second = caption(await events.next())
+        let second = await nextCaption(&events)
         let committed = try XCTUnwrap(second?.committedSource)
         XCTAssertEqual(committed, "hello")
         XCTAssertFalse(committed.hasSuffix("wor"))
@@ -1744,34 +1744,34 @@ final class CaptionSessionTests: XCTestCase {
         var events = session.events.makeAsyncIterator()
 
         await session.append(audio(0.6))
-        _ = caption(await events.next())
-        let firstTranslation = caption(await events.next())
+        _ = await nextCaption(&events)
+        let firstTranslation = await nextCaption(&events)
         XCTAssertEqual(firstTranslation?.stage, .draft)
         XCTAssertNil(firstTranslation?.committedTranslation)
 
         await session.append(audio(0.6))
-        _ = caption(await events.next())
-        let secondTranslation = caption(await events.next())
+        _ = await nextCaption(&events)
+        let secondTranslation = await nextCaption(&events)
         let committed = try XCTUnwrap(secondTranslation?.committedTranslation)
         XCTAssertEqual(committed, "My father bought me a watch,")
         XCTAssertTrue(secondTranslation?.translation?.hasPrefix(committed) == true)
 
         await session.append(audio(0.6))
-        _ = caption(await events.next())
-        let divergent = caption(await events.next())
+        _ = await nextCaption(&events)
+        let divergent = await nextCaption(&events)
         XCTAssertEqual(divergent?.stage, .draft)
         XCTAssertEqual(divergent?.committedTranslation, committed)
         XCTAssertEqual(divergent?.translation, "My father bought me a watch, but I was")
         XCTAssertNotEqual(divergent?.translation, divergentTranslation)
 
         await session.finish()
-        let finalSourceCaption = caption(await events.next())
+        let finalSourceCaption = await nextCaption(&events)
         XCTAssertEqual(finalSourceCaption?.stage, .final)
-        let finalTranslation = caption(await events.next())
+        let finalTranslation = await nextCaption(&events)
         XCTAssertEqual(finalTranslation?.stage, .final)
         XCTAssertEqual(finalTranslation?.translation, "My father bought me a watch, but I was in a hurry.")
         XCTAssertEqual(finalTranslation?.committedTranslation, committed)
-        let end = await events.next()
+        let end = await nextTerminalEvent(&events)
         XCTAssertNil(end)
     }
 
@@ -1791,16 +1791,16 @@ final class CaptionSessionTests: XCTestCase {
         var events = session.events.makeAsyncIterator()
 
         await session.append(audio(0.6))
-        _ = caption(await events.next())
-        let firstTranslation = caption(await events.next())
+        _ = await nextCaption(&events)
+        let firstTranslation = await nextCaption(&events)
         let firstData = try JSONEncoder().encode(firstTranslation)
         let firstObject = try XCTUnwrap(JSONSerialization.jsonObject(with: firstData) as? [String: Any])
         XCTAssertFalse(firstObject.keys.contains("committedSource"))
         XCTAssertFalse(firstObject.keys.contains("committedTranslation"))
 
         await session.append(audio(0.6))
-        _ = caption(await events.next())
-        let secondTranslation = caption(await events.next())
+        _ = await nextCaption(&events)
+        let secondTranslation = await nextCaption(&events)
         let data = try JSONEncoder().encode(secondTranslation)
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         XCTAssertEqual(object["committedSource"] as? String, firstSource)
@@ -1841,16 +1841,16 @@ final class CaptionSessionTests: XCTestCase {
         var events = session.events.makeAsyncIterator()
 
         await session.append(audio(0.6))
-        _ = caption(await events.next())
-        _ = caption(await events.next())
+        _ = await nextCaption(&events)
+        _ = await nextCaption(&events)
         await session.append(audio(0.6))
-        _ = caption(await events.next())
-        let committedCaption = caption(await events.next())
+        _ = await nextCaption(&events)
+        let committedCaption = await nextCaption(&events)
         let committed = try XCTUnwrap(committedCaption?.committedTranslation)
 
         await session.append(audio(0.6))
-        _ = caption(await events.next())
-        let completed = caption(await events.next())
+        _ = await nextCaption(&events)
+        let completed = await nextCaption(&events)
         XCTAssertEqual(completed?.stage, .draft)
         XCTAssertEqual(completed?.source, thirdSource)
         XCTAssertEqual(completed?.translation, thirdTranslation)
@@ -1883,21 +1883,21 @@ final class CaptionSessionTests: XCTestCase {
         var events = session.events.makeAsyncIterator()
 
         await session.append(audio(0.6))
-        _ = caption(await events.next())
-        _ = caption(await events.next())
+        _ = await nextCaption(&events)
+        _ = await nextCaption(&events)
         await session.append(audio(0.6))
-        _ = caption(await events.next())
-        let committedCaption = caption(await events.next())
+        _ = await nextCaption(&events)
+        let committedCaption = await nextCaption(&events)
         XCTAssertEqual(committedCaption?.committedTranslation, "Recognition,")
 
         await session.finish()
-        let finalCaption = caption(await events.next())
+        let finalCaption = await nextCaption(&events)
         XCTAssertEqual(finalCaption?.stage, .final)
-        let finalTranslation = caption(await events.next())
+        let finalTranslation = await nextCaption(&events)
         XCTAssertEqual(finalTranslation?.stage, .final)
         XCTAssertEqual(finalTranslation?.translation, completedFinalTranslation)
         XCTAssertTrue(finalTranslation?.translationComplete == true)
-        let end = await events.next()
+        let end = await nextTerminalEvent(&events)
         XCTAssertNil(end)
     }
 
@@ -1922,20 +1922,20 @@ final class CaptionSessionTests: XCTestCase {
         var events = session.events.makeAsyncIterator()
 
         await session.append(audio(0.6))
-        _ = caption(await events.next())
-        _ = caption(await events.next())
+        _ = await nextCaption(&events)
+        _ = await nextCaption(&events)
         await session.append(audio(0.6))
-        _ = caption(await events.next())
-        let committedCaption = caption(await events.next())
+        _ = await nextCaption(&events)
+        let committedCaption = await nextCaption(&events)
         XCTAssertEqual(committedCaption?.committedTranslation, "Recognition,")
 
         await session.finish()
-        let finalCaption = caption(await events.next())
+        let finalCaption = await nextCaption(&events)
         XCTAssertEqual(finalCaption?.stage, .final)
-        let finalTranslation = caption(await events.next())
+        let finalTranslation = await nextCaption(&events)
         XCTAssertEqual(finalTranslation?.translation, "Recognition, recognize speech.")
         XCTAssertTrue(finalTranslation?.translationComplete == true)
-        let end = await events.next()
+        let end = await nextTerminalEvent(&events)
         XCTAssertNil(end)
     }
 
@@ -1953,13 +1953,13 @@ final class CaptionSessionTests: XCTestCase {
         var events = session.events.makeAsyncIterator()
 
         await session.append(audio(0.6))
-        _ = caption(await events.next())
+        _ = await nextCaption(&events)
         await session.append(audio(0.6))
-        let committedCaption = caption(await events.next())
+        let committedCaption = await nextCaption(&events)
         let committed = try XCTUnwrap(committedCaption?.committedSource)
 
         await session.append(audio(0.6))
-        let completed = caption(await events.next())
+        let completed = await nextCaption(&events)
         XCTAssertEqual(completed?.stage, .draft)
         XCTAssertEqual(completed?.source, fullDraft)
         XCTAssertTrue(completed?.committedSource?.hasPrefix(committed) == true)
@@ -1987,20 +1987,20 @@ final class CaptionSessionTests: XCTestCase {
         var events = session.events.makeAsyncIterator()
 
         await session.append(audio(0.6))
-        let first = caption(await events.next())
+        let first = await nextCaption(&events)
         XCTAssertEqual(first?.source, firstSource)
         await translator.waitUntilStarted(firstSource)
 
         await session.append(audio(0.6))
-        _ = caption(await events.next())
+        _ = await nextCaption(&events)
         await session.append(audio(0.6))
-        let committedDraft = caption(await events.next())
+        let committedDraft = await nextCaption(&events)
         let committed = try XCTUnwrap(committedDraft?.committedSource)
         XCTAssertEqual(committed, secondSource)
         let enforcedFinalSource = DraftPrefixAgreement.enforcing(committed: committed, hypothesis: finalSource)
 
         await translator.release(firstSource, translation: "late translation")
-        let lateTranslation = caption(await events.next())
+        let lateTranslation = await nextCaption(&events)
         XCTAssertEqual(lateTranslation?.stage, .draft)
         XCTAssertTrue(lateTranslation?.source.hasPrefix(committed) == true)
         XCTAssertNotEqual(lateTranslation?.source, firstSource)
@@ -2023,24 +2023,24 @@ final class CaptionSessionTests: XCTestCase {
         var events = session.events.makeAsyncIterator()
 
         await session.append(audio(0.6))
-        _ = caption(await events.next())
+        _ = await nextCaption(&events)
         await session.append(audio(0.6))
-        let committedCaption = caption(await events.next())
+        let committedCaption = await nextCaption(&events)
         let committed = try XCTUnwrap(committedCaption?.committedSource)
         await session.append(audio(0.6))
-        let enforcedDraft = caption(await events.next())
+        let enforcedDraft = await nextCaption(&events)
         XCTAssertTrue(enforcedDraft?.source.hasPrefix(committed) == true)
         XCTAssertNotEqual(enforcedDraft?.source, divergentDraft)
 
         await session.finish()
-        let final = caption(await events.next())
+        let final = await nextCaption(&events)
         XCTAssertEqual(final?.stage, .final)
         XCTAssertEqual(
             final?.source,
             DraftPrefixAgreement.enforcing(committed: committed, hypothesis: divergentDraft)
         )
         XCTAssertEqual(final?.committedSource, committed)
-        let end = await events.next()
+        let end = await nextTerminalEvent(&events)
         XCTAssertNil(end)
     }
 
@@ -2056,23 +2056,23 @@ final class CaptionSessionTests: XCTestCase {
         var events = session.events.makeAsyncIterator()
 
         await session.append(audio(0.6))
-        let draft = caption(await events.next())
+        let draft = await nextCaption(&events)
         XCTAssertEqual(draft?.stage, .draft)
         await translator.waitUntilFirstStarted()
         await session.append(audio(0.6, amplitude: 0))
-        let finalSource = caption(await events.next())
+        let finalSource = await nextCaption(&events)
         XCTAssertEqual(finalSource?.stage, .final)
         XCTAssertEqual(finalSource?.translation, nil)
 
         await translator.releaseFirst()
-        let finalTranslation = caption(await events.next())
+        let finalTranslation = await nextCaption(&events)
         XCTAssertEqual(finalTranslation?.stage, .final)
         XCTAssertEqual(finalTranslation?.translation, "final translation")
         let callCount = await translator.callCount
         XCTAssertEqual(callCount, 2)
 
         await session.finish()
-        let end = await events.next()
+        let end = await nextTerminalEvent(&events)
         XCTAssertNil(end)
     }
 
@@ -2081,15 +2081,15 @@ final class CaptionSessionTests: XCTestCase {
         var events = session.events.makeAsyncIterator()
 
         await session.append(audio(0.6))
-        _ = caption(await events.next())
+        _ = await nextCaption(&events)
         await session.append(audio(0.6))
-        let committedFirstBlockDraft = caption(await events.next())
+        let committedFirstBlockDraft = await nextCaption(&events)
         await session.append(audio(0.8, amplitude: 0))
         await session.append(audio(0.6))
 
         var secondBlockDraft: Caption?
         while secondBlockDraft == nil {
-            guard let next = caption(await events.next()) else { return }
+            guard let next = await nextCaption(&events) else { return }
             if next.block == 2, next.stage == .draft {
                 secondBlockDraft = next
             }
@@ -2110,15 +2110,15 @@ final class CaptionSessionTests: XCTestCase {
         var events = session.events.makeAsyncIterator()
 
         await session.append(audio(0.6))
-        _ = caption(await events.next())
+        _ = await nextCaption(&events)
         await session.append(audio(0.6))
-        let committedFirstBlockDraft = caption(await events.next())
+        let committedFirstBlockDraft = await nextCaption(&events)
         XCTAssertNotNil(committedFirstBlockDraft?.committedSource)
 
         await session.append(audio(7.8))
         var continuationDraft: Caption?
         while continuationDraft == nil {
-            guard let next = caption(await events.next()) else { return }
+            guard let next = await nextCaption(&events) else { return }
             if next.block == 2, next.stage == .draft {
                 continuationDraft = next
             }
@@ -2135,7 +2135,7 @@ final class CaptionSessionTests: XCTestCase {
         var events = session.events.makeAsyncIterator()
 
         await session.append(audio(0.6))
-        let first = caption(await events.next())
+        let first = await nextCaption(&events)
         XCTAssertEqual(first?.stage, .draft)
         XCTAssertNil(first?.committedSource)
 
@@ -2144,22 +2144,234 @@ final class CaptionSessionTests: XCTestCase {
         await session.append(audio(0.6, amplitude: 0))
         await recognizer.releaseSecondDraft()
 
-        let final = caption(await events.next())
+        let final = await nextCaption(&events)
         XCTAssertEqual(final?.stage, .final)
         XCTAssertEqual(final?.source, "Corrected final.")
         XCTAssertNil(final?.committedSource)
 
         await session.finish()
-        let end = await events.next()
+        let end = await nextTerminalEvent(&events)
         XCTAssertNil(end)
     }
 
+    func testSilentInputProducesCoverageWhenThePipelineConsumesIt() async {
+        let session = CaptionSession(recognizer: ScriptedRecognizer(), translator: nil, enableDrafts: false)
+        let input = audio(2, amplitude: 0)
+
+        await session.append(input)
+        await session.finish()
+
+        var events: [CaptionEvent] = []
+        for await event in session.events { events.append(event) }
+        XCTAssertEqual(mergedCoverageRanges(in: events), [0..<input.count])
+        XCTAssertTrue(unprocessedRanges(in: events).isEmpty)
+    }
+
+    func testCoverageWaitsForFinalRecognitionInsteadOfInputArrival() async {
+        let recognizer = GatedFinalRecognizer()
+        let session = CaptionSession(recognizer: recognizer, translator: nil, enableDrafts: false)
+        let input = audio(1.6) + audio(0.8, amplitude: 0)
+        let trailingSilence = audio(1.5, amplitude: 0)
+        let recorder = CoverageRecorder()
+        let collection = Task {
+            for await event in session.events { recorder.record(event) }
+        }
+
+        await session.append(input)
+        await recognizer.waitUntilFinalStarted()
+        await session.append(trailingSilence)
+        try? await Task.sleep(for: .milliseconds(100))
+
+        XCTAssertEqual(recorder.coverageRanges(), [])
+
+        await recognizer.releaseFinal()
+        await session.finish()
+        await collection.value
+
+        let total = input.count + trailingSilence.count
+        XCTAssertEqual(recorder.mergedCoverageRanges(), [0..<total])
+        XCTAssertTrue(recorder.unprocessedRanges().isEmpty)
+    }
+
+    func testShortFilteredSpeechIsExplicitlyUnprocessedRatherThanCovered() async {
+        let session = CaptionSession(recognizer: ScriptedRecognizer(), translator: nil, enableDrafts: false)
+        let input = audio(0.02) + audio(1, amplitude: 0)
+
+        await session.append(input)
+        await session.finish()
+
+        var events: [CaptionEvent] = []
+        for await event in session.events { events.append(event) }
+        let unprocessed = unprocessedRanges(in: events)
+        XCTAssertEqual(unprocessed.count, 1)
+        XCTAssertEqual(unprocessed.first?.range.lowerBound, 0)
+        XCTAssertEqual(unprocessed.first?.reason, .shortSegmentFiltered)
+        XCTAssertEqual(mergedRanges(coverageRanges(in: events) + unprocessed.map(\.range)), [0..<input.count])
+        for coverage in coverageRanges(in: events) {
+            for dropped in unprocessed.map(\.range) {
+                XCTAssertFalse(coverage.overlaps(dropped))
+            }
+        }
+    }
+
+    func testPresegmentedInputCoverageIncludesSegmentedSilence() async {
+        let session = CaptionSession(recognizer: ScriptedRecognizer(), translator: nil, enableDrafts: false)
+        let utterance = audio(1)
+        let inputEnd = 3 * AudioWindows.sampleRate
+
+        await session.appendFinalUtterance(utterance, block: 1, start: AudioWindows.sampleRate)
+        await session.finish(inputEnd: inputEnd)
+
+        var events: [CaptionEvent] = []
+        for await event in session.events { events.append(event) }
+        XCTAssertEqual(mergedCoverageRanges(in: events), [0..<inputEnd])
+        XCTAssertTrue(unprocessedRanges(in: events).isEmpty)
+    }
+
+    private func coverageRanges(in events: [CaptionEvent]) -> [Range<Int>] {
+        events.compactMap { event in
+            guard case let .asrCoverage(coverage) = event else { return nil }
+            return coverage.startSample..<coverage.endSample
+        }
+    }
+
+    private func unprocessedRanges(in events: [CaptionEvent]) -> [InputUnprocessed] {
+        events.compactMap { event in
+            guard case let .inputUnprocessed(unprocessed) = event else { return nil }
+            return unprocessed
+        }
+    }
+
+    private func mergedCoverageRanges(in events: [CaptionEvent]) -> [Range<Int>] {
+        mergedRanges(coverageRanges(in: events))
+    }
+
+    private func mergedRanges(_ ranges: [Range<Int>]) -> [Range<Int>] {
+        var merged: [Range<Int>] = []
+        for range in ranges.sorted(by: { $0.lowerBound < $1.lowerBound }) where !range.isEmpty {
+            if let last = merged.last, range.lowerBound <= last.upperBound {
+                let upper = max(last.upperBound, range.upperBound)
+                merged[merged.count - 1] = last.lowerBound..<upper
+            } else {
+                merged.append(range)
+            }
+        }
+        return merged
+    }
+
+    private func nextCaption(_ events: inout AsyncStream<CaptionEvent>.Iterator) async -> Caption? {
+        while let event = await events.next() {
+            switch event {
+            case .caption(let caption):
+                return caption
+            case .asrCoverage, .inputUnprocessed:
+                continue
+            case .failure(let failure):
+                XCTFail(failure.message)
+                return nil
+            }
+        }
+        return nil
+    }
+
+    private func nextTerminalEvent(_ events: inout AsyncStream<CaptionEvent>.Iterator) async -> CaptionEvent? {
+        while let event = await events.next() {
+            switch event {
+            case .asrCoverage, .inputUnprocessed:
+                continue
+            case .caption, .failure:
+                return event
+            }
+        }
+        return nil
+    }
+
     private func caption(_ event: CaptionEvent?) -> Caption? {
-        guard case let .caption(value) = event else {
-            XCTFail("Expected a caption, received \(String(describing: event))")
+        switch event {
+        case .caption(let value):
+            return value
+        case .asrCoverage, .inputUnprocessed:
+            return nil
+        case .failure(let failure):
+            XCTFail(failure.message)
+            return nil
+        case nil:
+            XCTFail("Expected a caption, received nil")
             return nil
         }
-        return value
+    }
+}
+
+private actor GatedFinalRecognizer: SpeechRecognizer {
+    private var finalStarted = false
+    private var startWaiter: CheckedContinuation<Void, Never>?
+    private var released = false
+    private var releaseWaiter: CheckedContinuation<Void, Never>?
+
+    func recognize(_ window: AudioWindow) async throws -> String {
+        guard window.stage == .final else { return "" }
+        finalStarted = true
+        startWaiter?.resume()
+        startWaiter = nil
+        if !released {
+            await withCheckedContinuation { releaseWaiter = $0 }
+        }
+        return "Final speech."
+    }
+
+    func waitUntilFinalStarted() async {
+        if finalStarted { return }
+        await withCheckedContinuation { startWaiter = $0 }
+    }
+
+    func releaseFinal() {
+        released = true
+        releaseWaiter?.resume()
+        releaseWaiter = nil
+    }
+}
+
+private final class CoverageRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var events: [CaptionEvent] = []
+
+    func record(_ event: CaptionEvent) {
+        lock.lock()
+        events.append(event)
+        lock.unlock()
+    }
+
+    private func snapshot() -> [CaptionEvent] {
+        lock.lock()
+        defer { lock.unlock() }
+        return events
+    }
+
+    func coverageRanges() -> [Range<Int>] {
+        snapshot().compactMap { event in
+            guard case let .asrCoverage(coverage) = event else { return nil }
+            return coverage.startSample..<coverage.endSample
+        }
+    }
+
+    func unprocessedRanges() -> [InputUnprocessed] {
+        snapshot().compactMap { event in
+            guard case let .inputUnprocessed(unprocessed) = event else { return nil }
+            return unprocessed
+        }
+    }
+
+    func mergedCoverageRanges() -> [Range<Int>] {
+        var merged: [Range<Int>] = []
+        for range in coverageRanges().sorted(by: { $0.lowerBound < $1.lowerBound }) where !range.isEmpty {
+            if let last = merged.last, range.lowerBound <= last.upperBound {
+                let upper = max(last.upperBound, range.upperBound)
+                merged[merged.count - 1] = last.lowerBound..<upper
+            } else {
+                merged.append(range)
+            }
+        }
+        return merged
     }
 }
 

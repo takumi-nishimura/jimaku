@@ -322,9 +322,56 @@ public struct Caption: Codable, Sendable, Equatable {
     }
 }
 
+public struct ASRCoverage: Sendable, Equatable {
+    public let startSample: Int
+    public let endSample: Int
+
+    public init(startSample: Int, endSample: Int) {
+        self.startSample = startSample
+        self.endSample = endSample
+    }
+}
+
+public enum InputUnprocessedReason: String, Sendable, Equatable {
+    case shortSegmentFiltered = "short_segment_filtered"
+}
+
+public struct InputUnprocessed: Sendable, Equatable {
+    public let startSample: Int
+    public let endSample: Int
+    public let reason: InputUnprocessedReason
+
+    public init(startSample: Int, endSample: Int, reason: InputUnprocessedReason) {
+        self.startSample = startSample
+        self.endSample = endSample
+        self.reason = reason
+    }
+
+    public var range: Range<Int> { startSample..<endSample }
+}
+
+public enum CaptionFailureReason: String, Sendable, Equatable {
+    case recognitionBacklog = "recognition_backlog"
+    case asrWorkerFailure = "asr_worker_failure"
+    case translationBacklog = "translation_backlog"
+    case translatorFailure = "translator_failure"
+}
+
+public struct CaptionFailure: Sendable, Equatable {
+    public let reason: CaptionFailureReason
+    public let message: String
+
+    public init(reason: CaptionFailureReason, message: String) {
+        self.reason = reason
+        self.message = message
+    }
+}
+
 public enum CaptionEvent: Sendable {
     case caption(Caption)
-    case failure(String)
+    case asrCoverage(ASRCoverage)
+    case inputUnprocessed(InputUnprocessed)
+    case failure(CaptionFailure)
 }
 
 public actor CaptionSession {
@@ -332,6 +379,7 @@ public actor CaptionSession {
 
     private static let maximumPendingFinals = 6
     private static let languageRedetectionGap: Double = 12
+    private static let coverageEmissionQuantum = AudioWindows.sampleRate
 
     private struct Translation: Sendable {
         var caption: Caption
@@ -402,6 +450,11 @@ public actor CaptionSession {
     private var offlineDrain: CheckedContinuation<Void, Never>?
     private var inputEnded = false
     private var failed = false
+    private var inputPosition = 0
+    private var presegmentedInput = false
+    private var coverageCursor = 0
+    private var pendingUnprocessed: [InputUnprocessed] = []
+    private var activeRecognitionJob: AudioWindow?
     private var closedThrough = 0
     private var revision = 0
     private var latestDraftRevision: Int?
@@ -501,25 +554,39 @@ public actor CaptionSession {
 
     public func append(_ samples: [Float]) {
         guard !inputEnded, !failed else { return }
-        enqueue(windows.append(samples))
+        inputPosition += samples.count
+        let jobs = windows.append(samples)
+        collectDroppedInput()
+        enqueue(jobs)
+        settleCoverage()
     }
 
     public func appendOffline(_ samples: [Float]) async {
         guard !inputEnded, !failed else { return }
+        inputPosition += samples.count
         let completed = windows.append(samples).filter { $0.stage == .final }
-        guard !completed.isEmpty else { return }
+        collectDroppedInput()
+        guard !completed.isEmpty else {
+            settleCoverage()
+            return
+        }
         await enqueueOffline(completed)
+        settleCoverage()
     }
 
     /// Submits one complete utterance without passing it through the live window builder.
     public func appendFinalUtterance(_ samples: [Float], block: Int, start: Int) async {
         guard !inputEnded, !failed, !samples.isEmpty else { return }
+        presegmentedInput = true
+        inputPosition = max(inputPosition, start)
         let window = AudioWindow(
             block: block, stage: .final, samples: samples, audioStart: start,
             span: start..<(start + samples.count), retainsTail: false,
             requiresWholeWindowDecoding: false, diagnostics: nil
         )
+        inputPosition = max(inputPosition, start + samples.count)
         await enqueueOffline([window])
+        settleCoverage(force: true)
     }
 
     private func enqueueOffline(_ jobs: [AudioWindow]) async {
@@ -529,10 +596,18 @@ public actor CaptionSession {
         }
     }
 
-    public func finish() {
+    public func finish(inputEnd: Int? = nil) {
         guard !inputEnded, !failed else { return }
         inputEnded = true
-        enqueue(windows.finish())
+        if let inputEnd {
+            inputPosition = max(inputPosition, inputEnd)
+        }
+        if !presegmentedInput {
+            let jobs = windows.finish()
+            collectDroppedInput()
+            enqueue(jobs)
+        }
+        settleCoverage(force: true)
         finishEventsIfReady()
     }
 
@@ -555,7 +630,7 @@ public actor CaptionSession {
             }
         }
         guard finals.count <= Self.maximumPendingFinals else {
-            fail("音声認識が追いつかず，確定処理が滞留したため停止した．")
+            fail(.recognitionBacklog, message: "音声認識が追いつかず，確定処理が滞留したため停止した．")
             return
         }
         recognizeNext()
@@ -581,6 +656,7 @@ public actor CaptionSession {
             job = queued
         }
         recognizing = true
+        activeRecognitionJob = job
         activeRecognitionID += 1
         let recognitionID = activeRecognitionID
         activeRecognitionLastPartial = nil
@@ -634,7 +710,7 @@ public actor CaptionSession {
                 }
                 recognized(job, text: text, elapsedSeconds: Self.seconds(since: started))
             } catch {
-                fail("音声認識に失敗した．\(error.localizedDescription)")
+                fail(.asrWorkerFailure, message: "音声認識に失敗した．\(error.localizedDescription)")
             }
         }
     }
@@ -721,6 +797,7 @@ public actor CaptionSession {
         continuation: DetectedSpeech.Continuation? = nil, elapsedSeconds: Double?
     ) {
         recognizing = false
+        activeRecognitionJob = nil
         guard !failed else { return }
         if let elapsedSeconds {
             onTiming?(CaptionTiming(
@@ -826,11 +903,12 @@ public actor CaptionSession {
             }
         }
         guard translationFinals.count <= Self.maximumPendingFinals else {
-            fail("確定訳の処理が追いつかないため停止した．")
+            fail(.translationBacklog, message: "確定訳の処理が追いつかないため停止した．")
             return
         }
         translateNext()
         recognizeNext()
+        settleCoverage(force: job.stage == .final)
     }
 
     private func scheduleDraftTranslation(_ request: Translation) {
@@ -994,7 +1072,7 @@ public actor CaptionSession {
                 if activeTranslationWasCancelled || Task.isCancelled {
                     translationCancelled(id: translationID)
                 } else {
-                    fail("翻訳に失敗した．\(error.localizedDescription)")
+                    fail(.translatorFailure, message: "翻訳に失敗した．\(error.localizedDescription)")
                 }
             }
         }
@@ -1158,20 +1236,85 @@ public actor CaptionSession {
         finishEventsIfReady()
     }
 
+    private func collectDroppedInput() {
+        for range in windows.takeDroppedInput() where !range.isEmpty {
+            pendingUnprocessed.append(InputUnprocessed(
+                startSample: range.lowerBound,
+                endSample: range.upperBound,
+                reason: .shortSegmentFiltered
+            ))
+        }
+        pendingUnprocessed.sort { $0.startSample < $1.startSample }
+    }
+
+    private var segmentationCoverageBoundary: Int {
+        if presegmentedInput || inputEnded { return inputPosition }
+        return min(inputPosition, windows.coverageBoundary)
+    }
+
+    private var firstIncompleteFinalStart: Int? {
+        var result: Int?
+        if let active = activeRecognitionJob, active.stage == .final {
+            result = active.span.lowerBound
+        }
+        if let queued = finals.first {
+            result = min(result ?? queued.span.lowerBound, queued.span.lowerBound)
+        }
+        return result
+    }
+
+    private func settleCoverage(force: Bool = false) {
+        guard !failed else { return }
+        while coverageCursor < inputPosition {
+            var limit = min(segmentationCoverageBoundary, inputPosition)
+            if let firstIncomplete = firstIncompleteFinalStart {
+                limit = min(limit, firstIncomplete)
+            }
+            guard limit > coverageCursor else { return }
+            let nextDrop = pendingUnprocessed.first
+            let settlesDrop = nextDrop.map { $0.startSample < limit } ?? false
+            if !force, !settlesDrop, limit - coverageCursor < Self.coverageEmissionQuantum {
+                return
+            }
+            if let drop = nextDrop, drop.startSample < limit {
+                if coverageCursor < drop.startSample {
+                    let coverageEnd = min(drop.startSample, limit)
+                    emitCoverage(coverageCursor..<coverageEnd)
+                    coverageCursor = coverageEnd
+                }
+                guard coverageCursor >= drop.startSample, drop.endSample <= limit else { return }
+                eventSink.yield(.inputUnprocessed(drop))
+                coverageCursor = max(coverageCursor, drop.endSample)
+                pendingUnprocessed.removeFirst()
+                continue
+            }
+            emitCoverage(coverageCursor..<limit)
+            coverageCursor = limit
+        }
+    }
+
+    private func emitCoverage(_ range: Range<Int>) {
+        guard !range.isEmpty else { return }
+        eventSink.yield(.asrCoverage(ASRCoverage(startSample: range.lowerBound, endSample: range.upperBound)))
+    }
+
     private func finishEventsIfReady() {
         guard !recognizing, !translating, draft == nil, finals.isEmpty,
               translationDraft == nil, translationFinals.isEmpty else { return }
         offlineDrain?.resume()
         offlineDrain = nil
-        if inputEnded { eventSink.finish() }
+        if inputEnded {
+            settleCoverage(force: true)
+            eventSink.finish()
+        }
     }
 
-    private func fail(_ message: String) {
+    private func fail(_ reason: CaptionFailureReason, message: String) {
         guard !failed else { return }
         failed = true
         offlineDrain?.resume()
         offlineDrain = nil
-        eventSink.yield(.failure(message))
+        eventSink.yield(.failure(CaptionFailure(reason: reason, message: message)))
         eventSink.finish()
     }
 

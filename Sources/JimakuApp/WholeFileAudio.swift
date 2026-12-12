@@ -7,8 +7,11 @@ final class WholeFileAudio {
     private let pcm: FileHandle
     private let segmenter: Process
     private var sampleCount = 0
+    private let errorOutput: FileHandle
+    var totalSamples: Int { sampleCount }
 
-    init(state: URL, models: URL) throws {
+    init(state: URL, models: URL, errorOutput: FileHandle = .standardError) throws {
+        self.errorOutput = errorOutput
         guard let worker = ASRWorkerRecognizer.resolveExecutable(state: state),
               let vad = ASRWorkerRecognizer.defaultVadModelURL(in: models),
               FileManager.default.isReadableFile(atPath: vad.path) else {
@@ -43,7 +46,7 @@ final class WholeFileAudio {
         let output = Pipe()
         segmenter.standardInput = FileHandle.nullDevice
         segmenter.standardOutput = output
-        segmenter.standardError = FileHandle.standardError
+        segmenter.standardError = errorOutput
         try segmenter.run()
         defer { stopSegmentation() }
         var speech: [Range<Int>] = []

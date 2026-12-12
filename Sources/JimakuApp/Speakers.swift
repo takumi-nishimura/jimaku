@@ -14,7 +14,7 @@ private final class SpeakerWorker {
     private let input: FileHandle
     private var lines: AsyncLineSequence<FileHandle.AsyncBytes>.AsyncIterator
 
-    init(state: URL) throws {
+    init(state: URL, errorOutput: FileHandle = .standardError) throws {
         let python = state.appendingPathComponent("speaker-python/bin/python")
         let model = state.appendingPathComponent("models/diarization")
         guard FileManager.default.isExecutableFile(atPath: python.path),
@@ -29,7 +29,7 @@ private final class SpeakerWorker {
         child.arguments = ["-u", script.path, model.path]
         child.standardInput = requests
         child.standardOutput = replies
-        child.standardError = FileHandle.standardError
+        child.standardError = errorOutput
         try child.run()
         input = requests.fileHandleForWriting
         lines = replies.fileHandleForReading.bytes.lines.makeAsyncIterator()
@@ -99,6 +99,7 @@ final class SpeakerAnalysis {
     private static let windowSize = 5 * AudioWindows.sampleRate
     private let state: URL
     private let storage: SessionStorage
+    private let diagnostics: BackendDiagnostics?
     private var worker: SpeakerWorker?
     private var unavailable = false
     private var writeError: Error?
@@ -109,9 +110,10 @@ final class SpeakerAnalysis {
     private var queue: [Window] = []
     private var pending: Task<Void, Never>?
 
-    init(state: URL, storage: SessionStorage) {
+    init(state: URL, storage: SessionStorage, diagnostics: BackendDiagnostics? = nil) {
         self.state = state
         self.storage = storage
+        self.diagnostics = diagnostics
     }
 
     func append(_ samples: [Float], offline: Bool) async {
@@ -149,7 +151,7 @@ final class SpeakerAnalysis {
         guard !unavailable, !backlog else { return }
         guard queue.count < 2 else {
             backlog = true
-            printError("Speaker analysis is behind. Reprocess the recording for the remaining labels.")
+            diagnostic("Speaker analysis is behind. Reprocess the recording for the remaining labels.")
             return
         }
         queue.append(window)
@@ -164,7 +166,7 @@ final class SpeakerAnalysis {
             let window = queue.removeFirst()
             do {
                 if worker == nil {
-                    let launched = try SpeakerWorker(state: state)
+                    let launched = try SpeakerWorker(state: state, errorOutput: diagnostics?.processStandardError ?? .standardError)
                     try await launched.waitUntilReady()
                     worker = launched
                 }
@@ -191,8 +193,16 @@ final class SpeakerAnalysis {
         }
     }
 
+    private func diagnostic(_ message: String) {
+        if let diagnostics {
+            diagnostics.write(message)
+        } else {
+            printError(message)
+        }
+    }
+
     private func disable(_ error: Error) {
-        printError("Speaker analysis unavailable: \(error.localizedDescription)")
+        diagnostic("Speaker analysis unavailable: \(error.localizedDescription)")
         unavailable = true
         worker?.stop()
         queue.removeAll()

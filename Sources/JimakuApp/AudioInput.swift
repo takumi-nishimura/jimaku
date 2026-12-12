@@ -4,7 +4,11 @@ import Foundation
 
 struct JimakuError: LocalizedError {
     let message: String
-    init(_ message: String) { self.message = message }
+    let failureReason: String?
+    init(_ message: String, failureReason: String? = nil) {
+        self.message = message
+        self.failureReason = failureReason
+    }
     var errorDescription: String? { message }
 }
 
