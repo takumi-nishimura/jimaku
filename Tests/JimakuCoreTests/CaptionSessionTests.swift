@@ -930,7 +930,7 @@ final class CaptionSessionTests: XCTestCase {
         XCTAssertNil(end)
     }
 
-    func testStreamingTranslatorEmitsPartialsBeforeFinal() async {
+    func testStreamingTranslatorEmitsPartialsBeforeFinal() async throws {
         let recognizer = ScriptedRecognizer()
         let translator = MockStreamingTranslator()
         let session = CaptionSession(
@@ -978,6 +978,15 @@ final class CaptionSessionTests: XCTestCase {
         XCTAssertEqual(finalDone?.translation, "確定訳です")
         XCTAssertEqual(finalDone?.translationComplete, true)
         XCTAssertGreaterThan(finalDone?.revision ?? 0, finalPartial1?.revision ?? 0)
+        let stream = [draftASR, draftPartial1, draftPartial2, draftFinal, finalASR, finalPartial1, finalDone]
+        let wire = try stream.map { try JSONEncoder().encode(XCTUnwrap($0)) }
+        let messages = try wire.map { try JSONDecoder().decode(Caption.self, from: $0) }
+        XCTAssertEqual(messages.filter(\.translationComplete).compactMap(\.translation), ["確定訳です"])
+        var old = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(wire.last)) as? [String: Any])
+        XCTAssertEqual(old.removeValue(forKey: "translationComplete") as? Bool, true)
+        let legacy = try JSONDecoder().decode(Caption.self, from: JSONSerialization.data(withJSONObject: old))
+        XCTAssertFalse(legacy.translationComplete)
+
 
         let end = await events.next()
         XCTAssertNil(end)
@@ -1019,7 +1028,7 @@ final class CaptionSessionTests: XCTestCase {
         XCTAssertEqual(calls.map(\.stage), [.final])
     }
 
-    func testDisablingTranslationPartialsEmitsOneCompletedTranslation() async {
+    func testDisablingTranslationPartialsEmitsOneCompletedTranslation() async throws {
         let session = CaptionSession(
             recognizer: ScriptedRecognizer(),
             translator: MockStreamingTranslator(),
@@ -1032,6 +1041,8 @@ final class CaptionSessionTests: XCTestCase {
         var translations: [String] = []
         for await event in session.events {
             if let caption = caption(event), caption.stage == .final, let translation = caption.translation {
+                let data = try JSONEncoder().encode(caption)
+                XCTAssertTrue(try JSONDecoder().decode(Caption.self, from: data).translationComplete)
                 translations.append(translation)
             }
         }

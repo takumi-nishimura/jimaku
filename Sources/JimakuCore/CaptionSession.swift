@@ -252,7 +252,25 @@ public struct Caption: Codable, Sendable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case block, revision, stage, start, end, source, sourceLanguage, translation
-        case committedSource, committedTranslation
+        case committedSource, committedTranslation, translationComplete
+    }
+
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            block: try fields.decode(Int.self, forKey: .block),
+            revision: try fields.decode(Int.self, forKey: .revision),
+            stage: try fields.decode(CaptionStage.self, forKey: .stage),
+            start: try fields.decode(Double.self, forKey: .start),
+            end: try fields.decode(Double.self, forKey: .end),
+            source: try fields.decode(String.self, forKey: .source),
+            sourceLanguage: try fields.decodeIfPresent(CaptionLanguage.self, forKey: .sourceLanguage),
+            translation: try fields.decodeIfPresent(String.self, forKey: .translation),
+            committedSource: try fields.decodeIfPresent(String.self, forKey: .committedSource),
+            committedTranslation: try fields.decodeIfPresent(String.self, forKey: .committedTranslation),
+            // Older streams cannot distinguish a partial translation of final ASR.
+            translationComplete: try fields.decodeIfPresent(Bool.self, forKey: .translationComplete) ?? false
+        )
     }
 
     fileprivate init(
