@@ -601,15 +601,21 @@ private final class LiveSession {
                 cohereTranscriptMode: options.cohereTranscriptMode ?? .verbatim,
                 errorOutput: diagnostics?.processStandardError ?? .standardError
             )
+            asrWorker = recognizer
             try await recognizer.waitUntilReady()
         } catch {
+            if interrupted { return }
             throw JimakuError(error.localizedDescription, failureReason: "asr_worker_unavailable")
         }
-        asrWorker = recognizer
         guard !interrupted else { return }
         if let worker = mlx {
             overlay?.status("翻訳モデルの準備完了を待っています")
-            try await worker.waitUntilReady()
+            do {
+                try await worker.waitUntilReady()
+            } catch {
+                if interrupted { return }
+                throw error
+            }
         }
         guard !interrupted else { return }
 
@@ -804,7 +810,11 @@ private final class LiveSession {
         let feed = Task { @MainActor in
             do {
                 for (index, span) in utterances.enumerated() {
-                    guard !Task.isCancelled, !interrupted else { break }
+                    guard !Task.isCancelled, !interrupted else {
+                        // Finish at the last submitted span, leaving the suffix unprocessed.
+                        await session.finish()
+                        return
+                    }
                     let samples = try audio.samples(in: span)
                     await session.appendFinalUtterance(samples, block: index + 1, start: span.lowerBound)
                 }

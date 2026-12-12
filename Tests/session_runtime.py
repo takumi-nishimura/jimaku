@@ -551,6 +551,88 @@ while True:
             )
             self.assertFalse(speaker_trace.exists())
 
+            # Stop while the first utterance is in flight, before submitting the second.
+            segmenter.write_text("#!/bin/sh\nprintf '16000,32000\\n96000,112000\\n'\n")
+            worker = resources / "cohere_asr_worker.py"
+            worker.write_text(
+                worker.read_text().replace(
+                    "    return SimpleNamespace",
+                    "    import os, signal, time\n"
+                    "    os.kill(os.getppid(), signal.SIGINT)\n"
+                    "    time.sleep(0.2)\n"
+                    "    return SimpleNamespace",
+                )
+            )
+            stopped = run(
+                "reprocess",
+                str(original),
+                "--engine",
+                "cohere",
+                "--whole-file",
+                "--no-speakers",
+                "--to",
+                "off",
+            )
+            events = events_in(output_directory(stopped))
+            self.assertEqual(events[-1]["status"], "stopped")
+            self.assertEqual(sum(e["kind"] == "utterance" for e in events), 1)
+            coverage = [e for e in events if e["kind"] == "asr_coverage"]
+            self.assertAlmostEqual(coverage[-1]["end"], 2.15)
+            skipped = [e for e in events if e["kind"] == "input_unprocessed"]
+            self.assertAlmostEqual(skipped[-1]["start"], 2.15)
+            self.assertAlmostEqual(skipped[-1]["end"], 20.8)
+
+    def test_stop_before_asr_ready_closes_worker_and_marks_session_stopped(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            repo, state, binary, resources = self.make_app_bundle(root)
+            self.write_cohere_model(state)
+            (resources / "cohere_asr_worker.py").write_text(
+                """import os
+import signal
+import time
+from pathlib import Path
+
+os.kill(os.getppid(), signal.SIGINT)
+time.sleep(2)
+Path(os.environ["TEST_WAIT_EXPIRED"]).touch()
+"""
+            )
+            audio = root / "input.wav"
+            self.write_test_audio(audio)
+            session = root / "session"
+            expired = root / "expired"
+            result = subprocess.run(
+                [
+                    str(binary),
+                    "--file",
+                    str(audio),
+                    "--engine",
+                    "cohere",
+                    "--from",
+                    "ja",
+                    "--to",
+                    "off",
+                    "--machine-readable",
+                    "--save",
+                    str(session),
+                ],
+                env={
+                    **os.environ,
+                    "JIMAKU_STATE": str(state),
+                    "PYTHONPATH": str(repo),
+                    "TEST_WAIT_EXPIRED": str(expired),
+                },
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertFalse(expired.exists(), "worker was left waiting for readiness")
+            self.assertEqual(result.stderr, "")
+            terminal = json.loads(result.stdout.splitlines()[-1])
+            self.assertEqual(terminal["status"], "stopped")
+            self.assertEqual(terminal["reason"], "user_stop")
+
     def test_reprocess_inherits_the_saved_engine_unless_overridden(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
