@@ -49,6 +49,16 @@ final class DraftPrefixAgreementTests: XCTestCase {
         )
     }
 
+    func testPunctuationChangePreservesTheNextClause() {
+        XCTAssertEqual(DraftPrefixAgreement.enforcing(
+            committed: "The price is $10,",
+            hypothesis: "The price is $10. Please pay by Friday, thank you."
+        ), "The price is $10, Please pay by Friday, thank you.")
+        XCTAssertEqual(DraftPrefixAgreement.enforcing(
+            committed: "明日は雨、", hypothesis: "明日は雨。傘を持って、出発。"
+        ), "明日は雨、傘を持って、出発。")
+    }
+
     func testDivergentHypothesisDoesNotRepeatCommittedClause() {
         XCTAssertEqual(
             DraftPrefixAgreement.enforcing(

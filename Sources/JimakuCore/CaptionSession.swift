@@ -337,6 +337,7 @@ public actor CaptionSession {
         var caption: Caption
         let context: String
         let translator: any CaptionTranslator
+        let canCommitDraft: Bool
         var rawTranslation: String?
     }
 
@@ -757,7 +758,11 @@ public actor CaptionSession {
                 source = reconcileForcedBoundaryOverlap(
                     source: source, job: job, language: effectiveLanguage
                 )
-                source = draftAgreement.observeSource(block: job.block, hypothesis: source)
+                if job.canCommitDraft {
+                    source = draftAgreement.observeSource(block: job.block, hypothesis: source)
+                } else if let prefix = commitments(for: job.block).source {
+                    source = DraftPrefixAgreement.enforcing(committed: prefix, hypothesis: source)
+                }
             }
             windows.updateDraftEndpoint(block: job.block, source: source, audioEnd: job.span.upperBound)
         } else {
@@ -808,7 +813,10 @@ public actor CaptionSession {
             let selectedTranslator = effectiveLanguage.flatMap { translators[$0] } ?? translator
             if let selectedTranslator, hasWords, readyToTranslate {
                 let context = translationContexts[effectiveLanguage, default: TranslationContext()].reference(startingAt: caption.start)
-                let request = Translation(caption: caption, context: context, translator: selectedTranslator)
+                let request = Translation(
+                    caption: caption, context: context, translator: selectedTranslator,
+                    canCommitDraft: job.canCommitDraft
+                )
                 if job.stage == .final {
                     translationFinals.append(request)
                     translationContexts[effectiveLanguage, default: TranslationContext()].remember(caption)
@@ -1081,7 +1089,7 @@ public actor CaptionSession {
         var deliverDraft = false
         if request.caption.stage == .draft {
             deliverDraft = canDeliverDraftTranslation(request.caption)
-            if deliverDraft {
+            if deliverDraft && request.canCommitDraft {
                 // This captioner only translates between English and Japanese, so
                 // every draft translation uses the stricter reordering-safe rule.
                 presented = draftAgreement.observeTranslation(
@@ -1089,6 +1097,8 @@ public actor CaptionSession {
                     hypothesis: text,
                     requiresPhraseBoundary: true
                 )
+            } else if deliverDraft, let prefix = commitments(for: request.caption.block).translation {
+                presented = DraftPrefixAgreement.enforcing(committed: prefix, hypothesis: text)
             }
         }
         if request.caption.stage == .final, let committed = request.caption.committedTranslation {

@@ -470,7 +470,7 @@ final class CaptionSessionTests: XCTestCase {
             BoundaryTextReconciler.removingDuplicatedPrefix(
                 previous: "hello wor", current: "world continues"
             ),
-            "ld continues"
+            "world continues"
         )
         XCTAssertEqual(
             BoundaryTextReconciler.removingDuplicatedPrefix(
@@ -496,6 +496,54 @@ final class CaptionSessionTests: XCTestCase {
             ),
             "違う文章です"
         )
+    }
+
+    func testOverlapRequiresWholeEnglishWordsOnBothSides() {
+        for (previous, current) in [
+            ("We breathe", "the air"), ("This car", "carpet is blue"),
+            ("Cost 1234", "234 units"), ("I can't", "n't wait"),
+        ] {
+            XCTAssertEqual(BoundaryTextReconciler.removingDuplicatedPrefix(
+                previous: previous, current: current
+            ), current)
+        }
+    }
+
+    func testLateDraftAgreementCannotClaimAudioAfterTheForcedSplit() async throws {
+        let recognizer = BlockTextRecognizer(
+            finals: ["First clause", "second clause continues"],
+            draft: "First clause second clause continues"
+        )
+        let translator = DictionaryTranslator(translations: [
+            recognizer.draft: "First clause, second clause, continues",
+            recognizer.finals[0]: "First clause.",
+            recognizer.finals[1]: "Second clause continues.",
+        ])
+        let session = CaptionSession(
+            recognizer: recognizer, translator: translator,
+            translationSettings: immediateTranslationSettings()
+        )
+        var events = session.events.makeAsyncIterator()
+        await session.append(audio(1.8) + audio(0.4, amplitude: 0) + audio(4.3)
+            + audio(0.16, amplitude: 0) + audio(0.7))
+        _ = await events.next()
+        _ = await events.next()
+        await session.append(audio(1.5))
+        let draft = caption(await events.next())
+        let translated = caption(await events.next())
+        XCTAssertNil(draft?.committedSource)
+        XCTAssertNil(translated?.committedTranslation)
+        await session.append(audio(0.14))
+        await session.finish()
+        var finals: [Caption] = []
+        while let event = await events.next() {
+            if let value = caption(event), value.stage == .final, value.translationComplete {
+                finals.append(value)
+            }
+        }
+        XCTAssertEqual(finals.map(\.source), recognizer.finals)
+        XCTAssertEqual(finals.compactMap(\.translation), ["First clause.", "Second clause continues."])
+        XCTAssertEqual(try XCTUnwrap(finals.first).end, 6.58, accuracy: 0.001)
     }
 
     func testForcedBoundaryFinalDropsDuplicatedContinuationPrefix() async {

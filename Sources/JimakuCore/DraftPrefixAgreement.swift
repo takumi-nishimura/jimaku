@@ -95,7 +95,7 @@ struct DraftPrefixAgreement: Sendable, Equatable {
             for count in candidates {
                 let cost = costs[count]
                 if best == nil || cost < best!.cost ||
-                    (cost == best!.cost && count > best!.count) {
+                    (cost == best!.cost && count < best!.count) {
                     best = (cost, count)
                 }
             }
@@ -106,12 +106,11 @@ struct DraftPrefixAgreement: Sendable, Equatable {
             hypothesisTokens[$0 - 1].isWhitespace || hypothesisTokens[$0 - 1].isPhraseBoundary
         }
         if let last = committedCharacters.last, isPhraseBoundary(last) {
-            let sameBoundary = boundaryCounts.filter { hypothesisTokens[$0 - 1].text == String(last) }
-            if let best = bestBoundary(sameBoundary) {
-                return tail(afterTokenCount: best.count)
-            }
+            // Rank all clause ends together. A later matching comma can belong
+            // to a different clause after a punctuation-only correction.
             let phraseBoundaries = boundaryCounts.filter { hypothesisTokens[$0 - 1].isPhraseBoundary }
-            if let best = bestBoundary(phraseBoundaries), best.cost <= allowance {
+            if let best = bestBoundary(phraseBoundaries),
+               best.cost <= allowance || hypothesisTokens[best.count - 1].text == String(last) {
                 return tail(afterTokenCount: best.count)
             }
         } else if let best = bestBoundary(boundaryCounts), best.cost <= allowance {

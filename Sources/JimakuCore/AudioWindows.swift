@@ -45,6 +45,9 @@ public struct AudioWindow: Sendable {
     public let requiresWholeWindowDecoding: Bool
     public let diagnostics: AudioWindowDiagnostics?
 
+    // Set before a recognizer adjusts the continuation's ownership start.
+    private(set) var canCommitDraft = false
+
     public var audioEnd: Int { audioStart + samples.count }
     public var hasBoundaryContext: Bool { audioStart < span.lowerBound || audioEnd > span.upperBound }
 
@@ -54,7 +57,8 @@ public struct AudioWindow: Sendable {
         return AudioWindow(
             block: block, stage: stage, samples: samples,
             audioStart: audioStart, span: sample..<span.upperBound, retainsTail: retainsTail,
-            requiresWholeWindowDecoding: requiresWholeWindowDecoding, diagnostics: diagnostics
+            requiresWholeWindowDecoding: requiresWholeWindowDecoding, diagnostics: diagnostics,
+            canCommitDraft: canCommitDraft
         )
     }
 }
@@ -278,7 +282,10 @@ public struct AudioWindows {
                 decisionPosition: position,
                 closeReason: nil,
                 closingSilence: nil
-            )
+            ),
+            // Later previews can contain speech owned by the next final. Without
+            // token timestamps only the guaranteed part is safe to commit.
+            canCommitDraft: position - block.start <= Self.maximumAudio - Self.forcedBoundarySearchFarthestTail
         )
     }
 
