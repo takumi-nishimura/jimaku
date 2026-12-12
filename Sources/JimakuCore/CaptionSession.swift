@@ -1,5 +1,7 @@
 import Foundation
 
+/// Return only words owned by window.span. Extra samples provide decoding
+/// context. Consecutive windows may contain genuinely repeated words.
 public protocol SpeechRecognizer: Sendable {
     func recognize(_ window: AudioWindow) async throws -> String
 }
@@ -373,14 +375,6 @@ public actor CaptionSession {
         let language: CaptionLanguage?
     }
 
-    private struct FinalBoundaryLink {
-        let block: Int
-        let endSample: Int
-        let retainedTail: Bool
-        let source: String
-        let language: CaptionLanguage?
-    }
-
     private let eventSink: AsyncStream<CaptionEvent>.Continuation
     private let recognizer: any SpeechRecognizer
     private let translator: (any CaptionTranslator)?
@@ -428,7 +422,6 @@ public actor CaptionSession {
     private var draftTranslationTimer: Task<Void, Never>?
     private var draftTranslationTimerGeneration = 0
     private var lastRecognition: RecognitionCache?
-    private var lastFinalBoundary: FinalBoundaryLink?
     private var nextBlockStart: (block: Int, sample: Int)?
     private var lastTranslation: Translation?
     private var draftAgreement = DraftBlockAgreement()
@@ -639,19 +632,6 @@ public actor CaptionSession {
         }
     }
 
-    private func reconcileForcedBoundaryOverlap(
-        source: String, job: AudioWindow, language: CaptionLanguage?
-    ) -> String {
-        guard let previous = lastFinalBoundary,
-              previous.retainedTail,
-              previous.block + 1 == job.block,
-              previous.endSample == job.span.lowerBound,
-              previous.language == language else {
-            return source
-        }
-        return BoundaryTextReconciler.removingDuplicatedPrefix(previous: previous.source, current: source)
-    }
-
     private func canReuseDraftRecognition(_ cached: RecognitionCache, for job: AudioWindow) -> Bool {
         let draft = cached.window
         guard !job.retainsTail,
@@ -692,9 +672,7 @@ public actor CaptionSession {
         guard !failed, id == activeRecognitionID, job.stage == .draft, job.block > closedThrough else {
             return
         }
-        let cleaned = reconcileForcedBoundaryOverlap(
-            source: CaptionTextFilter.clean(text), job: job, language: nil
-        )
+        let cleaned = CaptionTextFilter.clean(text)
         guard let partial = draftAgreement.enforceSourcePartial(block: job.block, hypothesis: cleaned),
               !partial.isEmpty, partial != activeRecognitionLastPartial else { return }
         if lastDraftSourceBlock == job.block,
@@ -755,9 +733,6 @@ public actor CaptionSession {
         let recognizedSource = source
         if job.stage == .draft {
             if job.block > closedThrough {
-                source = reconcileForcedBoundaryOverlap(
-                    source: source, job: job, language: effectiveLanguage
-                )
                 if job.canCommitDraft {
                     source = draftAgreement.observeSource(block: job.block, hypothesis: source)
                 } else if let prefix = commitments(for: job.block).source {
@@ -766,19 +741,9 @@ public actor CaptionSession {
             }
             windows.updateDraftEndpoint(block: job.block, source: source, audioEnd: job.span.upperBound)
         } else {
-            source = reconcileForcedBoundaryOverlap(
-                source: source, job: job, language: effectiveLanguage
-            )
             if let committedSource = commitments(for: job.block).source {
                 source = DraftPrefixAgreement.enforcing(committed: committedSource, hypothesis: source)
             }
-            lastFinalBoundary = FinalBoundaryLink(
-                block: job.block,
-                endSample: endSample,
-                retainedTail: job.retainsTail,
-                source: source,
-                language: effectiveLanguage
-            )
         }
         lastRecognition = RecognitionCache(
             window: job,
