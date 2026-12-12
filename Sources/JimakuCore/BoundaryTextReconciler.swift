@@ -1,13 +1,7 @@
 import Foundation
 
-/// Conservative suffix/prefix reconciliation for adjacent forced-boundary finals.
+/// Match a committed suffix against a rewritten hypothesis of the same block.
 enum BoundaryTextReconciler {
-    static func removingDuplicatedPrefix(previous: String, current: String) -> String {
-        let overlap = duplicatedPrefixCharacterCount(previous: previous, current: current)
-        guard overlap > 0 else { return current }
-        return String(current.dropFirst(overlap)).trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
     private static func splitsWord(_ characters: [Character], at index: Int) -> Bool {
         guard index > 0, index < characters.count else { return false }
         func isWord(_ c: Character) -> Bool {
