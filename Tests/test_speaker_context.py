@@ -201,6 +201,28 @@ class ContextTests(unittest.TestCase):
         self.assertTrue(check(100, 150))
         self.assertTrue(check(110, 135, n=400))
 
+    def test_sustained_matching_speech_survives_a_register_change_but_not_a_weak_match(
+        self,
+    ):
+        np = self.np
+        t = np.arange(2 * RATE) / RATE
+        x = 0.2 * np.sin(2 * np.pi * 250 * t)
+        profile = sc.VoiceProfile(x)
+        profile.pitch_range = np.array([120, 130, 135, 140, 145, 150])
+        profile.typical = 0.8
+        # The two clips have equal pitch and matching spectral content.
+        self.assertTrue(profile.accepts(x[:RATE]))
+        self.assertFalse(profile.accepts(x[: RATE // 4]))
+        # Silence must not qualify a brief reply as sustained speech.
+        self.assertFalse(profile.accepts(np.pad(x[: RATE // 4], RATE)))
+        # A few locally matching peaks do not suffice for a whole utterance.
+        other = 0.2 * np.sin(2 * np.pi * 460 * t)
+        fragment = np.r_[x[: RATE // 2], other[RATE // 2 :]]
+        self.assertFalse(profile.accepts(fragment))
+        track = np.r_[x[:RATE], np.zeros(6 * FRAME), x[: RATE // 4]]
+        cut = profile.withheld(track)
+        self.assertEqual(cut, slice(RATE + 6 * FRAME, None))
+
     def test_short_rejection_cannot_change_sides_or_erase_a_verified_leading_turn(self):
         np = self.np
         t = np.arange(2 * RATE) / RATE

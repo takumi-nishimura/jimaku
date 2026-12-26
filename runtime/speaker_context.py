@@ -105,8 +105,8 @@ class VoiceProfile:
         # Exclude near-duplicates in overlapping analysis frames. References
         # with highly repeatable detail need a closer match from a reply.
         scores[np.abs(times[:, None] - times) < 10] = -1
-        lower, typical = np.percentile(scores.max(axis=1), (25, 90))
-        self.minimum = max(0.7, (0.65 + typical) / 2)
+        lower, self.typical, peak = np.percentile(scores.max(axis=1), (25, 50, 90))
+        self.minimum = max(0.7, (0.65 + peak) / 2)
         self.lower = min(lower, self.minimum)
         periods = voiced_periods(reference, times)
         if len(periods) >= max(32, len(times) / 4):
@@ -122,11 +122,16 @@ class VoiceProfile:
         if np.percentile(nearest, 90) < self.minimum:
             return False
         if self.pitch_range is not None:
+            # Intonation can change the register of a whole question. Once
+            # 800 ms of active frames match as well as the reference itself,
+            # do not let pitch alone delete the sentence. A detached response
+            # is checked separately below, without the sentence's support.
+            typical = np.median(nearest)
+            if len(times) * HOP >= 40 * FRAME and typical >= self.typical:
+                return True
             periods = voiced_periods(audio, times)
             if len(periods) >= max(8, len(times) / 4):
-                return pitch_agrees(
-                    self.pitch_range, periods, np.median(nearest) < self.lower
-                )
+                return pitch_agrees(self.pitch_range, periods, typical < self.lower)
         return True
 
     def withheld(self, track):
