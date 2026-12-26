@@ -228,6 +228,24 @@ class ContextTests(unittest.TestCase):
         out = sc.reconcile(longer, [longer, longer, tracks], scores)
         np.testing.assert_array_equal(out, tracks)
 
+    def test_moderate_unopposed_support_can_retain_but_never_restore_a_sentence(self):
+        np = self.np
+        t = np.zeros((2, 2 * RATE))
+        t[0] = 0.15
+        clipped = t.copy()
+        clipped[0, :RATE] = 0
+        scores = np.zeros((2, 200, 3))
+        scores[:, :, 0] = 0.65
+        views = [t, clipped, t]
+        np.testing.assert_array_equal(sc.reconcile(t, views, scores), t)
+        np.testing.assert_array_equal(
+            sc.reconcile(clipped, [t, clipped, clipped], scores), clipped
+        )
+        for other in (1, 2):
+            conflicting = scores.copy()
+            conflicting[0, :100, other] = 0.3
+            np.testing.assert_array_equal(sc.reconcile(t, views, conflicting), clipped)
+
     def test_missing_opener_stops_at_first_doubt_and_keeps_absolute_timing(self):
         np = self.np
         context = self.context([], [])

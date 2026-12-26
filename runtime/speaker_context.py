@@ -273,12 +273,17 @@ def reconcile(tracks, views, evidence, *, audio=None, tails=()):
         support = evidence[:, :, side].min(axis=0)
         supported = support >= 0.9
         certain = np.repeat(supported, HOP)[: len(track)]
-        # Suppress disputed spill at a speaker change. Do not gate speech
-        # on which all three separation histories agree.
-        result[side, ~certain & np.repeat(disputed, FRAME)[: len(track)]] = 0
+        other = evidence[:, :, [1 - side, 2]].max(axis=(0, 2))
+        # Keeping two existing matches needs less evidence than restoring
+        # missing speech. Preserve them when no other voice challenges them.
+        unchallenged = (support >= 0.5) & (other < 0.2)
+        keep = certain | (
+            np.repeat(unchallenged, HOP)[: len(track)]
+            & np.repeat(votes >= 2, FRAME)[: len(track)]
+        )
+        result[side, ~keep & np.repeat(disputed, FRAME)[: len(track)]] = 0
         # Do not bring back a view which follows an intruder past the
         # speaker change, even just before the estimated boundary.
-        other = evidence[:, :, [1 - side, 2]].max(axis=(0, 2))
         conflict = (support < 0.4) & (other > 0.5)
         overlap = np.maximum.reduceat(conflict, np.arange(0, len(conflict), 2))
         trusted = np.count_nonzero((power > 0.002) & overlap, axis=1) < 3
