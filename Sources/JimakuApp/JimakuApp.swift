@@ -101,6 +101,9 @@ private struct LiveOptions {
         var index = 0
         var speechName: String?
         var speechDevice: String?
+        var streaming: Bool?
+        var keywords: URL?
+        var lowPower = false
         var targetSpecified = defaults != nil
         if let defaults {
             source = defaults.language
@@ -114,6 +117,9 @@ private struct LiveOptions {
             let option = args[index]
             index += 1
             switch option {
+            case "--speech-stream", "--no-speech-stream":
+                guard streaming == nil else { throw JimakuError("逐次認識の指定が重複している．") }
+                streaming = option == "--speech-stream"
             case "--record":
                 record = true
             case "--speakers":
@@ -154,6 +160,8 @@ private struct LiveOptions {
                 headless = true
             case "--translate-final-only":
                 translateFinalOnly = true
+            case "--low-power":
+                lowPower = true
             case "--check-audio":
                 checkAudio = true
                 headless = true
@@ -165,7 +173,7 @@ private struct LiveOptions {
                     save = .automatic(RuntimePaths.resolveSessionsDirectory())
                 }
             case "--from", "--to", "--file", "--engine", "--draft-model", "--cohere-transcript-mode",
-                 "--speech-model", "--speech-device":
+                 "--speech-model", "--speech-device", "--speech-keywords":
                 guard index < args.count, !args[index].hasPrefix("--") else {
                     throw JimakuError("\(option) の値を指定する．")
                 }
@@ -183,6 +191,7 @@ private struct LiveOptions {
                     engine = selected
                 case "--speech-model": speechName = value
                 case "--speech-device": speechDevice = value
+                case "--speech-keywords": keywords = URL(fileURLWithPath: value)
                 case "--draft-model":
                     guard !value.isEmpty else { throw JimakuError("--draft-model の値を指定する．") }
                     draftModel = value
@@ -199,6 +208,13 @@ private struct LiveOptions {
         }
         if mic && file != nil {
             throw JimakuError("--mic と --file は同時に指定できない．")
+        }
+        if lowPower {
+            guard draftsOverride != true, draftModel == nil, streaming != true, keywords == nil else {
+                throw JimakuError("--low-power は暫定認識・逐次認識・辞書と同時に指定できない．")
+            }
+            draftsOverride = false
+            translateFinalOnly = true
         }
         if let benchmark {
             guard file != nil, defaults == nil, !machineReadable, !json, !checkAudio, save == nil else {
@@ -224,8 +240,30 @@ private struct LiveOptions {
             if let draftModel, selected != .cohere || draftModel != "nano" {
                 throw JimakuError("speech.cpp の --draft-model nano は cohere-transcribe-2.0 専用です．")
             }
-            speech = SpeechOptions(model: selected, device: device)
-        } else if speechName != nil || speechDevice != nil {
+            let inherited = defaults?.speechModel == name && defaults?.speechStreaming == true
+            let incremental = !lowPower && (streaming ?? inherited)
+            guard !incremental || selected == .haas || selected == .nemotron else {
+                throw JimakuError("--speech-stream には Haas または Nemotron Streaming を指定する．")
+            }
+            var dictionary = Data()
+            if let keywords {
+                guard incremental, selected == .haas else {
+                    throw JimakuError("--speech-keywords は Haas の --speech-stream で利用できる．")
+                }
+                guard (try? keywords.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+                      let handle = try? FileHandle(forReadingFrom: keywords) else {
+                    throw JimakuError("--speech-keywords のファイルを開けなかった．")
+                }
+                defer { try? handle.close() }
+                guard let data = try handle.read(upToCount: 4097), data.count <= 4096,
+                      !data.contains(0), let text = String(data: data, encoding: .utf8),
+                      !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw JimakuError("--speech-keywords は空でない4096バイト以内のUTF-8で指定する．")
+                }
+                dictionary = data
+            }
+            speech = SpeechOptions(model: selected, device: device, streaming: incremental, keywords: dictionary)
+        } else if speechName != nil || speechDevice != nil || streaming != nil || keywords != nil {
             throw JimakuError("--speech-model と --speech-device には --engine speechcpp を指定する．")
         }
         if cohereTranscriptMode != nil, engine != .cohere, speech?.model.isCohere != true {
@@ -325,8 +363,9 @@ struct Jimaku {
             jimaku [--mic] [--from auto|en|ja] [--to auto|en|ja|off] [--no-vad]
                    [--engine whispercpp|cohere|speechcpp] [--draft-model MODEL] [--file PATH]
                    [--speech-model MODEL] [--speech-device auto|cpu|gpu]
+                   [--speech-stream|--no-speech-stream] [--speech-keywords FILE]
                    [--cohere-transcript-mode verbatim|clean]
-                   [--headless] [--drafts] [--no-drafts]
+                   [--headless] [--drafts] [--no-drafts] [--low-power]
                    [--json] [--timing] [--check-audio] [--translate-final-only]
                    [--benchmark realtime|offline]
                    [--machine-readable] [--save [DIRECTORY] [--record] [--speakers]]
@@ -706,7 +745,8 @@ private final class LiveSession {
         let translationSettings = CaptionTranslationSettings(translateDrafts: !options.translateFinalOnly)
         // Keep context on both sides of a closure. Even a long quiet run can be
         // inside a word. Timed backends assign each token to the owning span.
-        let hasAlignedContinuations = options.engine == .cohere || options.engine == .speechcpp
+        let incremental = options.speech?.streaming == true
+        let hasAlignedContinuations = options.engine == .cohere || (options.engine == .speechcpp && !incremental)
         // Cohere drafts use the primary worker unless Nano was explicitly loaded.
         // whisper.cpp drafts intentionally use cheaper decode parameters even when
         // no separate draft model exists, so they are not final-quality reusable.
@@ -729,6 +769,7 @@ private final class LiveSession {
                 enableDrafts: options.enableDrafts,
                 previewForcedContinuations: hasAlignedContinuations,
                 completeForcedBoundaries: hasAlignedContinuations,
+                incrementalRecognition: incremental,
                 translationSettings: translationSettings, onTiming: timingHandler
             )
         } else {
@@ -738,6 +779,7 @@ private final class LiveSession {
                 enableDrafts: options.enableDrafts,
                 previewForcedContinuations: hasAlignedContinuations,
                 completeForcedBoundaries: hasAlignedContinuations,
+                incrementalRecognition: incremental,
                 translationSettings: translationSettings, onTiming: timingHandler
             )
         }
@@ -831,7 +873,9 @@ private final class LiveSession {
         do {
             try await deliver(session, fixedLanguage: fixedLanguage, translators: translators, storage: storage, encoder: encoder)
             try await feed.value
-            if !interrupted { try benchmark?.finish() }
+            if let benchmark, !interrupted {
+                try benchmark.finish(submittedSamples: await recognizer.submittedSamples)
+            }
         } catch {
             source.stop()
             feed.cancel()

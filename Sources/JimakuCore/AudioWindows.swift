@@ -131,6 +131,7 @@ public struct AudioWindows {
         var lastSpeechEnd: Int
         var speechSamples: Int
         var newSpeech: Int
+        var lastStreamDraft: Int?
         var frames: [FrameObservation] = []
         var draftEndpoint: DraftEndpoint?
         var requiresWholeWindowDecoding = false
@@ -145,17 +146,20 @@ public struct AudioWindows {
     private let enableDrafts: Bool
     private let previewForcedContinuations: Bool
     private let sampleAccurateForcedBoundaries: Bool
+    let incrementalRecognition: Bool
     private var droppedInput: [Range<Int>] = []
 
     /// Early continuation drafts require a recognizer that trims preceding audio to the caption span.
     public init(
         enableDrafts: Bool = true,
         previewForcedContinuations: Bool = false,
-        sampleAccurateForcedBoundaries: Bool = true
+        sampleAccurateForcedBoundaries: Bool = true,
+        incrementalRecognition: Bool = false
     ) {
         self.enableDrafts = enableDrafts
         self.previewForcedContinuations = previewForcedContinuations
         self.sampleAccurateForcedBoundaries = sampleAccurateForcedBoundaries
+        self.incrementalRecognition = incrementalRecognition
     }
 
     var coverageBoundary: Int {
@@ -246,8 +250,25 @@ public struct AudioWindows {
             ) {
                 events.append(job)
             }
-            preRoll = Array(active.samples.suffix(Self.leadingAudio))
+            let available = incrementalRecognition ? max(0, position - active.lastSpeechEnd - Self.trailingAudio) : Self.leadingAudio
+            preRoll = Array(active.samples.suffix(min(Self.leadingAudio, available)))
             block = nil
+        } else if incrementalRecognition {
+            // A live decoder cannot rewind audio already consumed by a draft.
+            // Its final must always extend (or exactly match) the last draft.
+            if elapsed >= Self.maximumAudio {
+                events.append(window(
+                    active, stage: .final, span: active.start..<position,
+                    retainsTail: false, closeReason: .forcedFallback
+                ))
+                block = nil
+                preRoll.removeAll(keepingCapacity: true)
+            } else if enableDrafts && active.speechSamples >= Self.minimumSpeech &&
+                        position - (active.lastStreamDraft ?? active.speechStart) >= 2_560 &&
+                        position <= active.lastSpeechEnd + Self.trailingAudio {
+                events.append(draftWindow(active))
+                block?.lastStreamDraft = position
+            }
         } else if elapsed >= Self.maximumAudio {
             let fallback = position - Self.retainedTail
             let forcedBoundary = Self.pauseAwareForcedBoundary(in: active, fallback: fallback, trigger: position)
@@ -298,7 +319,8 @@ public struct AudioWindows {
             ),
             // Later previews can contain speech owned by the next final. Without
             // token timestamps only the guaranteed part is safe to commit.
-            canCommitDraft: position - block.start <= Self.maximumAudio - Self.forcedBoundarySearchFarthestTail
+            canCommitDraft: incrementalRecognition ||
+                position - block.start <= Self.maximumAudio - Self.forcedBoundarySearchFarthestTail
         )
     }
 

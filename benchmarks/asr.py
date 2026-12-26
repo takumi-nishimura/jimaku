@@ -104,6 +104,8 @@ def score(clip: dict, events: list[dict]) -> dict[str, Any]:
         "rewrittenChars": rewrites,
         "rtf": stats["seconds"] * RATE / stats["inputSamples"],
     }
+    if "submittedSamples" in stats:
+        result["submittedRatio"] = stats["submittedSamples"] / stats["inputSamples"]
     if ref and stats["mode"] == "realtime":
         if first is not None:
             result["firstMs"] = (first - clip["start"]) * 1000
@@ -133,6 +135,7 @@ def summarize(rows: list[dict]) -> dict:
         "finalMs",
         "translationMs",
         "rtf",
+        "submittedRatio",
         "sampledPeakBytes",
         "cpuSeconds",
         "energyJoules",
@@ -173,6 +176,10 @@ def main() -> None:
     parser.add_argument("--draft-model")
     parser.add_argument("--speech-model")
     parser.add_argument("--speech-device", choices=["auto", "cpu", "gpu"])
+    parser.add_argument("--speech-stream", action="store_true")
+    parser.add_argument("--speech-keywords", type=Path)
+    parser.add_argument("--low-power", action="store_true")
+    parser.add_argument("--auto-language", action="store_true")
     parser.add_argument("--target", choices=["off", "auto", "en", "ja"], default="off")
     parser.add_argument("--clips", nargs="+")
     parser.add_argument("--repeat", type=int, default=1)
@@ -205,7 +212,7 @@ def main() -> None:
                 "--engine",
                 args.engine,
                 "--from",
-                clip["language"],
+                "auto" if args.auto_language else clip["language"],
                 "--to",
                 args.target,
                 "--timing",
@@ -216,6 +223,12 @@ def main() -> None:
                 command += ["--speech-model", args.speech_model]
             if args.speech_device:
                 command += ["--speech-device", args.speech_device]
+            if args.speech_stream:
+                command += ["--speech-stream"]
+            if args.speech_keywords:
+                command += ["--speech-keywords", str(args.speech_keywords)]
+            if args.low_power:
+                command += ["--low-power"]
             events, seconds = run(command, args.timeout)
             if args.trace_dir:
                 (args.trace_dir / f"{len(rows):04}.json").write_text(
@@ -229,6 +242,10 @@ def main() -> None:
                 engine=args.engine,
                 speechModel=args.speech_model,
                 speechDevice=args.speech_device,
+                speechStreaming=args.speech_stream,
+                dictionary=args.speech_keywords is not None,
+                lowPower=args.low_power,
+                autoLanguage=args.auto_language,
                 draft=args.draft_model,
                 target=args.target,
                 trial=trial,

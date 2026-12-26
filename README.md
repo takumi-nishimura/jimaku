@@ -51,6 +51,20 @@ Cohere を試すには `./jimaku install --with-cohere`（アプリだけを準�
 - 強制区切りでは前後の文脈を含めて認識し，時刻付きトークンを担当区間に割り当てる．境界をまたぐ同じ3トークンが近い時刻で一意に一致した場合は，1トークン以内のずれを補正する．区切りが単語の途中に入ることがある．保存セッションの再認識ではモデルとデバイスを引き継ぎ，別のエンジンを明示すると切り替わる．
 - speech.cpp は [MIT](https://github.com/nyosegawa/speech.cpp/blob/v0.20.1/LICENSE)．各モデルは配布元の条件に従う．[Haas](https://huggingface.co/third-intelligence/Haas-ja-v1.5)・[Kanaria](https://huggingface.co/Parakeet-Inc/kanaria)・[Nemotron](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b)・[Cohere](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)
 
+### 字幕の安定性と負荷を調整する
+
+```sh
+printf 'feedback=フィードバック\nHaas=ハース,ハウス\n' > terms.txt
+./jimaku --engine speechcpp --speech-model haas-ja-v1.5 --speech-stream --speech-keywords terms.txt --from ja --to en
+./jimaku --engine speechcpp --speech-model nemotron-3.5-asr-streaming-0.6b --speech-stream --from auto --to auto
+./jimaku --engine speechcpp --speech-model haas-ja-v1.5 --low-power --from ja --to en
+```
+
+- `--speech-stream` はHaasとNemotron Streamingで使える．新しい音声だけを送り，160 ms単位で認識する．Haasは後続320 msも参照する．モデルが変更しないと保証した先頭部分を `committedSource` に載せる．`--headless` でも途中経過が必要なら `--drafts --json` を併用する．
+- 無音区切りと連続9秒で認識を終了する．連続発話では音声を巻き戻さずに区切るため，境界の単語が欠けることがある．`--from auto` では発話ごとに言語を再判定し，冒頭が短い英字だけのときは判定を待つ．保存セッションは逐次認識の設定を引き継ぐ．再認識時に `--no-speech-stream` で前後の音声を含む方式へ戻せる．
+- Haasの逐次認識では `--speech-keywords` で表記と読みを指定できる．1行1語，UTF-8で合計4096バイトまで．辞書のパスや内容はセッション設定に保存しない．認識文には登録語が現れ得る．再認識時は必要に応じて辞書を再指定する．
+- `--low-power` は暫定字幕と暫定翻訳を止め，区切りごとにまとめて推論する．逐次認識や辞書とは併用できない．字幕が出るまでの時間は長くなる．音声を送る量と消費エネルギーは別々に比較する．ベンチマークの `submittedSamples` はASRへ送った総サンプル数で，入力との比率 `submittedRatio` は再送や境界の重複があると1を超える．
+
 ### ライブ字幕（デスクトップ音声・マイク）
 
 ```sh

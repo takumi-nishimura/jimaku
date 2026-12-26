@@ -16,6 +16,7 @@ final class Benchmark {
     private struct Summary: Encodable {
         let mode: String
         let inputSamples: Int
+        let submittedSamples: Int
         let unprocessedSamples: Int
         let seconds: Double
         let processCount: Int
@@ -77,7 +78,7 @@ final class Benchmark {
         try write(Update(at: elapsed, caption: caption))
     }
 
-    func finish() throws {
+    func finish(submittedSamples: Int) throws {
         let seconds = elapsed
         let final = Usage(pids)
         var cpu: Double?
@@ -94,7 +95,8 @@ final class Benchmark {
             }
         }
         try write(Summary(
-            mode: mode.rawValue, inputSamples: samples, unprocessedSamples: unprocessed,
+            mode: mode.rawValue, inputSamples: samples, submittedSamples: submittedSamples,
+            unprocessedSamples: unprocessed,
             seconds: seconds, processCount: pids.count, cpuSeconds: cpu, energyJoules: energy,
             sampledPeakBytes: peak > 0 ? peak : nil
         ))

@@ -52,6 +52,16 @@ struct DraftPrefixAgreement: Sendable, Equatable {
         return hypothesis
     }
 
+    /// A streaming decoder has already settled this text. Display filtering can
+    /// still remove markers, so keep the same prefix invariant as LocalAgreement.
+    mutating func observeSettled(_ hypothesis: String) -> String {
+        let display = enforce(hypothesis)
+        if !display.contains(where: { "[（(".contains($0) }) {
+            committed = display
+        }
+        return display
+    }
+
     static func enforcing(committed: String, hypothesis: String) -> String {
         guard !committed.isEmpty, !hasExactPrefix(hypothesis, prefix: committed) else { return hypothesis }
         if hasExactPrefix(committed, prefix: hypothesis) { return committed }
@@ -317,8 +327,9 @@ struct DraftBlockAgreement: Sendable, Equatable {
         return archived.translation
     }
 
-    mutating func observeSource(block: Int, hypothesis: String) -> String {
+    mutating func observeSource(block: Int, hypothesis: String, settled: Bool = false) -> String {
         prepare(block: block)
+        if settled { return sourceAgreement.observeSettled(hypothesis) }
         return sourceAgreement.observe(hypothesis, requiresPhraseBoundary: false)
     }
 

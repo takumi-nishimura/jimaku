@@ -17,6 +17,7 @@ struct Options {
     std::string language = "auto";
     std::string device = "auto";
     std::string transcript_mode;
+    std::string stream;
 };
 
 Options parse(int argc, char** argv) {
@@ -29,11 +30,54 @@ Options parse(int argc, char** argv) {
         else if (key == "--language") options.language = value;
         else if (key == "--device") options.device = value;
         else if (key == "--transcript-mode") options.transcript_mode = value;
+        else if (key == "--stream") options.stream = value;
         else throw std::runtime_error("unknown option");
     }
     if (options.path.empty()) throw std::runtime_error("missing model");
     return options;
 }
+
+class Stream {
+    Cursor cursor;
+    std::unique_ptr<speech_transcription, decltype(&speech_transcription_free)> state{
+        nullptr, speech_transcription_free};
+
+public:
+    std::string accept(const Window& window, speech_request* request,
+                       const Options& options, std::string& language) {
+        cursor.accept(window);
+        if (!state) {
+            check(speech_request_set_int(request, SPEECH_OPT_CHUNK_SIZE_MS, 160));
+            if (options.stream == "haas") {
+                check(speech_request_set_int(request, SPEECH_OPT_RIGHT_CONTEXT_MS, 320));
+            }
+            if (!window.prompt.empty()) {
+                check(speech_request_set_string(request, SPEECH_OPT_KEYWORDS, window.prompt.c_str()));
+            }
+            speech_transcription* raw = nullptr;
+            check(speech_transcription_start(request, wire::kSampleRate, &raw));
+            state.reset(raw);
+        }
+        if (!window.samples.empty()) {
+            check(speech_transcription_push(state.get(), window.samples.data(), window.samples.size()));
+        }
+        if (window.meta.is_draft()) {
+            if (language == "auto") language.clear();
+            return speech_transcription_text(state.get());
+        }
+        check(speech_transcription_end(state.get()));
+        const auto* result = speech_transcription_result(state.get());
+        if (!result || speech_result_stop(result) != SPEECH_STOP_COMPLETE) {
+            throw std::runtime_error("incomplete streaming result");
+        }
+        if (language == "auto") {
+            language = speech_result_language_count(result) ? speech_result_language(result, 0) : "";
+        }
+        std::string text = speech_result_text(result);
+        state.reset();
+        return text;
+    }
+};
 
 std::string owned_text(const speech_result* result, const Window& window, Boundary& boundary) {
     if (!result || speech_result_stop(result) != SPEECH_STOP_COMPLETE) {
@@ -67,7 +111,8 @@ void serve(speech_model* model, const Options& options) {
     std::cout << R"({"type":"ready","backend":"speechcpp","live_protocol":1,"vad_loaded":false})" << std::endl;
     Window window;
     Boundary boundary;
-    while (read_window(std::cin, window)) {
+    Stream stream;
+    while (read_window(std::cin, window, !options.stream.empty())) {
         speech_request* raw = nullptr;
         check(speech_request_new(model, &raw));
         std::unique_ptr<speech_request, decltype(&speech_request_free)> request(raw, speech_request_free);
@@ -80,15 +125,20 @@ void serve(speech_model* model, const Options& options) {
         if (!options.transcript_mode.empty()) {
             check(speech_request_set_string(raw, SPEECH_OPT_TRANSCRIPT_MODE, options.transcript_mode.c_str()));
         }
-        if (window.meta.has_boundary_context()) {
-            check(speech_request_set_bool(raw, SPEECH_OPT_TIMESTAMPS, 1));
-        }
-        check(speech_request_set_audio(raw, window.samples.data(), window.samples.size(), wire::kSampleRate));
-        check(speech_transcribe(raw));
-        const auto* result = speech_request_result(raw);
-        const auto text = owned_text(result, window, boundary);
-        if (language == "auto") {
-            language = speech_result_language_count(result) ? speech_result_language(result, 0) : "";
+        std::string text;
+        if (!options.stream.empty()) {
+            text = stream.accept(window, raw, options, language);
+        } else {
+            if (window.meta.has_boundary_context()) {
+                check(speech_request_set_bool(raw, SPEECH_OPT_TIMESTAMPS, 1));
+            }
+            check(speech_request_set_audio(raw, window.samples.data(), window.samples.size(), wire::kSampleRate));
+            check(speech_transcribe(raw));
+            const auto* result = speech_request_result(raw);
+            text = owned_text(result, window, boundary);
+            if (language == "auto") {
+                language = speech_result_language_count(result) ? speech_result_language(result, 0) : "";
+            }
         }
         if (!text.empty()) {
             std::cout << R"({"type":"segment","job_id":)" << window.header.job_id

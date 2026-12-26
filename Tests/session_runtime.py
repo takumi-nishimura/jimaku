@@ -148,6 +148,17 @@ class SessionRuntimeTests(unittest.TestCase):
                 ((*ja, "--from", "en"), "日本語専用"),
                 ((*ja, "--draft-model", "nano"), "--draft-model"),
                 ((*ja, "--speech-device", "unknown"), "--speech-device"),
+                ((*ja, "--low-power", "--speech-stream"), "--low-power"),
+                (("--low-power", "--drafts"), "--low-power"),
+                ((*ja, "--speech-keywords", "words"), "--speech-stream"),
+                (
+                    (*ja, "--speech-stream", "--speech-keywords", scratch),
+                    "--speech-keywords",
+                ),
+                (
+                    (*cpp, "--speech-model", "kanaria-v1.0", "--speech-stream"),
+                    "--speech-stream",
+                ),
                 ((*ja, "--cohere-transcript-mode", "clean"), "--engine cohere"),
             ):
                 with self.subTest(args=args):
@@ -242,6 +253,99 @@ while header := incoming.read(24):
             saved = json.loads((run / "session.json").read_text())
             self.assertEqual(saved["speechModel"], "haas-ja-v1.5")
             self.assertEqual(saved["speechDevice"], "cpu")
+
+    def test_streamed_deltas_use_per_turn_language_and_private_dictionary(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            state = Path(scratch)
+            runtime = state / "speech/0.20.1"
+            runtime.mkdir(parents=True)
+            dictionary = state / "terms.txt"
+            dictionary.write_text("private-term=テスト\n")
+            worker = runtime / "jimaku-speech-worker"
+            worker.write_text(
+                "#!"
+                + sys.executable
+                + "\n"
+                + r"""
+import json, struct, sys
+haas = sys.argv[sys.argv.index("--stream") + 1] == "haas"
+print('{"type":"ready","vad_loaded":false}', flush=True)
+data = sys.stdin.buffer
+sent = 0
+while header := data.read(24):
+    magic, job, block, count, start = struct.unpack("<4sIIIQ", header)
+    if magic == b"OPAS":
+        break
+    flags, _, _, _, length, offset = struct.unpack("<6I", data.read(24))
+    assert magic == b"OPAL" and not flags & 2 and block > 0
+    assert offset == sent
+    assert data.read(length) == ("private-term=テスト\n".encode() if haas and not offset else b"")
+    assert len(data.read(count * 4)) == count * 4
+    if not haas:
+        assert not flags & 0x30
+    sent += count
+    text = ("AI" if block == 1 else "Good") if flags & 1 else ("AIの会議" if block == 1 else "Good morning")
+    if not flags & 1:
+        sent = 0
+    print(json.dumps({"type": "segment", "job_id": job, "raw_text": text}))
+    print(json.dumps({"type": "chunk_done", "job_id": job, "language": "ja" if haas else ""}), flush=True)
+"""
+            )
+            worker.chmod(0o755)
+            audio = state / "speech.wav"
+            with wave.open(str(audio), "wb") as stream:
+                stream.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+                voice = [4000, -4000] * 3840
+                stream.writeframes(
+                    array.array("h", voice + [0] * 9600 + voice).tobytes()
+                )
+            for model, extra in (
+                ("haas-ja-v1.5", ["--speech-keywords", str(dictionary)]),
+                ("nemotron-3.5-asr-streaming-0.6b", []),
+            ):
+                (runtime / f"{model}.gguf").touch()
+                saved = state / model
+                result = subprocess.run(
+                    [
+                        str(APP_BINARY),
+                        "--file",
+                        str(audio),
+                        "--to",
+                        "off",
+                        "--headless",
+                        "--drafts",
+                        "--json",
+                        "--save",
+                        str(saved),
+                        "--engine",
+                        "speechcpp",
+                        "--speech-model",
+                        model,
+                        "--speech-stream",
+                        *extra,
+                    ],
+                    env={**os.environ, "JIMAKU_STATE": scratch},
+                    timeout=15,
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                captions = [json.loads(line) for line in result.stdout.splitlines()]
+                finals = [item for item in captions if item["stage"] == "final"]
+                self.assertEqual(len(finals), 2)
+                self.assertTrue(
+                    any(item.get("committedSource") == "AI" for item in captions)
+                )
+                if not extra:
+                    self.assertEqual(
+                        [item["sourceLanguage"] for item in finals], ["ja", "en"]
+                    )
+                metadata = (saved / "session.json").read_text()
+                self.assertTrue(json.loads(metadata)["speechStreaming"])
+                self.assertNotIn("terms.txt", metadata)
+                self.assertNotIn(
+                    "private-term", metadata + result.stdout + result.stderr
+                )
 
     def test_cohere_workers_share_language_and_use_selected_transcript_mode(self):
         repo = Path(__file__).resolve().parents[1]

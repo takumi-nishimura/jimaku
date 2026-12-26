@@ -18,6 +18,7 @@ struct SessionMetadata: Codable {
     let segmentation: String?
     var speechModel: String?
     var speechDevice: String?
+    var speechStreaming: Bool?
 }
 
 struct SpeakerTurn: Codable {
@@ -119,7 +120,8 @@ final class SessionStorage {
             schema: 2, id: UUID().uuidString.lowercased(), provider: "jimaku", input: input,
             language: language, target: target ?? "off", engine: engine.rawValue, startedAt: startedAt,
             recording: record, speakers: speakers, reprocessOf: reprocessOf, segmentation: segmentation,
-            speechModel: speech?.model.rawValue, speechDevice: speech?.device
+            speechModel: speech?.model.rawValue, speechDevice: speech?.device,
+            speechStreaming: speech?.streaming
         )
         buffer = record ? AVAudioPCMBuffer(
             pcmFormat: AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!,

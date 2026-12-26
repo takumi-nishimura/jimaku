@@ -29,6 +29,8 @@ enum SpeechModel: String, CaseIterable {
 struct SpeechOptions {
     let model: SpeechModel
     let device: String
+    var streaming = false
+    var keywords = Data()
 
     func process(
         state: URL, language: String, mode: CohereTranscriptMode, nano: Bool = false
@@ -45,8 +47,29 @@ struct SpeechOptions {
         child.executableURL = worker
         var args = ["--model", weights.path, "--language", selected.japaneseOnly ? "ja" : language, "--device", device]
         if selected.isCohere { args += ["--transcript-mode", mode.rawValue] }
+        if streaming { args += ["--stream", selected == .haas ? "haas" : "nemotron"] }
         child.arguments = args
         return child
+    }
+}
+
+/// Count only audio actually sent. CaptionSession can coalesce queued drafts.
+struct StreamCursor {
+    private var active: (block: Int, start: Int, count: Int)?
+    private(set) var sentSamples = 0
+
+    mutating func advance(_ window: AudioWindow) throws -> Int {
+        let offset = active?.count ?? 0
+        if let active, active.block != window.block || active.start != window.audioStart {
+            throw JimakuError("認識中の音声区間が変わった．")
+        }
+        guard !window.hasBoundaryContext && window.samples.count >= offset &&
+                (window.stage == .final || window.samples.count > offset) else {
+            throw JimakuError("逐次認識の音声が前の位置に戻った．")
+        }
+        active = window.stage == .final ? nil : (window.block, window.audioStart, window.samples.count)
+        sentSamples += window.samples.count - offset
+        return offset
     }
 }
 
@@ -108,6 +131,10 @@ actor ASRWorkerRecognizer: ContextualSpeechRecognizer, ForcedBoundarySpeechRecog
     private let nano: Connection?
     private let shareDetectedLanguage: Bool
     private let speechCPP: Bool
+    private let incremental: Bool
+    private let keywords: Data
+    private var streamCursor = StreamCursor()
+    private(set) var submittedSamples = 0
     private var nextJobID: UInt32 = 1
     private var useVad: Bool
     private var redetectLanguage = false
@@ -272,6 +299,8 @@ actor ASRWorkerRecognizer: ContextualSpeechRecognizer, ForcedBoundarySpeechRecog
         }
         self.primary = primary
         speechCPP = engine == .speechcpp
+        incremental = speech?.streaming == true
+        keywords = speech?.keywords ?? Data()
         shareDetectedLanguage = (nanoChild != nil || engine == .speechcpp) && language == "auto"
         self.useVad = useVad
     }
@@ -328,7 +357,7 @@ actor ASRWorkerRecognizer: ContextualSpeechRecognizer, ForcedBoundarySpeechRecog
         if window.hasBoundaryContext { flags |= Self.flagBoundaryContext }
         if completeForcedBoundary { flags |= Self.flagCompleteForcedBoundary }
         if useVad, !window.requiresWholeWindowDecoding { flags |= Self.flagUseVad }
-        if shareDetectedLanguage {
+        if shareDetectedLanguage && !incremental {
             // Both models decode with the session's language lock. With no lock,
             // ignore either worker's previous hypothesis and detect again.
             switch detectedLanguage {
@@ -354,17 +383,19 @@ actor ASRWorkerRecognizer: ContextualSpeechRecognizer, ForcedBoundarySpeechRecog
             spanEndMs = 0
         }
 
+        let offset = incremental ? try streamCursor.advance(window) : 0
         let sanitizedPrompt = prompt.replacingOccurrences(of: "\0", with: "")
-        var promptBytes = Data(sanitizedPrompt.utf8)
+        var promptBytes = speechCPP ? (offset == 0 ? keywords : Data()) : Data(sanitizedPrompt.utf8)
         if promptBytes.count > Self.maxPromptBytes {
             promptBytes = Self.truncateUTF8Prefix(sanitizedPrompt, maxBytes: Self.maxPromptBytes)
         }
 
-        var frame = Data(capacity: 48 + promptBytes.count + samples.count * 4)
+        let payloadCount = samples.count - offset
+        var frame = Data(capacity: 48 + promptBytes.count + payloadCount * 4)
         frame.append(contentsOf: [0x4F, 0x50, 0x41, 0x4C]) // "OPAL"
         Self.appendLE(&frame, jobID)
-        Self.appendLE(&frame, UInt32(0)) // epoch
-        Self.appendLE(&frame, UInt32(samples.count))
+        Self.appendLE(&frame, incremental ? UInt32(clamping: window.block) : 0)
+        Self.appendLE(&frame, UInt32(payloadCount))
         let startNs = UInt64(max(0.0, Double(window.audioStart) / rate * 1_000_000_000.0))
         Self.appendLE(&frame, startNs)
         // 24-byte LiveMetadata
@@ -373,16 +404,17 @@ actor ASRWorkerRecognizer: ContextualSpeechRecognizer, ForcedBoundarySpeechRecog
         Self.appendLE(&frame, spanStartMs)
         Self.appendLE(&frame, spanEndMs)
         Self.appendLE(&frame, UInt32(promptBytes.count))
-        Self.appendLE(&frame, UInt32(0)) // reserved
+        Self.appendLE(&frame, UInt32(offset)) // Reserved for the private incremental transport.
         frame.append(promptBytes)
         samples.withUnsafeBufferPointer { ptr in
-            if let base = ptr.baseAddress {
-                let raw = UnsafeRawBufferPointer(start: base, count: ptr.count * MemoryLayout<Float>.stride)
+            if let base = ptr.baseAddress, payloadCount > 0 {
+                let raw = UnsafeRawBufferPointer(start: base + offset, count: payloadCount * MemoryLayout<Float>.stride)
                 frame.append(raw.bindMemory(to: UInt8.self))
             }
         }
         let connection = window.stage == .draft ? nano ?? primary : primary
         try connection.input.write(contentsOf: frame)
+        submittedSamples += payloadCount
 
         var texts: [String] = []
         var continuation: DetectedSpeech.Continuation?
@@ -410,11 +442,12 @@ actor ASRWorkerRecognizer: ContextualSpeechRecognizer, ForcedBoundarySpeechRecog
                     let text = texts.joined()
                     if text.range(of: "[ぁ-ヿ一-鿿]", options: .regularExpression) != nil {
                         language = .japanese
-                    } else if text.range(of: "[a-zA-Z]", options: .regularExpression) != nil {
+                    } else if (!incremental || window.stage == .final || text.split(whereSeparator: \.isWhitespace).count >= 3),
+                              text.range(of: "[a-zA-Z]", options: .regularExpression) != nil {
                         language = .english
                     }
                 }
-                if shareDetectedLanguage, detectedLanguage == nil {
+                if shareDetectedLanguage, !incremental, detectedLanguage == nil {
                     detectedLanguage = language
                 }
                 return DetectedSpeech(

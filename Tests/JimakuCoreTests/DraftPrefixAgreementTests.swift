@@ -2,6 +2,15 @@ import XCTest
 @testable import JimakuCore
 
 final class DraftPrefixAgreementTests: XCTestCase {
+    func testSettledPrefixIsImmediatelyStableAndIncompleteMarkersAreNotCommitted() {
+        var agreement = DraftPrefixAgreement()
+        XCTAssertEqual(agreement.observeSettled("会議"), "会議")
+        XCTAssertEqual(agreement.committed, "会議")
+        XCTAssertEqual(agreement.observeSettled("会議 [noise"), "会議 [noise")
+        XCTAssertEqual(agreement.committed, "会議")
+        XCTAssertEqual(agreement.observeSettled("会議です"), "会議です")
+        XCTAssertEqual(agreement.committed, "会議です")
+    }
     func testAgreementDoesNotCommitInsideWordsOrNumbers() {
         var words = DraftPrefixAgreement()
         _ = words.observe("hello wor", requiresPhraseBoundary: false)

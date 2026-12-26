@@ -509,6 +509,7 @@ public actor CaptionSession {
         previewForcedContinuations: Bool = false,
         completeEnglishForcedBoundaries: Bool = false,
         completeForcedBoundaries: Bool = false,
+        incrementalRecognition: Bool = false,
         translationSettings: CaptionTranslationSettings = CaptionTranslationSettings(),
         onTiming: (@Sendable (CaptionTiming) -> Void)? = nil,
         onFinalWindow: (@Sendable (AudioWindow) -> Void)? = nil
@@ -527,7 +528,8 @@ public actor CaptionSession {
         self.windows = AudioWindows(
             enableDrafts: enableDrafts,
             previewForcedContinuations: previewForcedContinuations,
-            sampleAccurateForcedBoundaries: forcedBoundaryRecognizer == nil
+            sampleAccurateForcedBoundaries: forcedBoundaryRecognizer == nil,
+            incrementalRecognition: incrementalRecognition
         )
         (events, eventSink) = AsyncStream.makeStream(of: CaptionEvent.self)
     }
@@ -540,6 +542,7 @@ public actor CaptionSession {
         previewForcedContinuations: Bool = false,
         completeEnglishForcedBoundaries: Bool = false,
         completeForcedBoundaries: Bool = false,
+        incrementalRecognition: Bool = false,
         translationSettings: CaptionTranslationSettings = CaptionTranslationSettings(),
         onTiming: (@Sendable (CaptionTiming) -> Void)? = nil,
         onFinalWindow: (@Sendable (AudioWindow) -> Void)? = nil
@@ -558,7 +561,8 @@ public actor CaptionSession {
         self.windows = AudioWindows(
             enableDrafts: enableDrafts,
             previewForcedContinuations: previewForcedContinuations,
-            sampleAccurateForcedBoundaries: forcedBoundaryRecognizer == nil
+            sampleAccurateForcedBoundaries: forcedBoundaryRecognizer == nil,
+            incrementalRecognition: incrementalRecognition
         )
         (events, eventSink) = AsyncStream.makeStream(of: CaptionEvent.self)
     }
@@ -815,7 +819,9 @@ public actor CaptionSession {
             }
         }
         var effectiveLanguage = language
-        if languageRecognizer != nil {
+        // Each incremental decoder starts with fresh language detection. An
+        // acronym from a draft must not lock later turns to the wrong language.
+        if languageRecognizer != nil && !windows.incrementalRecognition {
             if let lockedSourceLanguage {
                 effectiveLanguage = lockedSourceLanguage
             } else if let language {
@@ -829,7 +835,9 @@ public actor CaptionSession {
         if job.stage == .draft {
             if job.block > closedThrough {
                 if job.canCommitDraft {
-                    source = draftAgreement.observeSource(block: job.block, hypothesis: source)
+                    source = draftAgreement.observeSource(
+                        block: job.block, hypothesis: source, settled: windows.incrementalRecognition
+                    )
                 } else if let prefix = commitments(for: job.block).source {
                     source = DraftPrefixAgreement.enforcing(committed: prefix, hypothesis: source)
                 }
@@ -845,7 +853,10 @@ public actor CaptionSession {
             text: job.stage == .draft ? recognizedSource : source,
             language: effectiveLanguage
         )
-        if job.stage == .final || (job.block > closedThrough && !source.isEmpty) {
+        let unchangedStreamDraft = windows.incrementalRecognition && job.stage == .draft &&
+            job.block == lastDraftSourceBlock && source == lastDraftSourceText &&
+            effectiveLanguage == lastDraftSourceLanguage
+        if job.stage == .final || (job.block > closedThrough && !source.isEmpty && !unchangedStreamDraft) {
             revision += 1
             let commitment = commitments(for: job.block)
             let caption = Caption(
@@ -875,7 +886,7 @@ public actor CaptionSession {
                 let context = translationContexts[effectiveLanguage, default: TranslationContext()].reference(startingAt: caption.start)
                 let request = Translation(
                     caption: caption, context: context, translator: selectedTranslator,
-                    canCommitDraft: job.canCommitDraft
+                    canCommitDraft: job.canCommitDraft && (!windows.incrementalRecognition || languageRecognizer == nil)
                 )
                 if job.stage == .final {
                     translationFinals.append(request)

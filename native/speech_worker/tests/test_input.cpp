@@ -28,6 +28,25 @@ void rejects(const std::string& data) {
 }  // namespace
 
 int main() {
+    Cursor cursor;
+    Window draft;
+    draft.header.epoch = 2;
+    draft.header.sample_count = 2560;
+    draft.meta.flags = wire::kLiveFlagDraft;
+    cursor.accept(draft);
+    assert(cursor.offset == 2560);
+    auto invalid = draft;
+    invalid.meta.reserved = cursor.offset;
+    invalid.header.start_ns = 1;
+    try {
+        cursor.accept(invalid);
+        assert(false);
+    } catch (const std::runtime_error&) {}
+    draft.meta.flags = 0;
+    draft.meta.reserved = cursor.offset;
+    draft.header.sample_count = 0;
+    cursor.accept(draft);
+    assert(cursor.offset == 0);
     Boundary boundary;
     const std::vector<Token> left{{6800000, "ゆ"}, {7080000, "っ"}, {7360000, "く"}};
     const std::vector<Token> right{{6890000, "ゆ"}, {6970000, "っ"}, {7210000, "く"}};
