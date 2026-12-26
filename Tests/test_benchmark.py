@@ -5,6 +5,7 @@ import tempfile
 import unittest
 import wave
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -13,15 +14,64 @@ from benchmarks.asr import errors, score, summarize, units
 from benchmarks.duplex import score as duplex_score
 from benchmarks.duplex import turn_summary
 from benchmarks.focus import score as focus_score
-from benchmarks.isolation import overlap_gains
+from benchmarks.isolation import overlap_gains, streaming
 from benchmarks.isolation_asr import HAAS, NANO, responses, scores
-from benchmarks.replies import SETS, measure, openings, study, trial
+from benchmarks.replies import SETS, compare, measure, openings, study, trial
 
 
 @unittest.skipUnless(
     importlib.util.find_spec("numpy"), "NumPy is part of the MLX runtime"
 )
 class ReplyMeasurements(unittest.TestCase):
+    def test_paired_trials_share_projections_and_preserve_silence_and_partial_windows(
+        self,
+    ):
+        import numpy as np
+
+        calls = []
+
+        def split(signal, *, tails=None):
+            calls.append(len(signal))
+            return np.stack([0.73 * signal, signal * 0]), []
+
+        model = SimpleNamespace(run=split)
+        audio = np.concatenate(
+            (np.zeros(3333), np.full(6400, 0.08), np.zeros(9000), np.full(32119, 0.12))
+        ).astype(np.float32)
+        expected = streaming(model, audio)
+        initial = calls.copy()
+        calls.clear()
+
+        def evaluate(run, *args):
+            output = run(audio)
+            yield dict(voice="a", waveform=output)
+
+        def refine(current, tracks, views, tails, retry):
+            return tracks[::-1]
+
+        (row,) = compare(evaluate, model, refine, None, None)
+        np.testing.assert_array_equal(row["withoutContext"]["waveform"], expected)
+        np.testing.assert_array_equal(row["waveform"], expected[::-1])
+        self.assertEqual(calls, initial)
+        with self.assertRaises(ValueError):
+            streaming(model, audio, baseline=np.empty_like(expected))
+
+    def test_paired_comparison_rejects_a_different_input_even_with_identical_metadata(
+        self,
+    ):
+        import numpy as np
+
+        clips = iter([np.zeros(500), np.ones(500)])
+
+        def evaluate(run, *args):
+            run(next(clips))
+            yield dict(voice="a")
+
+        with self.assertRaisesRegex(ValueError, "paired inputs"):
+            list(
+                compare(evaluate, SimpleNamespace(run=self.fail), self.fail, None, None)
+            )
+
     def test_unregistered_opener_cannot_hide_under_a_correct_reply(self):
         import numpy as np
 

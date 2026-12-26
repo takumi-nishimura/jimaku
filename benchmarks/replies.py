@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import sys
+from collections import deque
 from functools import cache
 from pathlib import Path
 
@@ -220,6 +221,38 @@ def study(run, pair, gaps, sdk=None):
             yield from rows
 
 
+def compare(evaluate, model, refine, pair, gaps, sdk=None):
+    """Score both outputs from the same mixture and the same separator calls."""
+    import numpy as np
+
+    pending = deque()
+
+    def run(audio):
+        original = np.empty((2, len(audio)), np.float32)
+        result = streaming(model, audio, refine=refine, baseline=original)
+        pending.append((audio, original))
+        return result
+
+    def replay(audio):
+        source, tracks = pending.popleft()
+        if not np.array_equal(source, audio):
+            raise ValueError("paired inputs differ")
+        return tracks
+
+    # Keep one recognition batch in memory, never the full set of outputs.
+    after = evaluate(run, pair, gaps, sdk)
+    before = evaluate(replay, pair, gaps, sdk)
+    for current, original in zip(after, before, strict=True):
+        if current.keys() != original.keys():
+            raise ValueError("paired measurements differ")
+        for key in ("language", "voice", "gap", "word", "sentence", "enrolled"):
+            if current.get(key) != original.get(key):
+                raise ValueError("paired trial order differs")
+        yield dict(current, withoutContext=original)
+    if pending:
+        raise ValueError("unconsumed baseline")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group()
@@ -227,9 +260,14 @@ def main():
         group.add_argument(f"--{name}", dest="pair", action="store_const", const=name)
     parser.set_defaults(pair="base")
     parser.add_argument("--openings", action="store_true")
+    parser.add_argument(
+        "--paired", action="store_true", help="also score the same pre-refinement PCM"
+    )
     parser.add_argument("--speaker-context", action="store_true")
     parser.add_argument("--check-asr", action="store_true")
     args = parser.parse_args()
+    if args.paired and not args.speaker_context:
+        parser.error("--paired requires --speaker-context")
     os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
     state = Path(
         os.environ.get(
@@ -246,7 +284,11 @@ def main():
     )
     sdk = state / "speech/0.20.1" if args.check_asr else None
     evaluate = openings if args.openings else study
-    for row in evaluate(lambda x: streaming(model, x, refine=refine), pair, gaps, sdk):
+    if args.paired:
+        rows = compare(evaluate, model, refine, pair, gaps, sdk)
+    else:
+        rows = evaluate(lambda x: streaming(model, x, refine=refine), pair, gaps, sdk)
+    for row in rows:
         row["set"] = args.pair
         print(json.dumps(row, ensure_ascii=False, allow_nan=False), flush=True)
 

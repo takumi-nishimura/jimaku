@@ -78,8 +78,23 @@ def overlap_gains(primary, other, gap, output):
     )
 
 
-def streaming(model, x, *, checks=None, refine=None):
-    processor = Utterances(model.run, refine=refine)
+def streaming(model, x, *, checks=None, refine=None, baseline=None):
+    def compare(current, tracks, views, tails, retry):
+        # The cursor still points at this utterance, including preceding
+        # silence. Snapshot before refinement, with identical quantization.
+        assert baseline is not None and refine is not None
+        start = processor.start
+        end = start + len(current)
+        baseline[:, start:end] = samples(pcm16(tracks).tobytes()).reshape(tracks.shape)
+        return refine(current, tracks, views, tails, retry)
+
+    if baseline is not None:
+        if refine is None or baseline.shape != (2, len(x)):
+            raise ValueError("baseline requires a refinement and two aligned tracks")
+        baseline.fill(0)
+    processor = Utterances(
+        model.run, refine=compare if baseline is not None else refine
+    )
     raw = pcm16(x).tobytes()
     out = bytearray()
 
@@ -88,9 +103,12 @@ def streaming(model, x, *, checks=None, refine=None):
         if checks is not None:
             checks.extend(event["checks"])
 
-    for start in range(0, len(raw), 2 * PACKET):
-        collect(processor.push(raw[start : start + 2 * PACKET]))
-    collect(processor.push(b"", final=True))
+    try:
+        for start in range(0, len(raw), 2 * PACKET):
+            collect(processor.push(raw[start : start + 2 * PACKET]))
+        collect(processor.push(b"", final=True))
+    finally:
+        processor.refine = None
     if len(out) != 2 * len(raw):
         raise ValueError("output timeline drift")
     return samples(out).reshape(-1, 2).T

@@ -453,7 +453,10 @@ done
 ./jimaku setup-speakers
 uv run --no-project --python "$python" python benchmarks/replies.py --check-asr
 uv run --no-project --python "$python" python benchmarks/replies.py --check-asr --speaker-context
+uv run --no-project --python "$python" python benchmarks/replies.py --check-asr --speaker-context --paired
 ```
+
+補正の効果を測るときは `--paired` を使うと，音声を合成・分離し直さずに同じ入力を比較できる．各行に補正後の結果，`withoutContext` に補正前の結果を出す．両方とも同じタイミングでPCM16に量子化し，補正前の音声をファイルに保存しない．
 
 両方に `--alternate` または `--validation` を付けると声，参照文，返事，重なりの長さを変える．登録者と発話文は3組で異なり，未登録者には別の組の登録者も含める．各組は登録者の返事40件と未登録者64件．`gap` が負のときは先行文と重なり，`null` は返事のみ．`match` と `primaryMatch` は分離後の返事と先行文，`cleanMatch` と `cleanPrimaryMatch` は同じ時間位置の単独音声でのNanoの原文一致を示す．`replyGain` と `otherGain` は返事の成分がそれぞれ返事側と先行文側に，`primaryGain` は先行文の成分が先行文側にどの程度残ったかを試行全体で測った係数．`absentAudio` は不在の登録者側への出力の有無を示す．
 
