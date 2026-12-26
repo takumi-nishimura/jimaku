@@ -84,11 +84,28 @@ CHALLENGE = (
         ("Aman", "Daniel", "Moira", "Samantha"),
     ),
 )
+RESERVE = (
+    (
+        "Sandy",
+        "この音声は話し手を登録するときだけ使用します",
+        "駅の北口に十時半に集まってください",
+        ("もちろん", "そうだね", "どうぞ", "待って"),
+        ("Grandma", "Shelley", "Flo", "Kyoko"),
+    ),
+    (
+        "Aman",
+        "The sound of my voice may change slightly during a conversation.",
+        "Can you bring the tickets tomorrow",
+        ("Exactly.", "Maybe.", "No problem.", "I agree."),
+        ("Rishi", "Daniel", "Karen", "Samantha"),
+    ),
+)
 SETS = {
     "base": (BASE, (-0.16, -0.04, 0.16, 0.5)),
     "alternate": (ALTERNATE, (-0.23, -0.07, 0.09, 0.58)),
     "validation": (VALIDATION, (-0.28, -0.11, 0.21, 0.63)),
     "challenge": (CHALLENGE, (-0.2, -0.09, 0.14, 0.53)),
+    "reserve": (RESERVE, (-0.25, -0.06, 0.18, 0.56)),
 }
 
 
