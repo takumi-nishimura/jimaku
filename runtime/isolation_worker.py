@@ -10,15 +10,25 @@ from contextlib import redirect_stdout
 from pathlib import Path
 
 if __package__:
-    from .separate import FRAME, RATE, Separator, pcm16, read_pcm, samples
+    from .separate import (
+        FRAME,
+        RATE,
+        Separator,
+        blocks,
+        level,
+        pcm16,
+        read_pcm,
+        samples,
+    )
 else:
-    from separate import FRAME, RATE, Separator, pcm16, read_pcm, samples
+    from separate import FRAME, RATE, Separator, blocks, level, pcm16, read_pcm, samples
 
 QUIET = 20
 # The separator needs more than a single silent pause to distinguish
 # anonymous slots. This is past audio only and is never emitted twice.
 CONTEXT = 2 * RATE
 LONG_CONTEXT = 5 * RATE
+LONG_WINDOW = 2 * RATE
 LIMIT = 8 * RATE
 PACKET = 4 * FRAME
 
@@ -29,7 +39,7 @@ def aligned(context: bytes, data: bytes, *, ended: bool):
 
     # A long segment can contain simultaneous speech. Give the separator
     # more past speaker context while keeping short replies inexpensive.
-    history = LONG_CONTEXT if len(data) // 2 >= 2 * RATE else CONTEXT
+    history = LONG_CONTEXT if len(data) // 2 >= LONG_WINDOW else CONTEXT
     prior = samples(context)[-history:]
     current = samples(data)
     signal = np.concatenate((np.pad(prior, (history - len(prior), 0)), current))
@@ -45,6 +55,31 @@ def aligned(context: bytes, data: bytes, *, ended: bool):
         length = ((length + FRAME - 1) // FRAME) * FRAME
         signal = np.pad(signal, (0, max(0, length - len(signal))))
     return signal, prefix
+
+
+def resolve(separate, signal, prefix, count):
+    """Recheck long single-speaker assignments with two shorter histories."""
+    import numpy as np
+
+    def view(skip):
+        result, _ = separate(signal[skip:])
+        if result.shape != (2, len(signal) - skip) or not np.isfinite(result).all():
+            raise ValueError("bad output")
+        first = prefix - skip
+        return result[:, first : first + count]
+
+    primary = view(0)
+    if count < LONG_WINDOW:
+        return primary
+    # Short histories can lose the onset of an overlapping turn. Use the
+    # original split when both enrolled speakers have sustained evidence in
+    # this window, excluding any speech carried over from earlier windows.
+    if all(np.count_nonzero(level(blocks(track)) > 0.002) >= 25 for track in primary):
+        return primary
+    # All estimates are projections of the same input timeline. A reply
+    # attributed to a speaker by only one history cannot survive the median.
+    estimates = [primary, view(LONG_CONTEXT - RATE), view(LONG_CONTEXT - RATE // 2)]
+    return np.median(np.stack(estimates), axis=0)
 
 
 class Utterances:
@@ -77,10 +112,7 @@ class Utterances:
             self.quiet = 0
             if speech:
                 signal, prefix = aligned(self.context, data, ended=ended)
-                result, _ = self.separate(signal)
-                if result.shape != (2, len(signal)) or not np.isfinite(result).all():
-                    raise ValueError("bad output")
-                tracks = pcm16(result[:, prefix : prefix + count])
+                tracks = pcm16(resolve(self.separate, signal, prefix, count))
                 output.extend(tracks.T.tobytes())
                 windows += 1
                 # Report intervals with activity in the mixture but no assignment.

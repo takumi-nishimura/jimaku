@@ -101,10 +101,61 @@ class StreamingTests(unittest.TestCase):
         for packet in (113, 320, 995, 1280):
             result, calls = self.process(pcm, packet)
             self.assertEqual(sum(item["forced"] for item in result), 1)
-            self.assertEqual(len(calls), 3)
+            # Only the first, forced, single-voice window needs two rechecks.
+            self.assertEqual(len(calls), 5)
             self.assertTrue(
                 all(n <= iso.LIMIT + iso.LONG_CONTEXT + 2 * iso.FRAME for n in calls)
             )
+
+    def test_single_view_reply_is_removed_and_preceding_audio_is_not_counted(self):
+        np = self.np
+        count = iso.LONG_WINDOW + 127
+        prefix = iso.LONG_CONTEXT - 123
+        signal = np.linspace(0.05, 0.2, prefix + count + 34, dtype=np.float32)
+        calls = []
+
+        def split(x):
+            calls.append(len(x))
+            first = prefix - (len(signal) - len(x))
+            out = np.zeros((2, len(x)), dtype=np.float32)
+            # A previous peer turn must not count as part of the current one.
+            out[1, :first] = x[:first]
+            out[0, first:] = x[first:]
+            if len(calls) != 1:
+                out[0, first + count - 4000 :] = 0
+            return out, []
+
+        result = iso.resolve(split, signal, prefix, count)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(result.shape, (2, count))
+        np.testing.assert_array_equal(
+            result[0, :-4000], signal[prefix : prefix + count - 4000]
+        )
+        self.assertFalse(result[0, -4000:].any())
+        self.assertFalse(result[1].any())
+
+    def test_verified_pair_keeps_long_history_and_malformed_fallback_fails(self):
+        np = self.np
+        prefix = iso.LONG_CONTEXT
+        count = iso.LONG_WINDOW
+        audio = np.full(prefix + count, 0.125, dtype=np.float32)
+        calls = []
+
+        def split(x):
+            calls.append(len(x))
+            return np.stack([x / 3, x * 2 / 3]), []
+
+        result = iso.resolve(split, audio, prefix, count)
+        self.assertEqual(calls, [len(audio)])
+        np.testing.assert_allclose(result.sum(axis=0), audio[prefix:])
+
+        def invalid(x):
+            if len(x) == len(audio):
+                return np.stack([x, x * 0]), []
+            return np.stack([x[:-1], x[:-1]]), []
+
+        with self.assertRaises(ValueError):
+            iso.resolve(invalid, audio, prefix, count)
 
     def test_unassigned_offsets_and_silence_skip(self):
         voice = b"\x00\x40" * (iso.FRAME * 34 + 31)

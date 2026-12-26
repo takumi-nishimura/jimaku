@@ -12,6 +12,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from benchmarks.fixtures import render
+from benchmarks.isolation_asr import scores
 from runtime.isolation_worker import PACKET, Utterances
 from runtime.separate import RATE, Separator, pcm16, read_pcm, samples
 
@@ -29,6 +30,12 @@ SHORT_REPLIES = [
     (f"{name} (日本語（日本）)", "はい")
     for name in ("Reed", "Eddy", "Grandma", "Rocko", "Flo", "Shelley", "Sandy")
 ] + [("Daniel", "Yes.")]
+OTHER_REPLIES = [
+    ("Flo (日本語（日本）)", "そうです"),
+    ("Grandma (日本語（日本）)", "いいえ"),
+    ("Rocko (英語（アメリカ）)", "Okay."),
+    ("Daniel", "No."),
+]
 
 
 def interrupts(primary, unknown, gap):
@@ -59,23 +66,30 @@ def streaming(model, x):
     return samples(out).reshape(-1, 2).T
 
 
-def intrusion(run, source, cues, short):
+def intrusion(run, source, cues, kind, sdk=None):
     import numpy as np
 
-    if short:
+    if kind == "short":
         voices = SHORT_REPLIES
         gaps = (-0.16, -0.08, -0.04, -0.02, 0, 0.02, 0.04, 0.06, 0.08, 0.12)
+    elif kind == "replies":
+        voices = OTHER_REPLIES
+        gaps = (-0.22, -0.07, 0.03, 0.12, 0.28, 0.50)
     else:
         voices = INTRUDERS
         gaps = (-1.2, -0.35, 0, 0.1, 0.65)
     n = false_side = intrusion_count = lost = evaluated = 0
+    totals = {}
     for voice, line in voices:
         other = samples(render(voice, line).tobytes())
         for i, key in enumerate(("a", "b")):
-            cue = next(cue for cue in cues if cue["speaker"] == key)
+            targets = [cue for cue in cues if cue["speaker"] == key]
+            cue = targets[1 if kind == "replies" else 0]
             # Round both endpoints to 10 ms for reproducible offset sweeps.
             first, last = (round(round(cue[k], 2) * RATE) for k in ("start", "end"))
             primary = source[key][first:last]
+            records = []
+            windows = []
             for gap in gaps:
                 audio, exclusive = interrupts(primary, other, gap)
                 out = run(audio)
@@ -90,19 +104,40 @@ def intrusion(run, source, cues, short):
                 n += 1
                 lost += int(missing)
                 false_side += int(absent)
-                print(
-                    json.dumps(
-                        dict(
-                            speaker=key,
-                            other=voice.split()[0],
-                            gap=gap,
-                            absentAudio=absent,
-                            missing=bool(missing),
-                            residualRatio=ratio,
-                        )
-                    ),
-                    flush=True,
+                records.append(
+                    dict(
+                        speaker=key,
+                        other=voice.split()[0],
+                        gap=gap,
+                        absentAudio=absent,
+                        missing=bool(missing),
+                        residualRatio=ratio,
+                    )
                 )
+                if sdk is not None:
+                    windows.append(out[i])
+            if sdk is not None:
+                checked = scores(sdk, ("ja", "en")[i], cue["text"], windows)
+                for record, result in zip(records, checked, strict=True):
+                    record["asr"] = result
+                    for name, metrics in result.items():
+                        total = totals.setdefault(
+                            name,
+                            dict(
+                                cases=0,
+                                mismatched=0,
+                                withInsertions=0,
+                                withDeletions=0,
+                                empty=0,
+                            ),
+                        )
+                        total["cases"] += 1
+                        total["mismatched"] += int(metrics["edits"] > 0)
+                        total["withInsertions"] += int(metrics["inserted"] > 0)
+                        total["withDeletions"] += int(metrics["deleted"] > 0)
+                        total["empty"] += int(metrics["empty"])
+            for record in records:
+                print(json.dumps(record), flush=True)
     print(
         json.dumps(
             dict(
@@ -111,6 +146,7 @@ def intrusion(run, source, cues, short):
                 missing=lost,
                 exclusiveCases=evaluated,
                 residualAbove10Percent=intrusion_count,
+                **({"asr": totals} if totals else {}),
             )
         )
     )
@@ -119,8 +155,13 @@ def intrusion(run, source, cues, short):
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    parser.add_argument("--intruders", choices=("varied", "short"))
+    parser.add_argument("--intruders", choices=("varied", "short", "replies"))
     parser.add_argument("--stream", action="store_true")
+    parser.add_argument(
+        "--check-asr",
+        action="store_true",
+        help="check inserted and missing text with Nano and with Haas on Japanese",
+    )
     args = parser.parse_args()
     directory = args.directory
     os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
@@ -129,6 +170,8 @@ def main() -> None:
             "JIMAKU_STATE", Path.home() / "Library/Application Support/jimaku"
         )
     )
+    if args.check_asr and not args.intruders:
+        parser.error("--check-asr requires --intruders")
     refs = [samples(read_pcm(directory / f"ref-{s}.wav", 30)) for s in "ab"]
     model = Separator(state.resolve() / "models", refs)
 
@@ -145,7 +188,8 @@ def main() -> None:
     if args.intruders:
         if "unknown" not in source:
             parser.error("--intruders requires the bilingual fixture")
-        intrusion(run, source, cues, args.intruders == "short")
+        sdk = state / "speech/0.20.1" if args.check_asr else None
+        intrusion(run, source, cues, args.intruders, sdk=sdk)
         return
 
     for key, x in source.items():

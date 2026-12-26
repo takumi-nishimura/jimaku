@@ -1,8 +1,10 @@
+import json
 import sys
 import tempfile
 import unittest
 import wave
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -10,6 +12,7 @@ from benchmarks.asr import errors, score, summarize, units
 from benchmarks.duplex import score as duplex_score
 from benchmarks.duplex import turn_summary
 from benchmarks.focus import score as focus_score
+from benchmarks.isolation_asr import HAAS, NANO, responses, scores
 
 
 class BenchmarkTests(unittest.TestCase):
@@ -33,6 +36,46 @@ class BenchmarkTests(unittest.TestCase):
             "at": at,
             "caption": {"block": 1, "source": text, "stage": stage, **fields},
         }
+
+    def test_asr_checks_keep_empty_jobs_and_reject_swapped_or_incomplete_responses(
+        self,
+    ):
+        ready = dict(type="ready", backend="speechcpp", live_protocol=1)
+        segment = dict(type="segment", raw_text="はい", job_id=2)
+        done = dict(type="chunk_done", job_id=1)
+        last = dict(type="chunk_done", job_id=2)
+
+        def decode(*items):
+            return responses(b"\n".join(json.dumps(x).encode() for x in items), 2)
+
+        self.assertEqual(decode(ready, done, segment, last), ["", "はい"])
+        for items in [
+            (ready, segment, done, last),
+            (ready, done, segment),
+            (ready, done, done),
+            (ready, done, last, last),
+            (done, segment, last),
+        ]:
+            with self.assertRaises(ValueError):
+                decode(*items)
+
+    def test_intrusion_scores_count_insertions_deletions_and_empty_text_separately(
+        self,
+    ):
+        with patch(
+            "benchmarks.isolation_asr.recognize", return_value=["Yes. Hi.", ""]
+        ) as recognize:
+            first, last = scores(Path("."), "en", "Yes", [None, None])
+            self.assertEqual(first[NANO]["inserted"], 1)
+            self.assertTrue(last[NANO]["empty"])
+            self.assertEqual(last[NANO]["deleted"], 1)
+            self.assertEqual(recognize.call_count, 1)
+        with patch(
+            "benchmarks.isolation_asr.recognize", side_effect=[["確認"], ["確認はい"]]
+        ):
+            (record,) = scores(Path("."), "ja", "確認", [None])
+            self.assertEqual(record[NANO]["edits"], 0)
+            self.assertEqual(record[HAAS]["inserted"], 2)
 
     def test_listener_checks_reject_wrong_routes_busy_starts_and_saved_interruptions(
         self,

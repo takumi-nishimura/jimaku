@@ -193,6 +193,7 @@ jimaku --translate-final-only       # Translate only finalized captions to reduc
 
 - 上と同じ条件の参照音声を用意する．`--shared-input UID` は1本のマイクの指定チャンネル（`--shared-channel N`，既定は1）を選ぶ．`--shared-mic` は開始時の既定入力を使う．`--shared-file` では将来の音を参照せず，ライブと同じ順序でファイルを処理する．
 - モデルを準備してから入力を開始し，無音が400ミリ秒続くか，連続した音が8秒に達した時点で分離を行う．直前2秒，長い区間では直前5秒を文脈に使う．無音を検出しにくい環境では，区切りを待つ分だけ字幕の表示が遅れる．
+- 2秒以上の区間で片方または両方の発声が0.5秒に満たないときは，直前1秒と0.5秒を使って再判定し，各サンプルの中央値を採る．1通りだけで割り当てた返事を抑えるためで，分離処理の時間が増える．両者が十分に発声しているときは，重なった語頭を残すために5秒の文脈での結果を使う．
 - `--json` の字幕には `estimated: true` が付く．話者の推定に従って翻訳方向が決まる．`--pcm` では推定した2本を元と同じ長さのステレオ音声で受け取れる．入力の重複指定，`--speak`，`--drafts`，`--suppress-bleed` は併用できない．
 - 標準エラーの `unassignedSamples` は，入力に音があり両方の出力が無音になった区間を16 kHzの開始・終了サンプル番号で返す（終了は含まない）．終了時の `isolation` には元の入力の診断値，分離回数 `windows`，8秒での分割回数 `forced`，保留した合計サンプル数 `heldFrames` が入る．保留がゼロでも，短い返答や重なった語を正しく割り当てられた保証はない．
 
@@ -409,6 +410,18 @@ uv run --no-project --python "$python" python benchmarks/isolation.py "$scratch/
 ```
 
 `nonSilentCues` は該当区間に音が残った件数で，認識の正しさを示す値ではない．割り込み試験では，不在の登録者側に音が入ったか，元の発話をほぼすべて失ったか，未登録者だけが話した区間の音がどの程度残ったかを分けて出す．`residualRatio` は出力2本と入力の波形のL2ノルム比で，未登録者単独の発声がない場合は `null`．発話が重なっている部分はこの比率に含めない．各コマンドに `--stream` を付けると，単一マイクと同じ区切り方で評価できる．
+
+認識文への影響は `--check-asr` で確認する．
+
+```sh
+./jimaku setup-speech cohere-transcribe-2.0-nano haas-ja-v1.5
+for kind in short varied replies; do
+    uv run --no-project --python "$python" python benchmarks/isolation.py "$scratch/pair" \
+        --stream --intruders "$kind" --check-asr
+done
+```
+
+`short` と `varied` は最初の日英各1文，`replies` は2文目に別の相づちを重ねる．各条件の話者側の音声を一括でNanoに渡し，日本語はHaasでも認識する．`asr` は正規化した原文に対する編集距離と脱落・挿入数，集計は不一致，挿入あり，脱落あり，空文字の件数を返す．ASRそのものによる誤りも含むため，挿入だけで他者の語が混入したとは断定できない．字幕の区切りや訳の評価は含まない．
 
 ### ビルドとテスト
 
