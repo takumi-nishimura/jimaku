@@ -420,11 +420,13 @@ class SpeakerContext:
         scores = self.matcher.references @ self.matcher.vector(voiced)
         if decide(scores, len(voiced)) != side:
             return False
+        confirmed = False
         for edge in (voiced[:40], voiced[-40:]):
             scores = self.matcher.references @ self.matcher.vector(edge)
             if scores[side] < 0.4 or scores[side] - scores[1 - side] < 0.15:
                 return False
-        return True
+            confirmed |= decide(scores, len(edge)) == side
+        return confirmed
 
     def confirm_projection(self, audio, track, side, observe):
         """Check possible mask distortion without copying the unseparated audio."""
@@ -489,7 +491,7 @@ class SpeakerContext:
         section = evidence[:, 2 * a : 2 * b]
         if (
             scores[:, side].min() < 0.85
-            or scores[:, 2].max() > 0.10
+            or scores[:, 2].max() > 0.05
             or section[:, :, 2].max() > 0.3
         ):
             return tracks
@@ -500,21 +502,20 @@ class SpeakerContext:
         cosine = self.matcher.references @ self.matcher.vector(voiced)
         if cosine[side] < 0.15 or cosine[side] + 0.05 < cosine[other]:
             return tracks
-        if cosine[side] <= cosine[other]:
-            # The frame phase affects very short embeddings. Require a
-            # second positive comparison with symmetric silence, without
-            # altering the signal returned to the caller.
-            padded = np.pad(residual[a * FRAME : b * FRAME], RATE // 10)
-            alternate = self.matcher.references @ self.matcher.vector(padded)
-            if not (alternate[side] >= 0.15 and alternate[side] > alternate[other]):
-                return tracks
-        result = tracks.copy()
         # Never copy an unidentified voice between two supported fragments.
         allowed = np.repeat(section[:, :, side].min(axis=0) >= 0.5, HOP)
         segment = residual[a * FRAME : b * FRAME]
-        result[side, a * FRAME : b * FRAME] = np.where(
-            allowed[: len(segment)], segment, 0
-        )
+        candidate = np.where(allowed[: len(segment)], segment, 0)
+        if np.count_nonzero(level(blocks(candidate)) > 0.002) < 8:
+            return tracks
+        # A short embedding is sensitive to frame alignment. Check the
+        # actual proposed output with silence on both sides as a second view.
+        padded = np.pad(candidate, RATE // 10)
+        alternate = self.matcher.references @ self.matcher.vector(padded)
+        if not (alternate[side] >= 0.15 and alternate[side] > alternate[other]):
+            return tracks
+        result = tracks.copy()
+        result[side, a * FRAME : b * FRAME] = candidate
         return result
 
     def overlap(self, tracks, evidence, retry):

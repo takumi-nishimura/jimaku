@@ -363,6 +363,24 @@ class ContextTests(unittest.TestCase):
         )
         self.assertFalse(context.reply(self.audio, self.blank, scores).any())
 
+    def test_a_short_residual_needs_a_stable_match_even_with_a_clear_first_choice(self):
+        np = self.np
+        scores = np.zeros((2, 23, 3))
+        scores[:, :, 0] = 0.96
+        context = self.context([], [])
+        for second in ([0.14, 0.10], [0.25, 0.28]):
+            self.matcher.vector = lambda x: np.array(
+                second if x.ndim == 1 else [0.32, 0.11]
+            )
+            self.assertIs(context.reply(self.audio, self.blank, scores), self.blank)
+        self.matcher.vector = lambda x: np.array([0.32, 0.11])
+        scores[0, :, 2] = 0.08
+        self.assertIs(context.reply(self.audio, self.blank, scores), self.blank)
+        scores[0, :, 2] = 0.01
+        np.testing.assert_array_equal(
+            context.reply(self.audio, self.blank, scores)[0], self.audio
+        )
+
     def test_long_extension_requires_existing_voice_and_independent_support(self):
         np = self.np
         full = np.ones((2, 80 * FRAME), dtype=np.float32) * 0.1
@@ -437,10 +455,12 @@ class ContextTests(unittest.TestCase):
         tracks = np.zeros((2, len(audio)), np.float32)
         scores = np.zeros((2, 200, 3))
         scores[:, :, 0] = 0.95
-        for outputs in ([0.49], [0.6, 0.39], [0.6, 0.5, 0.39]):
+        for outputs in ([0.49], [0.6, 0.39], [0.6, 0.5, 0.39], [0.55, 0.45, 0.44]):
             values = iter(outputs)
             self.matcher.vector = lambda x: np.array([next(values), 0.15])
             self.assertIs(context.opening(audio, tracks, scores), tracks)
+        values = iter([0.55, 0.56, 0.44])
+        self.assertTrue(context.opening(audio, tracks, scores)[0].any())
         self.matcher.vector = lambda x: np.array([0.67, 0.15])
         for other in (1, 2):
             overlap = scores.copy()
