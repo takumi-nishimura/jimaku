@@ -52,6 +52,13 @@ struct PairTiming: Encodable {
     var peer = Track()
     var bleed: MicrophoneBleed.Counts?
     var isolation: IsolationTiming?
+    var turns: TurnCursor.Summary?
+}
+
+/// A zero inserted for an unavailable input is not observed silence.
+struct PairGaps {
+    var localUntil = 0
+    var peerUntil = 0
 }
 
 /// Read only when the previous packet has drained. The bounded input queues
@@ -62,6 +69,7 @@ struct PairAligner {
         var ended = false
         var previousStart: Double?
         var lastSample = Float(0)
+        var unobservedUntil = 0
         var needsPacket: Bool { !ended && pending.isEmpty }
 
         mutating func supply(_ packet: AudioPacket?, origin: Double, at position: Int,
@@ -81,6 +89,7 @@ struct PairAligner {
                 let first = previousStart == nil
                 // A one-frame device clock correction should not insert a click.
                 let repeatLast = !first && offset == 1
+                if !repeatLast { unobservedUntil = position + offset }
                 if first { timing.leadFrames += offset }
                 else if repeatLast { timing.repeatedFrames += offset }
                 else { timing.gapFrames += offset }
@@ -107,13 +116,17 @@ struct PairAligner {
         }
     }
 
-    private let origin: Double
+    let origin: Double
     private var a = Track()
     private var b = Track()
     private(set) var timing = PairTiming()
     var needsLocal: Bool { a.needsPacket }
     var needsPeer: Bool { b.needsPacket }
     var ended: Bool { a.ended && b.ended }
+    var gaps: PairGaps {
+        PairGaps(localUntil: a.ended ? timing.frames : a.unobservedUntil,
+                 peerUntil: b.ended ? timing.frames : b.unobservedUntil)
+    }
 
     private static func time(_ packet: AudioPacket) throws -> Double {
         guard let time = packet.startSeconds, time.isFinite, time >= 0,
@@ -157,6 +170,8 @@ final class PairedInput {
     private var lastPacket = ContinuousClock.now
     private var stalled = false
     private var stopped = false
+    private(set) var liveOrigin: Double?
+    private(set) var gaps = PairGaps()
 
     init(local: any AudioInput, peer: any AudioInput, live: Bool) {
         self.local = local
@@ -206,6 +221,7 @@ final class PairedInput {
             throw JimakuError("両方の音声入力からデータを受信できなかった．")
         }
         var aligner = try PairAligner(local: first, peer: second)
+        if live { liveOrigin = aligner.origin }
         var filter = suppressBleed ? MicrophoneBleed() : nil
         while !aligner.ended {
             try Task.checkCancellation()
@@ -215,6 +231,7 @@ final class PairedInput {
             lastPacket = .now
             let remaining = (limit ?? .max) - aligner.timing.frames
             if let raw = aligner.next(limit: min(remaining, 1_280)) {
+                gaps = aligner.gaps
                 if let isolation {
                     try await isolation.append(raw.local, deliver: deliver)
                 } else {
