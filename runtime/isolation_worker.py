@@ -102,7 +102,7 @@ def resolve(separate, signal, prefix, count, *, refine=None):
     # original split when both enrolled speakers have sustained evidence in
     # this window, excluding any speech carried over from earlier windows.
     if all(np.count_nonzero(level(blocks(track)) > 0.002) >= 25 for track in primary):
-        return primary, None
+        return finish(primary, [primary])
     # All estimates are projections of the same input timeline. A reply
     # attributed to a speaker by only one history cannot survive the median.
     estimates = [primary, view(LONG_CONTEXT - RATE), view(LONG_CONTEXT - RATE // 2)]

@@ -14,6 +14,76 @@ else:
 HOP = FRAME // 2
 
 
+def spectral_detail(audio):
+    """Compare local spectral peaks at 10 ms intervals, independently of gain."""
+    import numpy as np
+
+    width = 1024
+    frames = np.lib.stride_tricks.sliding_window_view(np.pad(audio, width // 2), width)[
+        ::HOP
+    ]
+    energy = np.mean(frames**2, axis=1)
+    kept = np.flatnonzero(energy > max(0.004**2, 0.005 * energy.max()))
+    if not len(kept):
+        return kept, np.empty((0, 64))
+    spectrum = np.abs(np.fft.rfft(frames[kept] * np.hanning(width)))[:, :-1]
+    bands = spectrum.reshape(len(kept), 64, 8).mean(axis=2)
+    log = np.log10(np.maximum(bands / bands.max(axis=1, keepdims=True), 0.001))
+    # Remove the broad envelope so an overall tilt is not a match.
+    padded = np.pad(log, ((0, 0), (3, 3)), mode="edge")
+    detail = log - np.lib.stride_tricks.sliding_window_view(padded, 7, axis=1).mean(-1)
+    return kept, detail / np.maximum(
+        np.linalg.norm(detail, axis=1, keepdims=True), 1e-12
+    )
+
+
+class VoiceProfile:
+    """Veto a brief attribution. A spectral match alone never accepts speech."""
+
+    def __init__(self, reference):
+        import numpy as np
+
+        times, self.bank = spectral_detail(reference)
+        self.minimum = float("inf")
+        if len(self.bank) < 16:
+            return
+        scores = self.bank @ self.bank.T
+        # Exclude near-duplicates in overlapping analysis frames. References
+        # with highly repeatable detail need a closer match from a reply.
+        scores[np.abs(times[:, None] - times) < 10] = -1
+        typical = np.percentile(scores.max(axis=1), 90)
+        self.minimum = max(0.7, (0.65 + typical) / 2)
+
+    def accepts(self, audio):
+        import numpy as np
+
+        _, frames = spectral_detail(audio)
+        if len(frames) < 8 or not np.isfinite(self.minimum):
+            return False
+        nearest = (frames @ self.bank.T).max(axis=1)
+        return np.percentile(nearest, 90) >= self.minimum
+
+    def withheld(self, track):
+        """Check a short turn or a short response attached after a pause."""
+        import numpy as np
+
+        active = np.flatnonzero(level(blocks(track)) > 0.002)
+        if not len(active):
+            return None
+        start = 0
+        if len(active) > 40:
+            pauses = np.flatnonzero(np.diff(active) > 4)
+            if not len(pauses):
+                return None
+            last = int(pauses[-1])
+            if last < 24 or not 8 <= len(active) - last - 1 <= 40:
+                return None
+            start = int(active[last + 1]) * FRAME
+        if not self.accepts(track[start:]):
+            return slice(start, None)
+        return None
+
+
 def reference(audio):
     """Bound reference work and drop long silences before building the prefix."""
     import numpy as np
@@ -163,6 +233,7 @@ class SpeakerContext:
         self.contexts = (prefix(a, b), prefix(b, a))
         self.predict = predict
         self.matcher = matcher
+        self.profiles = (VoiceProfile(a), VoiceProfile(b))
 
     def observe(self, audio):
         import numpy as np
@@ -273,20 +344,27 @@ class SpeakerContext:
         return result
 
     def refine(self, audio, tracks, views, tails=(), retry=None):
-        """Keep the existing estimate when either reference order is ambiguous."""
+        """Require a separate spectral check even for previously assigned replies."""
         import numpy as np
 
         if np.count_nonzero(level(blocks(audio)) > 0.002) < 8:
             return tracks
-        if all(part.any() for part in tracks):
-            return tracks
-        evidence = self.observe(audio)
-        if evidence is None:
-            return tracks
-        adjusted = reconcile(tracks, views, evidence, audio=audio, tails=tails)
-        if retry is not None:
-            adjusted = self.overlap(adjusted, evidence, retry)
-        return self.reply(audio, adjusted, evidence)
+        adjusted = tracks
+        if not all(part.any() for part in tracks):
+            evidence = self.observe(audio)
+            if evidence is not None:
+                adjusted = reconcile(tracks, views, evidence, audio=audio, tails=tails)
+                if retry is not None:
+                    adjusted = self.overlap(adjusted, evidence, retry)
+                adjusted = self.reply(audio, adjusted, evidence)
+        # A veto must not make the same samples available for re-attribution.
+        for side, profile in enumerate(self.profiles):
+            cut = profile.withheld(adjusted[side])
+            if cut is not None:
+                if adjusted is tracks:
+                    adjusted = tracks.copy()
+                adjusted[side, cut] = 0
+        return adjusted
 
 
 def load_context(models: Path, matcher, references):

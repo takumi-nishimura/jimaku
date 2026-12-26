@@ -317,6 +317,30 @@ class StreamingTests(unittest.TestCase):
         self.assertEqual(disagreement, [0, 0])
         np.testing.assert_array_equal(tracks[1], signal[prefix : prefix + count])
 
+    def test_both_sustained_projections_still_allow_a_veto_without_history_retries(
+        self,
+    ):
+        np = self.np
+        signal = np.full(iso.LONG_CONTEXT + iso.LONG_WINDOW, 0.1, np.float32)
+        calls = []
+
+        def split(x, *, tails=None):
+            calls.append(len(x))
+            return np.stack([x, x]), []
+
+        def veto(current, tracks, views, tails, retry):
+            self.assertEqual(len(views), 1)
+            self.assertIsNone(retry)
+            return np.stack([tracks[0], tracks[1] * 0])
+
+        tracks, disputed = iso.resolve(
+            split, signal, iso.LONG_CONTEXT, iso.LONG_WINDOW, refine=veto
+        )
+        self.assertIsNone(disputed)
+        self.assertEqual(calls, [len(signal)])
+        self.assertTrue(tracks[0].any())
+        self.assertFalse(tracks[1].any())
+
     def test_malformed_refinement_does_not_emit_audio(self):
         np = self.np
         for invalid in (np.zeros((2, 31)), np.full((2, 32), np.inf)):

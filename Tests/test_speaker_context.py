@@ -119,6 +119,42 @@ class ContextTests(unittest.TestCase):
             context.reply(self.audio, separated, scores), separated
         )
 
+    def test_spectral_check_ignores_gain_and_rejects_unrelated_or_silent_input(self):
+        np = self.np
+        t = np.arange(2 * RATE) / RATE
+        x = 0.15 * np.sin(2 * np.pi * 250 * t)
+        y = 0.15 * np.sin(2 * np.pi * 3200 * t)
+        profile = sc.VoiceProfile(x)
+        self.assertTrue(profile.accepts(x[: RATE // 4] * 0.25))
+        self.assertFalse(profile.accepts(y[: RATE // 4]))
+        self.assertFalse(profile.accepts(x[: sc.HOP]))
+        self.assertFalse(profile.accepts(x * 0))
+        self.assertFalse(sc.VoiceProfile(x * 0).accepts(x))
+        self.assertIsNone(profile.withheld(x))
+        self.assertIsNone(profile.withheld(x * 0))
+
+    def test_short_rejection_cannot_change_sides_or_erase_a_verified_leading_turn(self):
+        np = self.np
+        t = np.arange(2 * RATE) / RATE
+        first = 0.15 * np.sin(2 * np.pi * 250 * t)
+        other = 0.15 * np.sin(2 * np.pi * 3200 * t)
+        context = self.context([], [])
+        context.profiles = tuple(sc.VoiceProfile(x) for x in (first, other))
+        burst = other[: 20 * FRAME]
+        # A rejected portion must not be fed back to residual matching.
+        x = np.concatenate([first[:RATE], np.zeros(4 * FRAME), burst])
+        tracks = np.stack([x, np.pad(burst, (0, len(x) - len(burst)))])
+        before = tracks.copy()
+        y = context.refine(x, tracks, [tracks])
+        np.testing.assert_array_equal(tracks, before)
+        np.testing.assert_array_equal(y[0, :RATE], first[:RATE])
+        np.testing.assert_array_equal(y[1], tracks[1])
+        self.assertFalse(y[:, -len(burst) :].any())
+        both = np.stack([burst, burst])
+        y = context.refine(burst, both, [both])
+        self.assertFalse(y[0].any())
+        np.testing.assert_array_equal(y[1], burst)
+
     def test_duration_limits_prevent_matching_fragments_and_bound_reference_work(self):
         np = self.np
         context = self.context([], [])
