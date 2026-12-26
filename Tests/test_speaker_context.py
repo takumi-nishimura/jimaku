@@ -114,11 +114,55 @@ class ContextTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             sc.ReplyProfile(self.references[0][: 19 * FRAME], self.matcher.vector)
 
+    def test_a_few_close_excerpts_cannot_override_the_other_speakers_median(self):
+        np = self.np
+        context = self.context([], [])
+        target, other = context.replies
+        # Four strong excerpts support the top quintile but not the median.
+        target.minimum = 0.4
+        target.bank = np.zeros((12, 2))
+        target.bank[:, 0] = 0.35
+        target.bank[:4, 0] = 0.9
+        other.bank = np.zeros_like(target.bank)
+        other.bank[:, 0] = 0.5
+        embedding = np.array([1.0, 0.0])
+        with patch.object(target, "embed", return_value=embedding) as encode:
+            self.assertTrue(target.accepts(self.audio))
+            self.assertFalse(target.accepts(self.audio, other=other))
+            other.bank[:, 0] = 0.35
+            self.assertFalse(target.accepts(self.audio, other=other))
+            other.bank[:, 0] = 0.3
+            self.assertTrue(target.accepts(self.audio, other=other))
+            self.assertEqual(encode.call_count, 4)
+            target.minimum = 0.95
+            self.assertFalse(target.accepts(self.audio, other=other))
+
+    def test_competing_excerpts_require_half_a_second_of_new_speech(self):
+        np = self.np
+        for frames in (24, 25, 35, 36):
+            with self.subTest(frames=frames):
+                self.audio = np.full(45 * FRAME, 0.1, np.float32)
+                self.audio[frames * FRAME :] = 0
+                initial = np.zeros((2, len(self.audio)), np.float32)
+                proposed = np.stack([self.audio, initial[1]])
+                context = self.context([(4, 3), (1, 6)], [4, 6])
+                context.replies[1].bank[:] = [1.0, 0.0]
+                with (
+                    patch.object(context, "reply", return_value=proposed.copy()),
+                    patch.object(context.profiles[0], "withheld", return_value=None),
+                ):
+                    y = context.refine(self.audio, initial, [initial])
+                np.testing.assert_array_equal(
+                    y, initial if 25 <= frames <= 35 else proposed
+                )
+                self.assertFalse(initial.any())
+
     def test_excerpt_veto_only_applies_to_a_new_reply_and_cannot_switch_sides(self):
         np = self.np
         recovered = self.context([(4, 3), (1, 6)], [4, 6])
 
-        def reject(x):
+        def reject(x, *, other=None):
+            self.assertIsNone(other)
             np.testing.assert_array_equal(x, self.audio)
             return False
 

@@ -200,12 +200,18 @@ class ReplyProfile:
         segment = segment * min(0.1 / np.sqrt(np.mean(segment**2)), 1.0)
         return self.vector(np.pad(segment, RATE // 10))
 
-    def accepts(self, audio):
+    def accepts(self, audio, *, other=None):
         import numpy as np
 
         if not audio.any():
             return False
-        return float(np.percentile(self.bank @ self.embed(audio), 80)) > self.minimum
+        vector = self.embed(audio)
+        scores = self.bank @ vector
+        if not np.percentile(scores, 80) > self.minimum:
+            return False
+        # A few close excerpts cannot outweigh a typical match to the
+        # other participant. Reuse the embedding for this comparison.
+        return other is None or bool(np.median(scores) > np.median(other.bank @ vector))
 
 
 def reference(audio):
@@ -747,15 +753,15 @@ class SpeakerContext:
                 if adjusted is tracks:
                     adjusted = tracks.copy()
                 adjusted[side, cut] = 0
-            elif (
-                not tracks[side].any()
-                and track.any()
-                and np.count_nonzero(level(blocks(track)) > 0.002) <= 35
-                and not self.replies[side].accepts(track)
-            ):
-                # The original side was silent, so this is already a copy.
-                # Do not retry the rejected audio as someone else's turn.
-                adjusted[side] = 0
+            elif not tracks[side].any() and track.any():
+                count = np.count_nonzero(level(blocks(track)) > 0.002)
+                if count > 35:
+                    continue
+                # Compare both banks only with the 500 ms of active speech
+                # required for a regular match. Never switch sides on a veto.
+                other = self.replies[1 - side] if count >= 25 else None
+                if not self.replies[side].accepts(track, other=other):
+                    adjusted[side] = 0
         return adjusted
 
 
