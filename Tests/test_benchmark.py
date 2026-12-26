@@ -15,13 +15,34 @@ from benchmarks.duplex import turn_summary
 from benchmarks.focus import score as focus_score
 from benchmarks.isolation import overlap_gains
 from benchmarks.isolation_asr import HAAS, NANO, responses, scores
-from benchmarks.replies import measure, trial
+from benchmarks.replies import SETS, measure, study, trial
 
 
 @unittest.skipUnless(
     importlib.util.find_spec("numpy"), "NumPy is part of the MLX runtime"
 )
 class ReplyMeasurements(unittest.TestCase):
+    def test_independent_enrollments_pair_known_and_unknown_at_every_offset(self):
+        import numpy as np
+
+        names, phrases = set(), set()
+        for pair, gaps in SETS.values():
+            for name, reference, sentence, words, outsiders in pair:
+                self.assertNotIn(name, names)
+                names.add(name)
+                for phrase in (reference, sentence, *words):
+                    self.assertNotIn(phrase, phrases)
+                    phrases.add(phrase)
+                self.assertTrue({v[0] for v in pair}.isdisjoint(outsiders))
+            fake = np.linspace(-0.1, 0.1, 9600, dtype=np.float32)
+            with patch("benchmarks.replies.clip", return_value=fake):
+                rows = list(study(lambda x: np.zeros((2, len(x))), pair, gaps))
+            self.assertEqual(len(rows), 104)
+            known = [(r["word"], r["gap"]) for r in rows if r["enrolled"]]
+            others = {(r["word"], r["gap"]) for r in rows if not r["enrolled"]}
+            self.assertEqual(len(known), 40)
+            self.assertEqual(set(known), others)
+
     def test_interference_inside_the_overlap_is_independent_of_a_silent_tail(self):
         import numpy as np
 

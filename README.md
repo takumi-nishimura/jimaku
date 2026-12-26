@@ -452,7 +452,7 @@ uv run --no-project --python "$python" python benchmarks/replies.py --check-asr
 uv run --no-project --python "$python" python benchmarks/replies.py --check-asr --speaker-context
 ```
 
-両方に `--alternate` を付けると声，参照文，返事，重なりの長さを変える．各組は登録者の返事40件と未登録者64件．`gap` が負のときは先行文と重なり，`null` は返事のみ．`match` と `primaryMatch` は分離後の返事と先行文，`cleanMatch` と `cleanPrimaryMatch` は同じ時間位置の単独音声でのNanoの原文一致を示す．`replyGain` と `otherGain` は返事の成分がそれぞれ返事側と先行文側に，`primaryGain` は先行文の成分が先行文側にどの程度残ったかを試行全体で測った係数．`absentAudio` は不在の登録者側への出力の有無を示す．
+両方に `--alternate` または `--validation` を付けると声，参照文，返事，重なりの長さを変える．登録者と発話文は3組で異なり，未登録者には別の組の登録者も含める．各組は登録者の返事40件と未登録者64件．`gap` が負のときは先行文と重なり，`null` は返事のみ．`match` と `primaryMatch` は分離後の返事と先行文，`cleanMatch` と `cleanPrimaryMatch` は同じ時間位置の単独音声でのNanoの原文一致を示す．`replyGain` と `otherGain` は返事の成分がそれぞれ返事側と先行文側に，`primaryGain` は先行文の成分が先行文側にどの程度残ったかを試行全体で測った係数．`absentAudio` は不在の登録者側への出力の有無を示す．
 
 ### ビルドとテスト
 

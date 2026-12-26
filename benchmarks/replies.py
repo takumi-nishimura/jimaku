@@ -51,11 +51,32 @@ ALTERNATE = (
         ("Grandma", "Grandpa", "Sandy", "Samantha"),
     ),
 )
+VALIDATION = (
+    (
+        "Shelley",
+        "別の録音を使って会話の中の話者を確認しています",
+        "来週の水曜日に会議室を予約してください",
+        ("わかった", "ううん", "はいはい", "お願い"),
+        ("Sandy", "Flo", "Rocko", "Kyoko"),
+    ),
+    (
+        "Moira",
+        "These two short recordings will help identify the participants.",
+        "Could you check the time of the next train",
+        ("All right.", "Sorry.", "Go ahead.", "Really?"),
+        ("Karen", "Tessa", "Samantha", "Daniel"),
+    ),
+)
+SETS = {
+    "base": (BASE, (-0.16, -0.04, 0.16, 0.5)),
+    "alternate": (ALTERNATE, (-0.23, -0.07, 0.09, 0.58)),
+    "validation": (VALIDATION, (-0.28, -0.11, 0.21, 0.63)),
+}
 
 
 @cache
 def clip(side, name, text):
-    if name not in ("Kyoko", "Samantha", "Daniel", "Karen"):
+    if name not in ("Kyoko", "Samantha", "Daniel", "Karen", "Moira", "Tessa"):
         name += (" (日本語（日本）)", " (英語（アメリカ）)")[side]
     return samples(render(name, text).tobytes())
 
@@ -156,7 +177,10 @@ def study(run, pair, gaps, sdk=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--alternate", action="store_true")
+    group = parser.add_mutually_exclusive_group()
+    for name in ("alternate", "validation"):
+        group.add_argument(f"--{name}", dest="pair", action="store_const", const=name)
+    parser.set_defaults(pair="base")
     parser.add_argument("--speaker-context", action="store_true")
     parser.add_argument("--check-asr", action="store_true")
     args = parser.parse_args()
@@ -166,8 +190,7 @@ def main():
             "JIMAKU_STATE", Path.home() / "Library/Application Support/jimaku"
         )
     )
-    pair = ALTERNATE if args.alternate else BASE
-    gaps = (-0.23, -0.07, 0.09, 0.58) if args.alternate else (-0.16, -0.04, 0.16, 0.5)
+    pair, gaps = SETS[args.pair]
     refs = [clip(i, voice, text) for i, (voice, text, *_) in enumerate(pair)]
     model = Separator(state.resolve() / "models", refs)
     refine = (
@@ -177,6 +200,7 @@ def main():
     )
     sdk = state / "speech/0.20.1" if args.check_asr else None
     for row in study(lambda x: streaming(model, x, refine=refine), pair, gaps, sdk):
+        row["set"] = args.pair
         print(json.dumps(row, ensure_ascii=False, allow_nan=False), flush=True)
 
 
