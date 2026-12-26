@@ -6,14 +6,36 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from runtime import setup_speakers
 from runtime import speaker_context as sc
 from runtime.separate import FRAME, RATE
 
 
 class ContextAssets(unittest.TestCase):
+    def test_readiness_checks_all_pins_without_repairing_the_installation(self):
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch)
+            body = b"a" * (1024 * 1024 + 1)
+            expected = hashlib.sha256(body).hexdigest()
+            pins = {"model": expected, "metadata": expected}
+            with patch.object(setup_speakers, "FILES", pins):
+                (path / "model").write_bytes(body)
+                with self.assertRaises(FileNotFoundError):
+                    setup_speakers.verify(path)
+                self.assertFalse((path / "metadata").exists())
+                (path / "metadata").write_bytes(body)
+                setup_speakers.verify(path)
+                (path / "metadata").write_bytes(body[:-1])
+                with self.assertRaises(ValueError):
+                    setup_speakers.verify(path)
+                self.assertEqual((path / "metadata").read_bytes(), body[:-1])
+
     def test_missing_or_modified_assets_fail_before_model_load(self):
         with tempfile.TemporaryDirectory() as scratch:
             models = Path(scratch)

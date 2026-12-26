@@ -19,8 +19,19 @@ FILES = {
 
 
 def sha256(path: Path) -> str:
+    # The launcher also verifies files with the system Python.
+    digest = hashlib.sha256()
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        while block := stream.read(1024 * 1024):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def verify(directory: Path) -> None:
+    """Check the local snapshot without downloading or modifying any files."""
+    for name, expected in FILES.items():
+        if sha256(directory / name) != expected:
+            raise ValueError("Invalid local diarization model")
 
 
 def main(directory: Path) -> None:

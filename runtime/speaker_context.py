@@ -6,10 +6,10 @@ from pathlib import Path
 
 if __package__:
     from .separate import FRAME, RATE, blocks, decide, level, project, regions
-    from .setup_speakers import FILES, sha256
+    from .setup_speakers import verify
 else:
     from separate import FRAME, RATE, blocks, decide, level, project, regions
-    from setup_speakers import FILES, sha256
+    from setup_speakers import verify
 
 HOP = FRAME // 2
 WIDTH = 1024
@@ -566,9 +566,7 @@ class SpeakerContext:
 
 def load_context(models: Path, matcher, references):
     directory = (models / "diarization").resolve()
-    for name, expected in FILES.items():
-        if sha256(directory / name) != expected:
-            raise ValueError("Invalid local diarization model")
+    verify(directory)
 
     import mlx.core as mx
     import numpy as np

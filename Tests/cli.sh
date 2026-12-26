@@ -141,6 +141,8 @@ if report["cohere_nano_ready"] or report["models"]["cohere_nano"]:
     raise SystemExit(f"Expected the missing Nano snapshot to be reported, got {report}")
 if report["separation_ready"] or set(report["separation"]) != {"ecapa-voxceleb", "fast-dialogue-sidon"}:
     raise SystemExit("Separation must remain optional and report both missing models")
+if report["speaker_context_ready"]:
+    raise SystemExit("Speaker context cannot be ready without the separation runtime")
 if report["cohere_nano"]["revision"] != "a672c2ff33b580749bd81473b4526a1a0b021e9f":
     raise SystemExit(f"Expected the pinned Nano revision, got {report}")
 ' "$@"

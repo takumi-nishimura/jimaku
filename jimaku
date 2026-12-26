@@ -525,7 +525,7 @@ case "${1:-}" in
         if [ -r "$separation_model" ]; then
             separation_status=$(python3 -B "$separation_model" "$JIMAKU_STATE" status)
         fi
-        python3 - "$JIMAKU_STATE" "$app_bin" "$(missing_plamo_files "$JIMAKU_STATE")" \
+        python3 -B - "$JIMAKU_STATE" "$app_bin" "$(missing_plamo_files "$JIMAKU_STATE")" \
             "$(cohere_status "$JIMAKU_STATE")" "$cohere_worker" "$speech_status" "$voice_status" "$separation_status" <<'PY'
 import json
 import os
@@ -590,6 +590,22 @@ report = {
     "python_ready": python_ready,
     "receipt": str(state / "receipt.json"),
 }
+
+def speaker_context_ready():
+    # Shared input uses the separation runtime, not the standalone speaker worker.
+    resources = app_bin.parent.parent / "Resources"
+    helpers = ("isolation_worker.py", "speaker_context.py", "setup_speakers.py")
+    if not report["separation_ready"] or not all((resources / f).is_file() for f in helpers):
+        return False
+    sys.path.insert(0, str(resources))
+    try:
+        from setup_speakers import verify
+        verify(models / "diarization")
+    except (ImportError, OSError, SyntaxError, ValueError):
+        return False
+    return True
+
+report["speaker_context_ready"] = speaker_context_ready()
 print(json.dumps(report, ensure_ascii=False, indent=2))
 sys.exit(0 if report["ready"] else 1)
 PY

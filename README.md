@@ -205,10 +205,12 @@ jimaku --translate-final-only       # Translate only finalized captions to reduc
 ```sh
 ./jimaku setup-separation
 ./jimaku setup-speakers
+./jimaku doctor
 ./jimaku duplex --shared-file mix.wav --local-reference me.wav --peer-reference other.wav \
     --speaker-context --json
 ```
 
+- `doctor` の `speaker_context_ready` で，分離用の実行環境，追加判定のスクリプト，照合済みの話者モデルが揃っているか確認できる．この項目はマイクや参照音声を使わずに検査する．
 - `--speaker-context` は単一入力の `duplex` 専用で，既定は無効．利用許可のある参照2本をメモリ上で一部重ね，順番を入れ替えて Nemotron 3 Diarization で2回判定する．どちらの回も単独で話している部分を使って出力と登録者を対応付ける．区別できなければ発話の追加を見送る．参照音声は字幕用の音声に加えず，外部に送信しない．
 - 通常の分離で割り当て済みでも，周波数ごとの強弱が参照音声と大きく異なる出力を保留する．長い発話の後に80ミリ秒以上の休止を挟んだ短い語尾も個別に確認する．この照合だけで話者を決定したり，保留した音をもう一人に渡したりしない．
 - 声の周期を十分に測れた場合は，周波数ごとの強弱の一致度が低く，声の高さの中央値も参照から外れる発話を保留する．音質が似ていても，参照に抑揚があれば高音域（発話内の90パーセンタイル）と中央値が同じ方向にずれるかを調べる．高音域の許容幅は測れた区間が短いほど広くする．声の高さだけで本人と判断することはない．
