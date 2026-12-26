@@ -116,6 +116,51 @@ def measure(tracks, side, known, main, reply, exclusive):
     )
 
 
+def openings(run, pair, gaps, sdk=None):
+    """Swap the opening voice, keeping the reply and its timing unchanged."""
+    for side, (voice, _, sentence, _, outsiders) in enumerate(pair):
+        language = ("ja", "en")[side]
+        partner, _, _, words, _ = pair[1 - side]
+        reply = clip(1 - side, partner, words[0])
+        rows, windows = [], []
+        for name in (voice, *outsiders):
+            known = name == voice
+            first = clip(side, name, sentence)
+            for gap in (None, gaps[0], gaps[2]):
+                if gap is None:
+                    audio, second, start, exclusive = trial(None, first, None)
+                else:
+                    audio, start, second, _ = trial(first, reply, gap)
+                    end = RATE // 2 + len(first) + min(0, round(gap * RATE))
+                    exclusive = slice(RATE // 2, end)
+                tracks = run(audio)
+                fit = measure(tracks, side, known, second, start, exclusive)
+                rows.append(
+                    dict(
+                        language=language,
+                        sentence=sentence,
+                        voice=name,
+                        enrolled=known,
+                        gap=gap,
+                        openerGain=fit["replyGain"],
+                        openerOtherGain=fit["otherGain"],
+                        replyGain=fit["primaryGain"],
+                        residualRatio=fit["residualRatio"],
+                        absentAudio=fit["absentAudio"],
+                    )
+                )
+                if sdk is not None and known:
+                    windows.extend([start, tracks[side]])
+        if sdk is not None:
+            expected = units(sentence, language)
+            results = iter(recognize(sdk, NANO, language, windows))
+            for row in rows:
+                if row["enrolled"]:
+                    row["cleanMatch"] = units(next(results), language) == expected
+                    row["match"] = units(next(results), language) == expected
+        yield from rows
+
+
 def study(run, pair, gaps, sdk=None):
     for side, (name, _, _, words, strangers) in enumerate(pair):
         language = ("ja", "en")[side]
@@ -181,6 +226,7 @@ def main():
     for name in ("alternate", "validation"):
         group.add_argument(f"--{name}", dest="pair", action="store_const", const=name)
     parser.set_defaults(pair="base")
+    parser.add_argument("--openings", action="store_true")
     parser.add_argument("--speaker-context", action="store_true")
     parser.add_argument("--check-asr", action="store_true")
     args = parser.parse_args()
@@ -199,7 +245,8 @@ def main():
         else None
     )
     sdk = state / "speech/0.20.1" if args.check_asr else None
-    for row in study(lambda x: streaming(model, x, refine=refine), pair, gaps, sdk):
+    evaluate = openings if args.openings else study
+    for row in evaluate(lambda x: streaming(model, x, refine=refine), pair, gaps, sdk):
         row["set"] = args.pair
         print(json.dumps(row, ensure_ascii=False, allow_nan=False), flush=True)
 

@@ -15,13 +15,35 @@ from benchmarks.duplex import turn_summary
 from benchmarks.focus import score as focus_score
 from benchmarks.isolation import overlap_gains
 from benchmarks.isolation_asr import HAAS, NANO, responses, scores
-from benchmarks.replies import SETS, measure, study, trial
+from benchmarks.replies import SETS, measure, openings, study, trial
 
 
 @unittest.skipUnless(
     importlib.util.find_spec("numpy"), "NumPy is part of the MLX runtime"
 )
 class ReplyMeasurements(unittest.TestCase):
+    def test_unregistered_opener_cannot_hide_under_a_correct_reply(self):
+        import numpy as np
+
+        def fake_clip(side, name, text):
+            return np.full(16000, 0.1 if side else -0.1)
+
+        pair, gaps = SETS["alternate"]
+        with patch("benchmarks.replies.clip", side_effect=fake_clip):
+            rows = list(openings(lambda x: np.stack([x, x * 0]), pair, gaps))
+        self.assertEqual(len(rows), 30)
+        self.assertEqual(sum(row["enrolled"] for row in rows), 6)
+        for row in rows:
+            self.assertAlmostEqual(
+                row["openerGain"] + row["openerOtherGain"], 1, places=5
+            )
+            if row["enrolled"]:
+                self.assertIsNone(row["residualRatio"])
+            else:
+                self.assertAlmostEqual(row["residualRatio"], 1, places=5)
+                if row["language"] == "ja" or row["gap"] is None:
+                    self.assertTrue(row["absentAudio"])
+
     def test_independent_enrollments_pair_known_and_unknown_at_every_offset(self):
         import numpy as np
 
