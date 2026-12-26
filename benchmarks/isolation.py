@@ -87,23 +87,26 @@ def overlap_gains(primary, other, gap, output):
     )
 
 
-def streaming(model, x, *, checks=None, refine=None, baseline=None):
-    def compare(current, tracks, views, tails, retry):
+def streaming(model, x, *, checks=None, refine=None, baseline=None, three_way=None):
+    def process(current, tracks, views, tails, retry, *, overlaps):
         # The cursor still points at this utterance, including preceding
         # silence. Snapshot before refinement, with identical quantization.
-        assert baseline is not None and refine is not None
-        start = processor.start
-        end = start + len(current)
-        baseline[:, start:end] = samples(pcm16(tracks).tobytes()).reshape(tracks.shape)
+        assert refine is not None
+        if baseline is not None:
+            start = processor.start
+            end = start + len(current)
+            baseline[:, start:end] = samples(pcm16(tracks).tobytes()).reshape(
+                tracks.shape
+            )
+        if three_way is not None:
+            return refine(current, tracks, views, tails, retry, overlaps=overlaps)
         return refine(current, tracks, views, tails, retry)
 
     if baseline is not None:
         if refine is None or baseline.shape != (2, len(x)):
             raise ValueError("baseline requires a refinement and two aligned tracks")
         baseline.fill(0)
-    processor = Utterances(
-        model.run, refine=compare if baseline is not None else refine
-    )
+    processor = Utterances(model.run, refine=process if refine is not None else None)
     raw = pcm16(x).tobytes()
     out = bytearray()
 
@@ -111,6 +114,8 @@ def streaming(model, x, *, checks=None, refine=None, baseline=None):
         out.extend(base64.b64decode(event["pcm"]))
         if checks is not None:
             checks.extend(event["checks"])
+        if three_way is not None:
+            three_way.extend(event.get("threeWayOverlap", []))
 
     try:
         for start in range(0, len(raw), 2 * PACKET):
@@ -191,7 +196,8 @@ def intrusion(run, source, cues, kind, sdk=None, *, paired=False):
             for gap in gaps:
                 audio, exclusive = interrupts(primary, other, gap)
                 baseline = np.empty((2, len(audio)), np.float32) if paired else None
-                out, checks = run(audio, baseline=baseline) if paired else run(audio)
+                overlaps = []
+                out, checks = run(audio, baseline=baseline, three_way=overlaps)
                 reference = np.linalg.norm(audio[exclusive])
 
                 def measure(tracks):
@@ -204,7 +210,12 @@ def intrusion(run, source, cues, kind, sdk=None, *, paired=False):
                     return row
 
                 record = measure(out)
-                record.update(speaker=key, other=voice.split()[0], gap=gap)
+                record.update(
+                    speaker=key,
+                    other=voice.split()[0],
+                    gap=gap,
+                    threeWayOverlap=overlaps,
+                )
                 if checks is not None:
                     record["isolationChecks"] = checks
                 if baseline is not None:
@@ -302,9 +313,15 @@ def simultaneous(run, source, cues, sdk=None, *, paired=False):
     for tracks, exclusive, shift, gain in simultaneous_inputs(source, pair):
         audio = tracks.sum(axis=0)
         baseline = np.empty_like(tracks[:2]) if paired else None
-        out, checks = run(audio, baseline=baseline) if paired else run(audio)
+        overlaps = []
+        out, checks = run(audio, baseline=baseline, three_way=overlaps)
         row = simultaneous_metrics(tracks, out, exclusive)
-        row.update(shift=shift, outsideAmplitude=gain, isolationChecks=checks)
+        row.update(
+            shift=shift,
+            outsideAmplitude=gain,
+            isolationChecks=checks,
+            threeWayOverlap=overlaps,
+        )
         rows.append(row)
         destinations.append(row)
         windows.append(out)
@@ -359,11 +376,16 @@ def main() -> None:
         else None
     )
 
-    def run(x, *, baseline=None):
+    def run(x, *, baseline=None, three_way=None):
         if args.stream:
             checks = []
             return streaming(
-                model, x, checks=checks, refine=refine, baseline=baseline
+                model,
+                x,
+                checks=checks,
+                refine=refine,
+                baseline=baseline,
+                three_way=three_way,
             ), checks
         return model.run(x)[0], None
 

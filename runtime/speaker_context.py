@@ -232,6 +232,23 @@ def activity(predict, context, audio):
     return np.column_stack((current[:, slots], unknown))
 
 
+def three_way_overlap(evidence, length):
+    """Locate sustained agreement that both participants and another voice overlap."""
+    import numpy as np
+
+    if evidence is None:
+        return []
+    together = evidence.min(axis=(0, 2)) > 0.65
+    edges = np.flatnonzero(np.diff(np.r_[False, together, False]))
+    result = []
+    for start, stop in edges.reshape(-1, 2):
+        first = int(start) * HOP
+        last = min(int(stop) * HOP, length)
+        if last - first >= 8 * FRAME:
+            result.append((first, last))
+    return result
+
+
 def weak_ending(audio, side, track, views, tails, certain, result):
     """Restore a quiet ending only where two projections support it."""
     import numpy as np
@@ -584,7 +601,7 @@ class SpeakerContext:
             return result
         return tracks
 
-    def refine(self, audio, tracks, views, tails=(), retry=None):
+    def refine(self, audio, tracks, views, tails=(), retry=None, *, overlaps=None):
         """Require a separate spectral check even for previously assigned replies."""
         import numpy as np
 
@@ -595,6 +612,9 @@ class SpeakerContext:
         def observe():
             return self.observe(audio)
 
+        # Report even if both tracks are assigned, or both remain silent.
+        if overlaps is not None:
+            overlaps.extend(three_way_overlap(observe(), len(audio)))
         adjusted = tracks
         if not all(part.any() for part in tracks):
             evidence = observe()

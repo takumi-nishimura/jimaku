@@ -144,6 +144,7 @@ class Utterances:
         held = []
         checks = []
         adjustments = []
+        three_way = []
         windows = forced = 0
 
         def commit(count, speech, *, ended=False):
@@ -158,7 +159,18 @@ class Utterances:
                 def refine(current, tracks, views, tails, retry):
                     if self.refine is None:
                         return tracks
-                    updated = self.refine(current, tracks, views, tails, retry)
+                    overlaps = []
+                    updated = self.refine(
+                        current, tracks, views, tails, retry, overlaps=overlaps
+                    )
+                    previous = 0
+                    for first, stop in overlaps:
+                        if not previous <= first < stop <= count:
+                            raise ValueError("bad overlap interval")
+                        three_way.append(
+                            dict(start=self.start + first, end=self.start + stop)
+                        )
+                        previous = stop
                     if (
                         updated.shape != tracks.shape
                         or not np.isfinite(updated).all()
@@ -233,7 +245,11 @@ class Utterances:
             checks=checks,
             windows=windows,
             forced=forced,
-            **({"adjustments": adjustments} if self.refine is not None else {}),
+            **(
+                {"adjustments": adjustments, "threeWayOverlap": three_way}
+                if self.refine is not None
+                else {}
+            ),
         )
 
 
@@ -279,7 +295,7 @@ def serve(stream, emit, initialize=load):
     processor = initialize(config)
     if enabled != (processor.refine is not None):
         raise ValueError("speaker context unavailable")
-    emit(dict(type="ready", version=3 if enabled else 2, rate=RATE))
+    emit(dict(type="ready", version=4 if enabled else 2, rate=RATE))
     seq = 0
     while True:
         message = read()

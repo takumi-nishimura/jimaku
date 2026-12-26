@@ -258,8 +258,9 @@ class StreamingTests(unittest.TestCase):
         audio = b"\x00\x40" * 729
         observed = []
 
-        def refine(current, tracks, views, tails, retry):
+        def refine(current, tracks, views, tails, retry, *, overlaps):
             observed.append(current.tobytes())
+            self.assertEqual(overlaps, [])
             self.assertEqual(len(views), 1)
             self.assertEqual(tails, [])
             self.assertIsNone(retry)
@@ -280,14 +281,34 @@ class StreamingTests(unittest.TestCase):
         out = []
         iso.serve(messages, out.append, lambda _: worker)
         self.assertEqual(observed, [iso.samples(audio).tobytes()])
-        self.assertEqual(out[0], dict(type="ready", version=3, rate=16000))
+        self.assertEqual(out[0], dict(type="ready", version=4, rate=16000))
         self.assertEqual(out[1]["adjustments"], [])
+        self.assertEqual(out[1]["threeWayOverlap"], [])
         self.assertEqual(
             out[-1]["adjustments"],
             [dict(start=iso.FRAME, end=iso.FRAME + 729, local=0, peer=712)],
         )
         self.assertFalse(out[-1]["checks"])
         self.assertFalse(out[-1]["held"])
+
+    def test_three_way_ranges_keep_absolute_time_when_neither_channel_is_recovered(
+        self,
+    ):
+        np = self.np
+
+        def refine(audio, tracks, views, tails, retry, *, overlaps):
+            overlaps.append((160, len(audio)))
+            return tracks
+
+        worker = iso.Utterances(lambda x: (np.zeros((2, len(x))), []), refine=refine)
+        worker.push(bytes(2 * iso.FRAME))
+        for _ in range(3):
+            worker.push(b"\x00\x40" * 1200)
+        result = worker.push(b"", final=True)
+        self.assertEqual(result["threeWayOverlap"], [dict(start=480, end=3920)])
+        self.assertEqual(result["held"], [[320, 3920]])
+        self.assertEqual(result["adjustments"], [])
+        self.assertEqual(base64.b64decode(result["pcm"]), bytes(4 * 3600))
 
     def test_retry_pads_the_end_and_preserves_the_original_window_coordinates(self):
         np = self.np
@@ -349,7 +370,8 @@ class StreamingTests(unittest.TestCase):
         np = self.np
         for invalid in (np.zeros((2, 31)), np.full((2, 32), np.inf)):
             worker = iso.Utterances(
-                lambda x: (np.zeros((2, len(x))), []), refine=lambda *args: invalid
+                lambda x: (np.zeros((2, len(x))), []),
+                refine=lambda *args, **kw: invalid,
             )
             with self.assertRaises(ValueError):
                 worker.push(b"\x00\x40" * 32, final=True)

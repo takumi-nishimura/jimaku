@@ -74,8 +74,10 @@ class ReplyMeasurements(unittest.TestCase):
         ]
         inputs = []
 
-        def run(audio, *, baseline):
+        def run(audio, *, baseline, three_way):
             inputs.append(audio)
+            if len(inputs) > 1:
+                three_way.append(dict(start=6400, end=13440))
             baseline[:] = (audio, np.zeros_like(audio))
             return np.zeros_like(baseline), []
 
@@ -86,6 +88,8 @@ class ReplyMeasurements(unittest.TestCase):
             rows = simultaneous(run, signals, cues, "dummy", paired=True)
         self.assertEqual(len(rows), 11)
         self.assertEqual(len({len(x) for x in inputs}), 1)
+        self.assertEqual(rows[0]["threeWayOverlap"], [])
+        self.assertEqual(rows[1]["threeWayOverlap"], [dict(start=6400, end=13440)])
         self.assertIsNone(rows[0]["residualRatio"])
         self.assertNotIn("unknown", rows[0]["coefficients"])
         for i in range(1, 6):
@@ -158,8 +162,9 @@ class ReplyMeasurements(unittest.TestCase):
         source = {key: np.full(16000, 0.2, np.float32) for key in "ab"}
         cues = [dict(speaker=key, start=0, end=1, text=key) for key in "ab"]
 
-        def separate(signal, *, baseline=None):
+        def separate(signal, *, baseline=None, three_way):
             calls.append(len(signal))
+            self.assertEqual(three_way, [])
             if baseline is not None:
                 baseline[:] = signal
             return np.zeros((2, len(signal))), []
@@ -225,12 +230,15 @@ class ReplyMeasurements(unittest.TestCase):
             output = run(audio)
             yield dict(voice="a", waveform=output)
 
-        def refine(current, tracks, views, tails, retry):
+        def refine(current, tracks, views, tails, retry, *, overlaps):
+            overlaps.append((0, len(current)))
             return tracks[::-1]
 
         (row,) = compare(evaluate, model, refine, None, None)
         np.testing.assert_array_equal(row["withoutContext"]["waveform"], expected)
         np.testing.assert_array_equal(row["waveform"], expected[::-1])
+        self.assertEqual(len(row["threeWayOverlap"]), 2)
+        self.assertNotIn("threeWayOverlap", row["withoutContext"])
         self.assertEqual(calls, initial)
         with self.assertRaises(ValueError):
             streaming(model, audio, baseline=np.empty_like(expected))

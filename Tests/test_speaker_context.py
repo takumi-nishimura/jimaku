@@ -141,6 +141,35 @@ class ContextTests(unittest.TestCase):
             context.reply(self.audio, separated, scores), separated
         )
 
+    def test_three_way_overlap_needs_all_slots_in_both_orders_for_160_ms(self):
+        np = self.np
+        n = 54 * sc.HOP + 19
+        evidence = np.full((2, 55, 3), 0.96)
+        evidence[0, 0, 0] = 0
+        evidence[1, 17:19, 2] = 0.1
+        evidence[0, 34:36, 1] = 0.1
+        self.assertEqual(
+            sc.three_way_overlap(evidence, n),
+            [(sc.HOP, 17 * sc.HOP), (36 * sc.HOP, n)],
+        )
+        self.assertEqual(sc.three_way_overlap(None, n), [])
+        # Padding cannot extend the last interval across the minimum duration.
+        evidence[0, 36:39, 1] = 0
+        self.assertEqual(sc.three_way_overlap(evidence, n), [(sc.HOP, 17 * sc.HOP)])
+
+    def test_three_way_warning_does_not_require_a_missing_voice_or_mutate_pcm(self):
+        np = self.np
+        context = self.context([], [])
+        tracks = np.stack(self.references)
+        evidence = np.ones((2, 200, 3))
+        evidence[:, :80, 2] = 0
+        spans = []
+        with patch.object(context, "observe", return_value=evidence) as observe:
+            out = context.refine(tracks.sum(0), tracks, [tracks], overlaps=spans)
+        observe.assert_called_once()
+        self.assertEqual(spans, [(80 * sc.HOP, 2 * RATE)])
+        np.testing.assert_array_equal(out, tracks)
+
     def test_spectral_check_ignores_gain_and_rejects_unrelated_or_silent_input(self):
         np = self.np
         t = np.arange(2 * RATE) / RATE

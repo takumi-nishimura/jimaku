@@ -341,11 +341,16 @@ def compare(evaluate, model, refine, pair, gaps, sdk=None):
     import numpy as np
 
     pending = deque()
+    warnings = deque()
 
     def run(audio):
         original = np.empty((2, len(audio)), np.float32)
-        result = streaming(model, audio, refine=refine, baseline=original)
+        overlaps = []
+        result = streaming(
+            model, audio, refine=refine, baseline=original, three_way=overlaps
+        )
         pending.append((audio, original))
+        warnings.append(overlaps)
         return result
 
     def replay(audio):
@@ -371,8 +376,8 @@ def compare(evaluate, model, refine, pair, gaps, sdk=None):
         ):
             if current.get(key) != original.get(key):
                 raise ValueError("paired trial order differs")
-        yield dict(current, withoutContext=original)
-    if pending:
+        yield dict(current, withoutContext=original, threeWayOverlap=warnings.popleft())
+    if pending or warnings:
         raise ValueError("unconsumed baseline")
 
 

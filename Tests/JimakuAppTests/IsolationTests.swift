@@ -136,7 +136,7 @@ final class IsolationTests: XCTestCase {
         let valid = ["start": 1, "end": 4, "local": 2, "peer": 0]
         func changed(_ rows: [[String: Int]]) throws -> IsolationCursor.Message {
             try record(["count": 4, "windows": 1, "pcm": Data(count: 16).base64EncodedString(),
-                        "adjustments": rows])
+                        "adjustments": rows, "threeWayOverlap": []])
         }
         XCTAssertThrowsError(try legacy.accept(changed([valid]), inputCount: 4, final: false))
         XCTAssertThrowsError(try cursor.accept(record(), inputCount: 4, final: false))
@@ -151,12 +151,41 @@ final class IsolationTests: XCTestCase {
         XCTAssertEqual(cursor.checks(start: 0, end: 1, changed: true),
                        [IsolationCheck(start: 1, end: 4, local: 2, peer: 0)])
         XCTAssertNil(cursor.checks(start: 4.0 / 16_000, end: 1, changed: true))
-        let end = try record(["type": "end", "seq": 1, "start": 4, "adjustments": []])
+        let end = try record(["type": "end", "seq": 1, "start": 4, "adjustments": [], "threeWayOverlap": []])
         XCTAssertNil(try cursor.accept(end, inputCount: 0, final: true))
         let timing = try XCTUnwrap(cursor.report(PairTiming(frames: 4)).isolation)
         XCTAssertEqual(timing.recheckedWindows, 0)
         XCTAssertEqual(timing.speakerContext?.adjustedWindows, 1)
         XCTAssertEqual(timing.speakerContext?.changedLocalSamples, 2)
         XCTAssertEqual(timing.speakerContext?.changedPeerSamples, 0)
+        XCTAssertEqual(timing.speakerContext?.threeWayOverlapSamples, 0)
+    }
+
+    func testThirdVoiceWarningSurvivesSilenceAndDoesNotExtendIntoAdjacentCaptions() throws {
+        var cursor = IsolationCursor(speakerContext: true)
+        for i in 0..<3 {
+            let pending = try record(["seq": i, "adjustments": [], "threeWayOverlap": []])
+            XCTAssertNil(try cursor.accept(pending, inputCount: 1_280, final: false))
+        }
+        let span = ["start": 320, "end": 2_880]
+        func flush(_ rows: [[String: Int]]) throws -> IsolationCursor.Message {
+            try record(["type": "end", "seq": 3, "count": 3_840, "windows": 1,
+                        "pcm": Data(count: 3_840 * 4).base64EncodedString(),
+                        "adjustments": [], "held": [[0, 3_840]], "threeWayOverlap": rows])
+        }
+        for bad in [["start": -1], ["end": 3_841], ["start": 1_200], ["end": 0]] {
+            let entry = span.merging(bad) { _, value in value }
+            XCTAssertThrowsError(try cursor.accept(flush([entry]), inputCount: 0, final: true))
+        }
+        XCTAssertThrowsError(try cursor.accept(flush([span, span]), inputCount: 0, final: true))
+        XCTAssertEqual(cursor.sequence, 3)
+        XCTAssertNotNil(try cursor.accept(flush([span]), inputCount: 0, final: true))
+        XCTAssertNil(cursor.threeWayOverlap(start: 0, end: 0.02))
+        XCTAssertEqual(cursor.threeWayOverlap(start: 0.02, end: 0.03), [IsolationOverlap(start: 320, end: 2_880)])
+        XCTAssertNil(cursor.threeWayOverlap(start: 0.18, end: 0.24))
+        let timing = try XCTUnwrap(cursor.report(PairTiming(frames: 3_840)).isolation)
+        XCTAssertEqual(timing.heldFrames, 3_840)
+        XCTAssertEqual(timing.speakerContext?.threeWayOverlapSamples, 2_560)
+        XCTAssertEqual(timing.speakerContext?.adjustedWindows, 0)
     }
 }

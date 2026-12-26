@@ -20,6 +20,7 @@ final class TranslationChannel {
         let estimated: Bool?
         let isolationChecks: [IsolationCheck]?
         let isolationAdjustments: [IsolationCheck]?
+        let threeWayOverlap: [IsolationOverlap]?
         let from: CaptionLanguage
         let to: CaptionLanguage
         let caption: Caption
@@ -120,8 +121,10 @@ final class TranslationChannel {
                     case .caption(let caption):
                         let checks = self.isolation?.checks(start: caption.start, end: caption.end)
                         let changes = self.isolation?.checks(start: caption.start, end: caption.end, changed: true)
+                        let overlaps = self.isolation?.threeWayOverlap(start: caption.start, end: caption.end)
                         try Self.emit(Update(side: self.side, estimated: self.estimated ? true : nil,
                                              isolationChecks: checks, isolationAdjustments: changes,
+                                             threeWayOverlap: overlaps,
                                              from: self.from, to: self.to, caption: caption), to: .standardOutput)
                         try self.queue?.receive(caption, target: self.to)
                     case .failure(let failure):

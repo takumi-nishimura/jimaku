@@ -11,6 +11,7 @@ struct IsolationTiming: Encodable {
         var adjustedWindows = 0
         var changedLocalSamples = 0
         var changedPeerSamples = 0
+        var threeWayOverlapSamples = 0
     }
 
     var mixture = PairTiming.Track()
@@ -31,6 +32,12 @@ struct IsolationCheck: Codable, Equatable {
     let peer: Int
 }
 
+/// A suspected three-speaker interval, even if neither track survived.
+struct IsolationOverlap: Codable, Equatable {
+    let start: Int
+    let end: Int
+}
+
 struct IsolationCursor {
     struct Message: Decodable {
         let type: String
@@ -45,6 +52,7 @@ struct IsolationCursor {
         let held: [[Int]]?
         let checks: [IsolationCheck]?
         let adjustments: [IsolationCheck]?
+        let threeWayOverlap: [IsolationOverlap]?
     }
 
     private(set) var sequence = 0
@@ -56,6 +64,7 @@ struct IsolationCursor {
     private(set) var peakPeer = Float(0)
     private var recent: [IsolationCheck] = []
     private var adjustments: [IsolationCheck] = []
+    private var overlaps: [IsolationOverlap] = []
 
     init(speakerContext: Bool = false) {
         if speakerContext { timing.speakerContext = .init() }
@@ -68,6 +77,13 @@ struct IsolationCursor {
         return overlapping.isEmpty ? nil : overlapping
     }
 
+    func threeWayOverlap(start: Double, end: Double) -> [IsolationOverlap]? {
+        let matching = overlaps.filter {
+            Double($0.start) / Double(AudioPair.rate) < end && Double($0.end) / Double(AudioPair.rate) > start
+        }
+        return matching.isEmpty ? nil : matching
+    }
+
     mutating func accept(_ message: Message, inputCount: Int, final: Bool) throws -> AudioPair? {
         let error = JimakuError("話者分離の応答が入力音声と一致しない．")
         guard !ended, (final ? inputCount == 0 : (1...1_280).contains(inputCount)),
@@ -78,6 +94,7 @@ struct IsolationCursor {
               let forced = message.forced, (0...windows).contains(forced), let held = message.held,
               let checks = message.checks, checks.count <= windows,
               (message.adjustments != nil) == (timing.speakerContext != nil),
+              (message.threeWayOverlap != nil) == (timing.speakerContext != nil),
               (message.adjustments?.count ?? 0) <= windows,
               submitted + inputCount - received - count <= (final ? 0 : 8 * AudioPair.rate) else {
             throw error
@@ -92,6 +109,12 @@ struct IsolationCursor {
                       changed ? span.local + span.peer > 0 : span.end - span.start >= 2 * AudioPair.rate else { throw error }
                 previous = span.end
             }
+        }
+        var previousEnd = received
+        for span in message.threeWayOverlap ?? [] {
+            guard windows > 0, previousEnd <= span.start, span.start < span.end, span.end <= received + count,
+                  (2_560...8 * AudioPair.rate).contains(span.end - span.start) else { throw error }
+            previousEnd = span.end
         }
         var last = received
         var withheld = 0
@@ -136,9 +159,14 @@ struct IsolationCursor {
             timing.speakerContext?.changedPeerSamples += change.peer
             adjustments.append(change)
         }
+        for span in message.threeWayOverlap ?? [] {
+            timing.speakerContext?.threeWayOverlapSamples += span.end - span.start
+            overlaps.append(span)
+        }
         // Pending captions can lag input. Retain only bounded timing metadata.
         if recent.count > 128 { recent.removeFirst(recent.count - 128) }
         if adjustments.count > 128 { adjustments.removeFirst(adjustments.count - 128) }
+        if overlaps.count > 128 { overlaps.removeFirst(overlaps.count - 128) }
         guard count > 0 else { return nil }
         for value in local { peakLocal = max(peakLocal, abs(value)) }
         for value in peer { peakPeer = max(peakPeer, abs(value)) }
@@ -214,7 +242,7 @@ final class IsolationWorker {
     func prepare(_ references: IsolationReferences) async throws {
         let hello = try await request(["type": "configure", "local": references.local.path, "peer": references.peer.path,
                                        "speakerContext": references.speakerContext])
-        guard hello.type == "ready", hello.version == (references.speakerContext ? 3 : 2),
+        guard hello.type == "ready", hello.version == (references.speakerContext ? 4 : 2),
               hello.rate == AudioPair.rate else {
             let hint = references.speakerContext ? " --speaker-context には setup-speakers も必要です．" : ""
             throw JimakuError("話者分離の準備に失敗した．異なる2人の参照音声と jimaku doctor を確認する．" + hint)
@@ -224,6 +252,10 @@ final class IsolationWorker {
 
     func checks(start: Double, end: Double, changed: Bool = false) -> [IsolationCheck]? {
         cursor.checks(start: start, end: end, changed: changed)
+    }
+
+    func threeWayOverlap(start: Double, end: Double) -> [IsolationOverlap]? {
+        cursor.threeWayOverlap(start: start, end: end)
     }
 
     private func exchange(_ samples: [Float], final: Bool, deliver: (AudioPair) async throws -> Void) async throws {
@@ -236,6 +268,11 @@ final class IsolationWorker {
             if let changes = reply.adjustments, !changes.isEmpty { diagnostics["isolationAdjustments"] = changes }
             if !diagnostics.isEmpty {
                 var data = try JSONEncoder().encode(diagnostics)
+                data.append(10)
+                try FileHandle.standardError.write(contentsOf: data)
+            }
+            if let overlaps = reply.threeWayOverlap, !overlaps.isEmpty {
+                var data = try JSONEncoder().encode(["threeWayOverlap": overlaps])
                 data.append(10)
                 try FileHandle.standardError.write(contentsOf: data)
             }
