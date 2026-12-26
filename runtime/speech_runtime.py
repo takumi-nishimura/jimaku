@@ -26,6 +26,7 @@ MODELS = (
     "kanaria-v1.0",
     "qwen3-tts-0.6b",
     "irodori-tts-v5-pdd4",
+    "vap-medium-mc-jp-kyoto",
 )
 
 

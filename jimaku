@@ -60,6 +60,8 @@ jimaku reprocess DIRECTORY [--engine whispercpp|cohere|speechcpp] [--from auto|e
 jimaku setup-speakers  Prepare optional local speaker diarization
 jimaku setup-speech MODEL...  Prepare the optional speech.cpp runtime and selected models
 jimaku setup-voice            Prepare Qwen3-TTS Base for Japanese reference audio
+jimaku turns A.wav B.wav [--device auto|cpu|gpu]  Predict turns on synchronized tracks
+jimaku turns --stdin          Read 16 kHz PCM16LE stereo, A then B
 
 jimaku setup [--with-cohere] [--with-speakers]
        Download models and build jimaku.app on this Mac
@@ -481,6 +483,10 @@ case "${1:-}" in
         sessions="${JIMAKU_SESSIONS_DIR:-$HOME/Jimaku/sessions}"
         (umask 077; mkdir -p -- "$sessions")
         exec open -- "$sessions"
+        ;;
+    turns)
+        shift
+        exec python3 -B "$(dirname "$cohere_metadata")/turn_taking.py" "$@"
         ;;
     watch)
         shift

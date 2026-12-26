@@ -48,6 +48,7 @@ Cohere を試すには `./jimaku install --with-cohere`（アプリだけを準�
 | `nemotron-3.5-transcribe` | 日英，長時間再処理 | 19 GB |
 | `qwen3-tts-0.6b` | 英語読み上げ | 1.2 GB |
 | `irodori-tts-v5-pdd4` | 日本語読み上げ | 1.7 GB |
+| `vap-medium-mc-jp-kyoto` | 日本語の発話交替予測 | 236 MB |
 
 - [speech.cpp v0.20.1](https://github.com/nyosegawa/speech.cpp/releases/tag/v0.20.1) のmacOS arm64版をSHA-256で照合し，C APIと接続するワーカーをビルドする．固定版に含まれるカタログを使い，GGUFファイルのサイズとSHA-256を検証する．`doctor` の `speechcpp.models` にモデルごとのリビジョンと検証結果が出る．起動時にモデルは取得しない．
 - `--speech-device auto` が既定．Metalを必須にする場合は `gpu`，CPUだけで動かす場合は `cpu`（2スレッド）を指定する．日本語専用モデルでは `--from auto` でも日本語を使う．CohereのGGUF版は `--cohere-transcript-mode` に対応し，FullとNanoの両方を追加するとFullで `--draft-model nano` を使える．
@@ -197,6 +198,18 @@ jimaku reprocess ./meeting --speakers
 
 話者分離は `./jimaku install --with-speakers` または `./jimaku setup-speakers` で用意し，`jimaku doctor` の `speakers_ready` でファイルの準備状況を確認する．`--speakers` を指定すると，字幕の処理と並行して匿名の話者番号を推定し，`speaker_window` イベントとして追記する．クライアントは発話と話者区間を時刻で対応付けられる．重なった区間は番号を省き，処理が滞った場合は判定できなかった範囲を記録する．番号と音声特徴はセッションごとに初期化する．
 
+### 発話交替の予測（実験用）
+
+```sh
+./jimaku setup-speech vap-medium-mc-jp-kyoto
+./jimaku turns a.wav b.wav --device cpu
+./jimaku turns --stdin < paired-pcm16le.raw
+```
+
+- [MaAI VAP v3](https://github.com/nyosegawa/speech.cpp/blob/v0.20.1/docs/models/maai-vap.md)に，時刻をそろえて無音も残した話者別の2本のWAV（同じ長さ，モノラル，16 kHz，PCM16）を渡す．`--stdin` は同じ時刻のA，Bを交互に並べたヘッダーなしのステレオPCM16LEを受け取る．単一の混合録音を複製しても話者別の予測には使えない．
+- 80 msごとにJSONLを出力する．`time_sec` は入力フレームの終端，配列は順にA，B．`vad` は現在の発話，`p_bins_now` は今後720 msの活動の推定値．`p_now` と `p_future` は話者間の相対値で，無音時にも一方が大きくなり得る．80 ms未満の端数から予測は出ない．
+- `waitFor` は再生を待つかを試算した値．各話者の `vad` と `p_bins_now` が両方とも0.5未満の状態が3フレーム続いたときだけ該当する値が `false` になる．閾値は暫定で，このコマンド自体は読み上げや録音を行わない．
+
 ### 字幕表示とマルチディスプレイ操作
 
 直近の確定字幕（最大 2 件）を上に残し，進行中の暫定字幕を下段に表示する．字幕のクリックは背後のウィンドウに届く．メニューバーのアイコンから以下を操作できる．
@@ -249,6 +262,21 @@ uv run --no-project python benchmarks/asr.py "$scratch/clips/clips.json" --mode 
 - `sampledPeakBytes` は入力時にアプリと直接の認識・翻訳ワーカーの物理メモリ使用量を合計した標本最大値．`cpuSeconds` と `energyJoules` は同じプロセス群の入力開始前後のOSカウンタ差分．エネルギーはプロセスに帰属する推定値で，Mac全体の電力やGPUの電力は測っていない．取得できない値は省略する．
 
 - `--speak` の計測では再生を行わず，`--trace-dir` 指定時だけ合成音声も保存する．`ttsFirstMs` は最初の訳の確定からPCM到着まで（待ち時間込み），`ttsQueueMs` は最長の待ち時間，`ttsRtf` は合成処理にかかった秒数を出力音声の秒数で割った値．`endToAudioMs` は発話終了から最後の訳の最初のPCMまでを示す．デバイスやWeb会議で聞こえるまでの遅延は含まない．
+
+### 話者の混入を検証する
+
+```sh
+scratch=$(mktemp -d)
+uv run --no-project python benchmarks/fixtures.py --dialogue "$scratch/dialogue"
+./jimaku turns "$scratch/dialogue/a.wav" "$scratch/dialogue/b.wav"
+./jimaku setup-speech haas-ja-v1.5
+uv run --no-project python benchmarks/focus.py "$scratch/dialogue"
+uv run --no-project python benchmarks/focus.py "$scratch/dialogue" --right-context-ms 320
+```
+
+macOSのKyokoとReedの日本語音声を使い，参照用の別文，単独音声，重複を含む混合音声を作る．Reedのローカライズ名が異なる場合は `say -v '?'` で確認して `--voice-b` で指定する．
+
+[Haasの話者指定](https://github.com/nyosegawa/speech.cpp/blob/v0.20.1/docs/models/haas.md)について，対象者が話すときのCERと，対象者がいないときに他者の音声から文字が出た件数を分けて調べる．`--show-text` を明示した場合だけ認識文を出力する．対象者が不在でも他者の返答が文字になることがあるため，話者指定は評価用に限り，発言者の本人確認や参照音声での自動読み上げには使っていない．
 
 ### ビルドとテスト
 

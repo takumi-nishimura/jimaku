@@ -5,6 +5,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from benchmarks.asr import errors, score, summarize, units
+from benchmarks.focus import score as focus_score
 
 
 class BenchmarkTests(unittest.TestCase):
@@ -34,6 +35,12 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(units(" はい．", "ja"), ["は", "い"])
         self.assertEqual(errors(list("はいはい"), list("はい")), (2, 2, 0))
         self.assertEqual(errors(["no"], ["no", "no"]), (1, 0, 1))
+
+    def test_focus_controls_distinguish_a_missed_target_from_an_absent_target(self):
+        self.assertEqual(focus_score("確認", "", absent=False)["cer"], 1.0)
+        self.assertEqual(focus_score("確認", "確認", absent=False)["cer"], 0.0)
+        self.assertFalse(focus_score("確認", "…", absent=True)["otherSpeakerText"])
+        self.assertTrue(focus_score("確認", "はい", absent=True)["otherSpeakerText"])
 
     def test_revisions_and_translation_partials_do_not_duplicate_finals(self):
         events = [
