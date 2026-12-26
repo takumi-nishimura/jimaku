@@ -269,6 +269,43 @@ class ContextTests(unittest.TestCase):
         audio[20 * FRAME : 40 * FRAME] = 0
         self.assertIs(context.opening(audio, tracks, scores), tracks)
 
+    def test_attenuated_opener_needs_independent_support_for_a_weak_ending(self):
+        np = self.np
+        context = self.context([], [])
+        self.matcher.vector = lambda x: np.array([0.7, 0.1])
+        x = np.full(2 * RATE, 0.2, np.float32)
+        evidence = np.zeros((2, 200, 3))
+        evidence[:, :120, 0] = 1
+        evidence[:, 100:, 2] = 0.8
+        projections = np.zeros((2, len(x)), np.float32)
+        projections[0, :RATE] = 0.19
+        projections[0, RATE : RATE + FRAME] = 0.06
+        tail = np.zeros_like(projections)
+        tail[0, RATE + FRAME :] = 0.01
+        tracks = projections * 0.3
+        calls = []
+
+        def retry(short=False):
+            calls.append(short)
+            return projections, tail
+
+        y = context.opening(x, tracks, evidence, retry)
+        self.assertEqual(calls, [False, True])
+        np.testing.assert_array_equal(y[0, :RATE], x[:RATE])
+        np.testing.assert_allclose(y[0, RATE : RATE + FRAME], 0.06)
+        np.testing.assert_allclose(y[0, RATE + FRAME : RATE + 3200], 0.01)
+        self.assertFalse(y[:, RATE + 3200 :].any())
+        self.assertFalse(y[1].any())
+        unconfirmed = context.opening(
+            x, tracks, evidence, lambda short=False: (projections, tail * (not short))
+        )
+        self.assertFalse(unconfirmed[:, RATE + FRAME :].any())
+        # An intact opening or a registered interruption cannot trigger a retry.
+        self.assertIs(context.opening(x, projections, evidence, self.fail), projections)
+        evidence[:, :, 2] = 0
+        evidence[:, 100:, 1] = 0.8
+        self.assertIs(context.opening(x, tracks, evidence, self.fail), tracks)
+
     def test_weak_tail_requires_two_estimates_and_stops_at_change_of_speaker(self):
         np = self.np
         x = np.full(2 * RATE + 19, 0.2)

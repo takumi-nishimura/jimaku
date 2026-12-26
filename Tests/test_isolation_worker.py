@@ -307,7 +307,11 @@ class StreamingTests(unittest.TestCase):
             self.assertEqual(len(tails), 3)
             for extra in tails:
                 np.testing.assert_array_equal(extra[1], current)
-            return retry()
+            verified, ending = retry()
+            self.assertIs(verified, retry()[0])
+            self.assertEqual(len(tails), 3)
+            np.testing.assert_array_equal(ending[1], current)
+            return verified
 
         tracks, disagreement = iso.resolve(split, signal, prefix, count, refine=refine)
         self.assertEqual(len(inputs), 4)

@@ -7,6 +7,7 @@ import json
 import os
 import sys
 from contextlib import redirect_stdout
+from functools import cache
 from pathlib import Path
 
 if __package__:
@@ -63,16 +64,17 @@ def resolve(separate, signal, prefix, count, *, refine=None):
 
     tails = []
 
-    def view(skip, padding=0):
+    def view(skip, padding=0, *, endings=tails):
         first = prefix - skip
+        source = signal[skip:]
         if padding:
-            result, _ = separate(np.pad(signal[skip:], (0, padding)))
-        elif refine is not None and count >= LONG_WINDOW:
-            candidate = np.zeros((2, len(signal) - skip), dtype=np.float32)
-            result, _ = separate(signal[skip:], tails=candidate)
-            tails.append(candidate[:, first : first + count])
+            source = np.pad(source, (0, padding))
+        if refine is not None and count >= LONG_WINDOW:
+            candidate = np.zeros((2, len(source)), dtype=np.float32)
+            result, _ = separate(source, tails=candidate)
+            endings.append(candidate[:, first : first + count])
         else:
-            result, _ = separate(signal[skip:])
+            result, _ = separate(source)
         if (
             result.shape != (2, len(signal) - skip + padding)
             or not np.isfinite(result).all()
@@ -83,8 +85,12 @@ def resolve(separate, signal, prefix, count, *, refine=None):
     def finish(tracks, views, disputed=None):
         if refine is not None:
             # Change only the boundary condition. No future samples are read.
-            def retry():
-                return view(LONG_CONTEXT - RATE, QUIET * FRAME)
+            @cache
+            def retry(short=False):
+                extra = []
+                history = RATE // 2 if short else RATE
+                verified = view(LONG_CONTEXT - history, QUIET * FRAME, endings=extra)
+                return verified, extra[0]
 
             tracks = refine(
                 signal[prefix : prefix + count],

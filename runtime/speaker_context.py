@@ -194,6 +194,41 @@ def weak_ending(audio, side, track, views, tails, certain, result):
     result[section][use] = np.median(candidates, axis=0)[use]
 
 
+def complete_ending(audio, result, evidence, side, stop, retry):
+    """Continue a reverified opening only with projections of the same speaker."""
+    import numpy as np
+
+    end = min(stop + RATE // 4, len(audio))
+    if stop >= end:
+        return
+    support = evidence[:, :, side].min(axis=0) > 0.9
+    allowed = np.logical_and.accumulate(np.repeat(support, HOP)[stop:end])
+    if not allowed.any():
+        return
+    verified, endings = retry()
+    # A view must match the current utterance, not just the past context.
+    if np.count_nonzero(level(blocks(verified[side, :stop])) > 0.002) < 25:
+        return
+    section = slice(stop, end)
+    samples = verified[side, section]
+    use = allowed & (samples != 0)
+    result[section][use] = samples[use]
+    # Do not copy the mixture beyond the solo boundary. A weak projection
+    # needs a second assignment with a different amount of past context.
+    tail = endings[side]
+    power = level(blocks(tail))
+    weak = (power > 0.001) & (power < 0.5 * level(blocks(audio)))
+    eligible = allowed & (samples == 0) & np.repeat(weak, FRAME)[section]
+    if not eligible.any():
+        return
+    alternate, extra = retry(short=True)
+    if np.count_nonzero(level(blocks(alternate[side, :stop])) > 0.002) < 25:
+        return
+    confirmed = level(blocks(alternate[side] + extra[side])) > 0.001
+    use = eligible & np.repeat(confirmed, FRAME)[section]
+    result[section][use] = tail[section][use]
+
+
 def damp_intrusion(audio, tracks, evidence):
     """Reapply the mixture mask only around a confirmed outside speaker."""
     import numpy as np
@@ -381,12 +416,17 @@ class SpeakerContext:
         result[side, section] = candidate[section]
         return result
 
-    def opening(self, audio, tracks, evidence):
-        """Recheck a missing solo opener up to the first sign of another voice."""
+    def opening(self, audio, tracks, evidence, retry=None):
+        """Recheck a missing or heavily attenuated solo opening."""
         import numpy as np
 
         for side in range(2):
-            if tracks[side].any():
+            intrusion = (
+                retry is not None
+                and not tracks[1 - side].any()
+                and evidence[:, :, 2].min(axis=0).max() >= 0.5
+            )
+            if tracks[side].any() and not intrusion:
                 continue
             other = evidence[:, :, [1 - side, 2]].max(axis=(0, 2))
             solo = (evidence[:, :, side].min(axis=0) > 0.9) & (other < 0.1)
@@ -396,6 +436,10 @@ class SpeakerContext:
             start, stop = edges[:2] * HOP
             section = slice(start, stop)
             if stop - start > 3 * RATE or tracks[1 - side, section].any():
+                continue
+            if np.linalg.norm(tracks[side, section]) >= 0.7 * np.linalg.norm(
+                audio[section]
+            ):
                 continue
             # Preserve the original frame phase for the acoustic checks.
             candidate = np.zeros_like(audio)
@@ -416,7 +460,9 @@ class SpeakerContext:
                     break
             else:
                 result = tracks.copy()
-                result[side] = candidate
+                result[side, section] = candidate[section]
+                if intrusion:
+                    complete_ending(audio, result[side], evidence, side, stop, retry)
                 return result
         return tracks
 
@@ -432,9 +478,9 @@ class SpeakerContext:
             if evidence is not None:
                 adjusted = reconcile(tracks, views, evidence, audio=audio, tails=tails)
                 if retry is not None:
-                    adjusted = self.overlap(adjusted, evidence, retry)
+                    adjusted = self.overlap(adjusted, evidence, lambda: retry()[0])
                 adjusted = self.reply(audio, adjusted, evidence)
-                adjusted = self.opening(audio, adjusted, evidence)
+                adjusted = self.opening(audio, adjusted, evidence, retry)
                 if len(views) > 1:
                     adjusted = damp_intrusion(audio, adjusted, evidence)
         # A veto must not make the same samples available for re-attribution.
