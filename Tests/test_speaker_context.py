@@ -132,6 +132,7 @@ class ContextTests(unittest.TestCase):
         self.assertFalse(sc.VoiceProfile(x * 0).accepts(x))
         self.assertIsNone(profile.withheld(x))
         self.assertIsNone(profile.withheld(x * 0))
+        self.assertEqual(profile.withheld(y), slice(None))
 
     def test_short_rejection_cannot_change_sides_or_erase_a_verified_leading_turn(self):
         np = self.np

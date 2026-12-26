@@ -38,7 +38,7 @@ def spectral_detail(audio):
 
 
 class VoiceProfile:
-    """Veto a brief attribution. A spectral match alone never accepts speech."""
+    """Veto an attribution. A spectral match alone never accepts speech."""
 
     def __init__(self, reference):
         import numpy as np
@@ -64,13 +64,14 @@ class VoiceProfile:
         return np.percentile(nearest, 90) >= self.minimum
 
     def withheld(self, track):
-        """Check a short turn or a short response attached after a pause."""
+        """Check each assignment and a short response attached after a pause."""
         import numpy as np
 
         active = np.flatnonzero(level(blocks(track)) > 0.002)
         if not len(active):
             return None
-        start = 0
+        if not self.accepts(track):
+            return slice(None)
         if len(active) > 40:
             pauses = np.flatnonzero(np.diff(active) > 4)
             if not len(pauses):
@@ -79,8 +80,8 @@ class VoiceProfile:
             if last < 24 or not 8 <= len(active) - last - 1 <= 40:
                 return None
             start = int(active[last + 1]) * FRAME
-        if not self.accepts(track[start:]):
-            return slice(start, None)
+            if not self.accepts(track[start:]):
+                return slice(start, None)
         return None
 
 
