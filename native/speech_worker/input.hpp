@@ -16,7 +16,11 @@ struct Window {
     std::string prompt;
 };
 
-inline bool read_window(std::istream& input, Window& window, bool streaming = false) {
+inline constexpr uint32_t kRecording = 1u << 7;
+inline constexpr uint32_t kSpeakers = 1u << 8;
+inline constexpr uint32_t kLongSamples = 3600 * wire::kSampleRate;
+
+inline bool read_window(std::istream& input, Window& window, bool streaming = false, bool long_form = false) {
     std::array<uint8_t, wire::kHeaderSize> header;
     input.read(reinterpret_cast<char*>(header.data()), header.size());
     if (input.eof() && input.gcount() == 0) return false;
@@ -26,7 +30,7 @@ inline bool read_window(std::istream& input, Window& window, bool streaming = fa
     // An incremental OPAL final can flush a draft with no additional samples.
     if (window.header.is_finish() && (!streaming || window.header.kind == wire::RequestKind::Opas)) return false;
     if (window.header.kind != wire::RequestKind::Opal ||
-        !wire::validate_sample_count(window.header.sample_count)) {
+        window.header.sample_count > (long_form ? kLongSamples : wire::kMaxSamples)) {
         throw std::runtime_error("expected a bounded OPAL request");
     }
 
@@ -34,10 +38,13 @@ inline bool read_window(std::istream& input, Window& window, bool streaming = fa
     input.read(reinterpret_cast<char*>(metadata.data()), metadata.size());
     const auto& meta = window.meta;
     if (!input || !wire::parse_live_metadata(metadata.data(), window.meta) ||
+        (long_form && (!(meta.flags & kRecording) || meta.has_boundary_context() || streaming)) ||
+        ((meta.flags & kSpeakers) && !long_form) ||
+        ((meta.flags & kRecording) && (streaming || meta.is_draft())) ||
         (meta.flags & 0x30u) == 0x30u ||
         (meta.has_boundary_context() &&
          (meta.span_start_ms >= meta.span_end_ms ||
-          meta.span_end_ms > (window.header.sample_count + 8) / 16))) {
+          meta.span_end_ms > (window.header.sample_count + ((meta.flags & kRecording) ? 15 : 8)) / 16))) {
         throw std::runtime_error("invalid ASR metadata");
     }
     window.prompt.resize(meta.prompt_len);

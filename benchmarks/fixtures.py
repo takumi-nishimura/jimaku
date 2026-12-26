@@ -85,6 +85,49 @@ def generate(directory: Path) -> None:
     (directory / "clips.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
     )
+    meeting(directory)
+
+
+def meeting(directory: Path) -> None:
+    """Place a forced cut inside a long sentence, with quiet speech and speaker changes."""
+    manifest = {
+        row["id"]: row for row in json.loads((directory / "clips.json").read_text())
+    }
+    cues = []
+    with wave.open(str(directory / "meeting.wav"), "wb") as output:
+        output.setparams((1, 2, RATE, 0, "NONE", "not compressed"))
+        for name in (
+            "ja",
+            "short",
+            "negation",
+            "silence",
+            "long",
+            "soft",
+            "en",
+            "terms",
+            "short",
+            "mixed",
+            "silence",
+            "negation",
+            "soft",
+            "ja",
+        ):
+            clip = manifest[name]
+            offset = output.tell() / RATE
+            with wave.open(str(directory / clip["file"]), "rb") as source:
+                output.writeframes(source.readframes(source.getnframes()))
+            cues.append(
+                {
+                    "id": name,
+                    "start": offset + clip["start"],
+                    "end": offset + clip["end"],
+                    "language": clip["language"],
+                    "reference": clip["reference"],
+                }
+            )
+    (directory / "meeting.json").write_text(
+        json.dumps(cues, ensure_ascii=False, indent=2) + "\n"
+    )
 
 
 if __name__ == "__main__":

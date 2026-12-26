@@ -45,6 +45,7 @@ Cohere を試すには `./jimaku install --with-cohere`（アプリだけを準�
 | `nemotron-3.5-asr-streaming-0.6b` | 日英 | 681 MB |
 | `cohere-transcribe-2.0` | 日英 | 2.3 GB |
 | `cohere-transcribe-2.0-nano` | 日英 | 493 MB |
+| `nemotron-3.5-transcribe` | 日英，長時間再処理 | 19 GB |
 
 - [speech.cpp v0.20.1](https://github.com/nyosegawa/speech.cpp/releases/tag/v0.20.1) のmacOS arm64版をSHA-256で照合し，C APIと接続するワーカーをビルドする．固定版に含まれるカタログを使い，GGUFファイルのサイズとSHA-256を検証する．`doctor` の `speechcpp.models` にモデルごとのリビジョンと検証結果が出る．起動時にモデルは取得しない．
 - `--speech-device auto` が既定．Metalを必須にする場合は `gpu`，CPUだけで動かす場合は `cpu`（2スレッド）を指定する．日本語専用モデルでは `--from auto` でも日本語を使う．CohereのGGUF版は `--cohere-transcript-mode` に対応し，FullとNanoの両方を追加するとFullで `--draft-model nano` を使える．
@@ -133,6 +134,21 @@ jimaku reprocess ./meeting --engine cohere --whole-file --from ja --to off --jso
 - 14秒を超える検出区間は先頭から14秒ずつ分ける．前の区間との間隔が420 ms以下で，結合後が14秒以内なら結合する．前後に各150 msを足し，録音の端と隣の区間との中点で余白を切る．短い相づちや小さい声が検出されない場合がある．
 - 翻訳を引き継いだセッションでは `--to off` で無効にする．話者分離は元の設定を引き継ぎ，`--speakers`／`--no-speakers` で上書きできる．有効時は，一時PCMへ書き込むのと同じ16 kHz音声を通常の話者解析へ順に渡し，`speaker_window` を録音内の時刻で記録する．暫定認識，入力や保存先の差し替え，再録音，VADの無効化は指定できない．
 - 出力は通常と同じヘッドレスの再処理セッションで，`jimaku watch` から読める．`session.json` に `"segmentation":"whole-file"` を記録する．字幕の開始・終了は余白を含む認識区間の録音内時刻で，終了イベントには録音全体の長さを記録する．`--json` は空の確定結果も出力し，保存イベントには本文のある結果を残す．
+
+### VADで音声を除外せずに録音を再認識する
+
+```sh
+./jimaku reprocess ./meeting --engine cohere --to off --segmentation fixed --window 24 --context 3 --speakers
+./jimaku reprocess ./meeting --engine speechcpp --speech-model cohere-transcribe-2.0 --to off --segmentation fixed
+./jimaku setup-speech nemotron-3.5-transcribe
+./jimaku reprocess ./meeting --engine speechcpp --to off --segmentation long-form --speakers
+```
+
+- `fixed` はCohere Fullを使う．既定では24秒ごとに区切り，両端に最大3秒ずつ文脈を付けて録音全体を渡す．`--window` と前後の `--context` は合計30秒以内の整数秒とする．翻訳は `--to off`，話者分離は元のセッションの指定を引き継ぐ．原本を残して `reprocessed/` に実行ごとの子セッションを作る．
+- 単語時刻の中点で担当区間を決め，発話間に600 ms以上の間があれば行を分ける．空出力・長い反復は最大12秒ずつで再試行する．極端に長い単語時刻が出たときは，前後の文脈を残し，内部の区切りを静かな位置に寄せて再試行する．再試行時にも音声を捨てない．境界付近の日本語は，両方の認識結果で前後の文字列が一意に一致した場合だけ，最大3文字の重複・欠落を補正する．
+- `long-form` は[Nemotron 3.5 Transcribe](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B)を最大1時間ごとに実行する評価用の方式．`--speakers` はこのモデル自身の匿名話者番号を使う．別の認識窓の同じ番号には別のIDを振る．日英混在で言語の一方や時刻が抜ける場合がある．時刻が大きく逆行した場合などは話者情報を `unavailable` にする．
+- `recognition.jsonl` は各窓の元の認識文，対象としたサンプル範囲，時刻付きの行，再試行と採否，境界補正を含む非公開の中間データ．録音と同様に取り扱う．`jimaku watch` からは採用した `utterance` と `speaker_window` を読む．`recognition_review` は時刻・反復や，対応する文字がない信号を再確認するための目印で，雑音を含み得る．音声の処理範囲は `asr_coverage`，未処理範囲は `input_unprocessed` で確認する．
+- 会議後は新しい子セッションを `watch` で読み，必要な区間だけ `recognition.jsonl` と原音を照合できる．同じ録音の固定窓処理を別のツールでもう一度走らせる必要はない．既存の `--whole-file` はSilero VAD方式のまま利用できる．
 
 ### 匿名の話者分離
 

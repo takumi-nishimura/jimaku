@@ -17,6 +17,7 @@ from runtime.cohere_asr_worker import (
     COHERE_ENGLISH,
     COHERE_JAPANESE,
     COMPLETE_FORCED_BOUNDARY,
+    RECORDING,
     TimedSegment,
     Word,
     infer_language,
@@ -43,6 +44,34 @@ def word(text, start, end) -> Word:
 
 
 class CohereWorkerTests(unittest.TestCase):
+    def test_recording_pieces_keep_context_out_of_owned_text_and_flag_coarse_alignment(
+        self,
+    ):
+        incoming = frame(
+            flags=RECORDING | BOUNDARY_CONTEXT, span=(500, 5300), samples=(0.0,) * 96000
+        )
+        events, calls = self.run_worker(
+            incoming,
+            [
+                {
+                    "text": "前。はい。次の発話We 後。",
+                    "words": [
+                        word("前", 0.0, 0.4),
+                        word("はい", 0.7, 1.0),
+                        word("次の発話We", 1.8, 5.0),
+                        word("後", 5.4, 5.9),
+                    ],
+                }
+            ],
+        )
+        self.assertTrue(calls[0][2])
+        self.assertEqual(events[1]["raw_text"], "はい。次の発話We")
+        self.assertEqual(events[1]["untrimmed"], "前。はい。次の発話We 後。")
+        self.assertEqual(
+            [part["suspect"] for part in events[1]["pieces"]], [False, True]
+        )
+        self.assertEqual([part["start"] for part in events[1]["pieces"]], [0.7, 1.8])
+
     def test_timestamp_trim_assigns_each_repeated_word_once(self):
         segment: TimedSegment = {
             "text": "very very important",

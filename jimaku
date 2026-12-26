@@ -53,6 +53,7 @@ jimaku watch DIRECTORY [--cursor BYTES] [--wait SECONDS] [--limit COUNT]
 jimaku reprocess DIRECTORY [--engine whispercpp|cohere|speechcpp] [--from auto|en|ja]
        [--to auto|en|ja|off] [--speakers|--no-speakers] [--json] [--timing]
        [--machine-readable] [--whole-file] [--cohere-transcript-mode verbatim|clean]
+       [--segmentation fixed|long-form] [--window SECONDS] [--context SECONDS]
 jimaku setup-speakers  Prepare optional local speaker diarization
 jimaku setup-speech MODEL...  Prepare the optional speech.cpp runtime and selected models
 

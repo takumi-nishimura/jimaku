@@ -275,6 +275,16 @@ public struct Caption: Codable, Sendable, Equatable {
         )
     }
 
+    package static func recording(block: Int, span: Range<Int>, source: String, language: CaptionLanguage?) -> Caption {
+        let rate = Double(AudioWindows.sampleRate)
+        return Caption(
+            block: block, revision: block, stage: .final,
+            start: Double(span.lowerBound) / rate, end: Double(span.upperBound) / rate,
+            source: source, sourceLanguage: language, translation: nil,
+            committedSource: nil, committedTranslation: nil, translationComplete: false
+        )
+    }
+
     fileprivate init(
         window: AudioWindow, revision: Int, source: String,
         sourceLanguage: CaptionLanguage? = nil, endSample: Int? = nil,

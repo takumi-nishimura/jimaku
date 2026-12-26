@@ -5,17 +5,24 @@ import JimakuCore
 final class WholeFileAudio {
     private let directory: URL
     private let pcm: FileHandle
-    private let segmenter: Process
+    private let segmenter: Process?
     private var sampleCount = 0
     private let errorOutput: FileHandle
     var totalSamples: Int { sampleCount }
 
-    init(state: URL, models: URL, errorOutput: FileHandle = .standardError) throws {
+    init(state: URL, models: URL, useSilero: Bool = true, errorOutput: FileHandle = .standardError) throws {
         self.errorOutput = errorOutput
-        guard let worker = ASRWorkerRecognizer.resolveExecutable(state: state),
-              let vad = ASRWorkerRecognizer.defaultVadModelURL(in: models),
-              FileManager.default.isReadableFile(atPath: vad.path) else {
-            throw JimakuError("--whole-file に必要な Silero VAD またはワーカーが見つからない．./jimaku setup を実行する．")
+        if useSilero {
+            guard let worker = ASRWorkerRecognizer.resolveExecutable(state: state),
+                  let vad = ASRWorkerRecognizer.defaultVadModelURL(in: models),
+                  FileManager.default.isReadableFile(atPath: vad.path) else {
+                throw JimakuError("--whole-file に必要な Silero VAD またはワーカーが見つからない．./jimaku setup を実行する．")
+            }
+            segmenter = Process()
+            segmenter?.executableURL = worker
+            segmenter?.arguments = ["--segment-file", vad.path]
+        } else {
+            segmenter = nil
         }
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("jimaku-whole-file-\(UUID().uuidString)", isDirectory: true)
@@ -31,9 +38,7 @@ final class WholeFileAudio {
             throw error
         }
         self.directory = directory
-        segmenter = Process()
-        segmenter.executableURL = worker
-        segmenter.arguments = ["--segment-file", vad.path, pcmPath.path]
+        segmenter?.arguments?.append(pcmPath.path)
     }
 
     func append(_ samples: [Float]) throws {
@@ -42,6 +47,7 @@ final class WholeFileAudio {
     }
 
     func utterances() async throws -> [Range<Int>] {
+        guard let segmenter else { throw JimakuError("Silero VAD を準備していない．") }
         guard sampleCount > 0 else { return [] }
         let output = Pipe()
         segmenter.standardInput = FileHandle.nullDevice
@@ -79,7 +85,7 @@ final class WholeFileAudio {
     }
 
     func stopSegmentation() {
-        if segmenter.isRunning { segmenter.terminate() }
+        if let segmenter, segmenter.isRunning { segmenter.terminate() }
     }
 
     func close() {

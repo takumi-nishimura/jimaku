@@ -19,6 +19,9 @@ struct SessionMetadata: Codable {
     var speechModel: String?
     var speechDevice: String?
     var speechStreaming: Bool?
+    var windowSeconds: Int?
+    var contextSeconds: Int?
+    var transcriptMode: String?
 }
 
 struct SpeakerTurn: Codable {
@@ -114,14 +117,15 @@ final class SessionStorage {
 
     init(destination: SessionDestination, input: String, language: String, target: String?, engine: ASREngine,
          record: Bool, speakers: Bool, reprocessOf: String?, segmentation: String?,
-         speech: SpeechOptions? = nil) throws {
+         speech: SpeechOptions? = nil, plan: RecordingPlan? = nil, transcriptMode: CohereTranscriptMode? = nil) throws {
         let startedAt = Date()
         metadata = SessionMetadata(
             schema: 2, id: UUID().uuidString.lowercased(), provider: "jimaku", input: input,
             language: language, target: target ?? "off", engine: engine.rawValue, startedAt: startedAt,
             recording: record, speakers: speakers, reprocessOf: reprocessOf, segmentation: segmentation,
             speechModel: speech?.model.rawValue, speechDevice: speech?.device,
-            speechStreaming: speech?.streaming
+            speechStreaming: speech?.streaming, windowSeconds: plan?.seconds, contextSeconds: plan?.context,
+            transcriptMode: engine == .cohere || speech?.model.isCohere == true ? (transcriptMode ?? .verbatim).rawValue : nil
         )
         buffer = record ? AVAudioPCMBuffer(
             pcmFormat: AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!,

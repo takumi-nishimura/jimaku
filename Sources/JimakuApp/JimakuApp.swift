@@ -91,6 +91,7 @@ private struct LiveOptions {
     var speakers = false
     var reprocessOf: String?
     var wholeFile = false
+    var recordingPlan: RecordingPlan?
     var draftsOverride: Bool?
     var draftModel: String?
     var translateFinalOnly = false
@@ -104,6 +105,9 @@ private struct LiveOptions {
         var streaming: Bool?
         var keywords: URL?
         var lowPower = false
+        var segmentation: String?
+        var window: Int?
+        var context: Int?
         var targetSpecified = defaults != nil
         if let defaults {
             source = defaults.language
@@ -173,7 +177,7 @@ private struct LiveOptions {
                     save = .automatic(RuntimePaths.resolveSessionsDirectory())
                 }
             case "--from", "--to", "--file", "--engine", "--draft-model", "--cohere-transcript-mode",
-                 "--speech-model", "--speech-device", "--speech-keywords":
+                 "--speech-model", "--speech-device", "--speech-keywords", "--segmentation", "--window", "--context":
                 guard index < args.count, !args[index].hasPrefix("--") else {
                     throw JimakuError("\(option) の値を指定する．")
                 }
@@ -192,6 +196,14 @@ private struct LiveOptions {
                 case "--speech-model": speechName = value
                 case "--speech-device": speechDevice = value
                 case "--speech-keywords": keywords = URL(fileURLWithPath: value)
+                case "--segmentation":
+                    guard segmentation == nil else { throw JimakuError("--segmentation の指定が重複している．") }
+                    segmentation = value
+                case "--window", "--context":
+                    guard let seconds = Int(value), (0...30).contains(seconds) else {
+                        throw JimakuError("\(option) には30以下の非負の整数秒を指定する．")
+                    }
+                    if option == "--window" { window = seconds } else { context = seconds }
                 case "--draft-model":
                     guard !value.isEmpty else { throw JimakuError("--draft-model の値を指定する．") }
                     draftModel = value
@@ -223,6 +235,9 @@ private struct LiveOptions {
             if benchmark == .offline && (draftsOverride == true || draftModel != nil) {
                 throw JimakuError("--benchmark offline は確定認識のみを計測する．")
             }
+        }
+        if segmentation == "long-form", engine == .speechcpp, speechName == nil {
+            speechName = SpeechModel.transcribe.rawValue
         }
         if engine == .speechcpp {
             guard let name = speechName ?? defaults?.speechModel,
@@ -275,6 +290,33 @@ private struct LiveOptions {
         let supported = ["en", "ja"]
         guard (source == "auto" || supported.contains(source)), target.map({ $0 == "auto" || supported.contains($0) }) ?? true else {
             throw JimakuError("認識言語は auto・en・ja，翻訳先は auto・en・ja・off を指定する．")
+        }
+        if let segmentation {
+            guard defaults != nil, !wholeFile, !record, !mic, file == nil, save == nil, !checkAudio,
+                  draftsOverride != true, draftModel == nil, !translateFinalOnly, target == nil else {
+                throw JimakuError("--segmentation は reprocess 専用です．--to off を指定し，--whole-file，暫定認識，入力・保存先の指定を外す．")
+            }
+            switch segmentation {
+            case "fixed":
+                guard engine == .cohere || speech?.model == .cohere else {
+                    throw JimakuError("--segmentation fixed には Cohere Full を指定する．")
+                }
+                recordingPlan = try RecordingPlan(window: window ?? 24, context: context ?? 3)
+            case "long-form":
+                guard speech?.model == .transcribe else {
+                    throw JimakuError("--segmentation long-form には --engine speechcpp を指定する．")
+                }
+                recordingPlan = .longForm
+            default:
+                throw JimakuError("--segmentation には fixed または long-form を指定する．")
+            }
+            enableVad = false
+        }
+        if segmentation != "fixed", window != nil || context != nil {
+            throw JimakuError("--window と --context は --segmentation fixed 専用です．")
+        }
+        if speech?.model == .transcribe, segmentation != "long-form" {
+            throw JimakuError("Nemotron Transcribe は reprocess --segmentation long-form 専用です．")
         }
         if wholeFile {
             guard defaults != nil else { throw JimakuError("--whole-file は reprocess 専用のオプションです．") }
@@ -372,6 +414,7 @@ struct Jimaku {
             jimaku reprocess DIRECTORY [--engine whispercpp|cohere|speechcpp] [--from auto|en|ja]
                    [--to auto|en|ja|off] [--speakers|--no-speakers] [--json] [--timing]
                    [--machine-readable] [--whole-file] [--cohere-transcript-mode verbatim|clean]
+                   [--segmentation fixed|long-form] [--window SECONDS] [--context SECONDS]
 
             Use --engine cohere --draft-model nano for Nano drafts.
             Cohere transcript mode defaults to verbatim.
@@ -509,7 +552,7 @@ private final class LiveSession {
         userQuit = true
         interrupted = true
         input?.stop()
-        if input == nil {
+        if input == nil || options.recordingPlan != nil {
             if let worker = mlx { Task { await worker.stop() } }
             if let asr = asrWorker { Task { await asr.stop() } }
         }
@@ -552,7 +595,7 @@ private final class LiveSession {
                 self.interrupted = true
                 self.input?.stop()
                 self.wholeFileAudio?.stopSegmentation()
-                if self.input == nil {
+                if self.input == nil || self.options.recordingPlan != nil {
                     if let worker = self.mlx { Task { await worker.stop() } }
                     if let asr = self.asrWorker { Task { await asr.stop() } }
                 }
@@ -623,7 +666,9 @@ private final class LiveSession {
                 input: options.file != nil ? "file" : options.mic ? "microphone" : "system",
                 language: options.source, target: options.target, engine: options.engine, record: options.record,
                 speakers: options.speakers, reprocessOf: options.reprocessOf,
-                segmentation: options.wholeFile ? "whole-file" : nil, speech: options.speech
+                segmentation: options.wholeFile ? "whole-file" : options.recordingPlan?.name,
+                speech: options.speech, plan: options.recordingPlan,
+                transcriptMode: options.cohereTranscriptMode
             )
         }
         diagnostics = BackendDiagnostics(sessionDirectory: storage?.directory, machineReadable: options.machineReadable)
@@ -648,9 +693,9 @@ private final class LiveSession {
     private func stream(storage: SessionStorage?) async throws {
         let state = stateDirectory
         let models = state.appendingPathComponent("models")
-        if options.wholeFile {
+        if options.wholeFile || options.recordingPlan != nil {
             wholeFileAudio = try WholeFileAudio(
-                state: state, models: models,
+                state: state, models: models, useSilero: options.wholeFile,
                 errorOutput: diagnostics?.processStandardError ?? .standardError
             )
         }
@@ -783,7 +828,7 @@ private final class LiveSession {
                 translationSettings: translationSettings, onTiming: timingHandler
             )
         }
-        let speakers = options.speakers ? storage.map {
+        let speakers = options.speakers && options.recordingPlan != .longForm ? storage.map {
             SpeakerAnalysis(state: state, storage: $0, diagnostics: diagnostics)
         } : nil
         var children: [pid_t] = []
@@ -804,7 +849,8 @@ private final class LiveSession {
         if let wholeFileAudio {
             do {
                 try await processWholeFile(
-                    wholeFileAudio, source: source, session: session, storage: storage, speakers: speakers
+                    wholeFileAudio, source: source, session: session, storage: storage, speakers: speakers,
+                    recognizer: recognizer
                 )
             } catch {
                 try await speakers?.finish()
@@ -888,7 +934,7 @@ private final class LiveSession {
 
     private func processWholeFile(
         _ audio: WholeFileAudio, source: any AudioInput, session: CaptionSession,
-        storage: SessionStorage?, speakers: SpeakerAnalysis?
+        storage: SessionStorage?, speakers: SpeakerAnalysis?, recognizer: ASRWorkerRecognizer
     ) async throws {
         defer { source.stop() }
         diagnostic("録音全体を読み込み，発話区間を確定する．")
@@ -899,6 +945,33 @@ private final class LiveSession {
         }
         guard !interrupted else { return }
         let started = ContinuousClock.now
+        if let plan = options.recordingPlan, let storage {
+            let pass = try RecordingPass(
+                audio: audio, recognizer: recognizer, storage: storage, plan: plan,
+                speakers: plan == .longForm && options.speakers
+            )
+            let encoder = JSONEncoder()
+            do {
+                try await pass.run(interrupted: { self.interrupted }) { caption in
+                    try storage.append(caption)
+                    if options.machineReadable { return }
+                    if options.json {
+                        var row = try encoder.encode(caption)
+                        row.append(10)
+                        try FileHandle.standardOutput.write(contentsOf: row)
+                    } else {
+                        print(caption.source)
+                    }
+                }
+            } catch {
+                if interrupted { return }
+                throw error
+            }
+            if options.timing {
+                diagnostic("[timing] segmentation \(plan.name) elapsed=\(started.duration(to: .now))")
+            }
+            return
+        }
         let utterances: [Range<Int>]
         do {
             utterances = try await audio.utterances()

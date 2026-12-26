@@ -28,6 +28,24 @@ void rejects(const std::string& data) {
 }  // namespace
 
 int main() {
+    // A recording may own only the last sample, not a whole millisecond.
+    std::string tail = "OPAL";
+    for (auto value : {1u, 0u, 321u, 0u, 0u, kRecording | 2u, 0u, 20u, 21u, 0u, 0u}) u32(tail, value);
+    tail.append(321 * sizeof(float), '\0');
+    std::istringstream tail_input(tail);
+    Window tail_window;
+    assert(read_window(tail_input, tail_window));
+    assert(tail_window.samples.size() == 321);
+    auto oversized = frame();
+    oversized[27] = 0;
+    oversized[24] = static_cast<char>(kRecording | 2u);
+    oversized[36] = 21;
+    rejects(oversized);
+    std::istringstream wrong_kind(frame());
+    try {
+        read_window(wrong_kind, tail_window, false, true);
+        assert(false);
+    } catch (const std::runtime_error&) {}
     Cursor cursor;
     Window draft;
     draft.header.epoch = 2;

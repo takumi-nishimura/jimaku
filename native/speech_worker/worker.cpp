@@ -3,6 +3,7 @@
 
 #include <iostream>
 #include <memory>
+#include <iomanip>
 #include <string_view>
 
 namespace {
@@ -18,6 +19,7 @@ struct Options {
     std::string device = "auto";
     std::string transcript_mode;
     std::string stream;
+    bool long_form = false;
 };
 
 Options parse(int argc, char** argv) {
@@ -31,6 +33,7 @@ Options parse(int argc, char** argv) {
         else if (key == "--device") options.device = value;
         else if (key == "--transcript-mode") options.transcript_mode = value;
         else if (key == "--stream") options.stream = value;
+        else if (key == "--long-form") options.long_form = std::string_view(value) == "true";
         else throw std::runtime_error("unknown option");
     }
     if (options.path.empty()) throw std::runtime_error("missing model");
@@ -79,31 +82,73 @@ public:
     }
 };
 
-std::string owned_text(const speech_result* result, const Window& window, Boundary& boundary) {
+struct Piece {
+    double start, end;
+    std::string text;
+    int speaker = -1;
+    bool suspect = false;
+};
+
+std::string owned_text(const speech_result* result, const Window& window, Boundary& boundary,
+                       bool long_form, std::vector<Piece>& pieces) {
     if (!result || speech_result_stop(result) != SPEECH_STOP_COMPLETE) {
         throw std::runtime_error("recognition stopped before completion");
     }
     const std::string full = speech_result_text(result);
-    if (!window.meta.has_boundary_context() || full.empty()) return full;
+    const bool recorded = window.meta.flags & kRecording;
+    const bool trim = window.meta.has_boundary_context();
+    if ((!recorded && !trim) || full.empty()) return full;
+    if (long_form) {
+        bool suspect = false;
+        for (size_t i = 0; i < speech_result_token_count(result); ++i) {
+            double start = 0, end = 0;
+            const char* text = nullptr;
+            check(speech_result_token(result, i, &start, &end, &text));
+            if (end - start > 2.5) suspect = true;
+        }
+        for (size_t i = 0; i < speech_result_segment_count(result); ++i) {
+            double start = 0, end = 0;
+            const char* text = nullptr;
+            check(speech_result_segment(result, i, &start, &end, &text));
+            pieces.push_back({start, end, text, speech_result_segment_speaker(result, i), suspect});
+        }
+        return full;
+    }
     const auto count = speech_result_token_count(result);
+    // A failed forced alignment cannot assign context to a caption. Ask the
+    // recording pass to retry the owned audio alone, never emit adjacent text.
+    if (!count && recorded) return trim ? "" : full;
     if (count == 0) throw std::runtime_error("untimed boundary text");
     const auto base = static_cast<int64_t>(window.header.start_ns / 1000);
     const auto from = base + window.meta.span_start_ms * 1000LL;
     const auto to = base + window.meta.span_end_ms * 1000LL;
     std::vector<Token> tokens;
+    std::vector<std::pair<double, double>> times;
     for (size_t i = 0; i < count; ++i) {
         double start = 0, end = 0;
         const char* text = nullptr;
         check(speech_result_token(result, i, &start, &end, &text));
         const auto midpoint = base + std::llround((start + end) * 500000);
         tokens.push_back({midpoint, text});
+        if (recorded) times.emplace_back(start, end);
     }
-    auto first = lower_bound(tokens, from);
-    const auto last = lower_bound(tokens, to);
+    auto first = trim ? lower_bound(tokens, from) : 0;
+    const auto last = trim ? lower_bound(tokens, to) : tokens.size();
     if (window.meta.span_start_ms) first = boundary.align(tokens, first, from);
     if (!window.meta.is_draft()) boundary.remember(tokens, last, to);
     std::string selected;
-    for (size_t i = first; i < last; ++i) selected += tokens[i].text;
+    for (size_t i = first; i < last; ++i) {
+        selected += tokens[i].text;
+        if (!recorded) continue;
+        const auto [start, end] = times[i];
+        if (pieces.empty() || start - pieces.back().end >= 0.6) {
+            pieces.push_back({start, end, tokens[i].text});
+        } else {
+            pieces.back().text += tokens[i].text;
+            pieces.back().end = std::max(pieces.back().end, end);
+        }
+        if (end - start > 2.5) pieces.back().suspect = true;
+    }
     return selected;
 }
 
@@ -112,7 +157,7 @@ void serve(speech_model* model, const Options& options) {
     Window window;
     Boundary boundary;
     Stream stream;
-    while (read_window(std::cin, window, !options.stream.empty())) {
+    while (read_window(std::cin, window, !options.stream.empty(), options.long_form)) {
         speech_request* raw = nullptr;
         check(speech_request_new(model, &raw));
         std::unique_ptr<speech_request, decltype(&speech_request_free)> request(raw, speech_request_free);
@@ -126,23 +171,47 @@ void serve(speech_model* model, const Options& options) {
             check(speech_request_set_string(raw, SPEECH_OPT_TRANSCRIPT_MODE, options.transcript_mode.c_str()));
         }
         std::string text;
+        std::string untrimmed;
+        std::vector<Piece> pieces;
         if (!options.stream.empty()) {
             text = stream.accept(window, raw, options, language);
         } else {
-            if (window.meta.has_boundary_context()) {
+            if (window.meta.has_boundary_context() || (window.meta.flags & kRecording)) {
                 check(speech_request_set_bool(raw, SPEECH_OPT_TIMESTAMPS, 1));
+            }
+            if (window.meta.flags & kSpeakers) {
+                check(speech_request_set_bool(raw, SPEECH_OPT_SPEAKERS, 1));
             }
             check(speech_request_set_audio(raw, window.samples.data(), window.samples.size(), wire::kSampleRate));
             check(speech_transcribe(raw));
             const auto* result = speech_request_result(raw);
-            text = owned_text(result, window, boundary);
+            text = owned_text(result, window, boundary, options.long_form, pieces);
+            if ((window.meta.flags & kRecording) && window.meta.has_boundary_context()) {
+                untrimmed = speech_result_text(result);
+            }
             if (language == "auto") {
                 language = speech_result_language_count(result) ? speech_result_language(result, 0) : "";
             }
         }
         if (!text.empty()) {
             std::cout << R"({"type":"segment","job_id":)" << window.header.job_id
-                      << R"(,"raw_text":")" << wire::json_escape(text) << "\"}\n";
+                      << R"(,"raw_text":")" << wire::json_escape(text) << '"';
+            if (!untrimmed.empty()) {
+                std::cout << R"(,"untrimmed":")" << wire::json_escape(untrimmed) << '"';
+            }
+            if (!pieces.empty()) {
+                std::cout << R"(,"pieces":[)";
+                for (size_t i = 0; i < pieces.size(); ++i) {
+                    const auto& piece = pieces[i];
+                    if (i) std::cout << ',';
+                    std::cout << R"({"start":)" << std::setprecision(12) << piece.start
+                              << R"(,"end":)" << piece.end << R"(,"speaker":)" << piece.speaker
+                              << R"(,"suspect":)" << (piece.suspect ? "true" : "false")
+                              << R"(,"word":")" << wire::json_escape(piece.text) << R"("})";
+                }
+                std::cout << ']';
+            }
+            std::cout << "}\n";
         }
         std::cout << wire::build_chunk_done(window.header.job_id, text.empty() ? 0 : 1, language) << std::endl;
     }

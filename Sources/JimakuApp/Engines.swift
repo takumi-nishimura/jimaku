@@ -20,6 +20,7 @@ enum SpeechModel: String, CaseIterable {
     case nano = "cohere-transcribe-2.0-nano"
     case haas = "haas-ja-v1.5"
     case nemotron = "nemotron-3.5-asr-streaming-0.6b"
+    case transcribe = "nemotron-3.5-transcribe"
     case kanaria = "kanaria-v1.0"
 
     var japaneseOnly: Bool { self == .kanaria || self == .haas }
@@ -48,6 +49,7 @@ struct SpeechOptions {
         var args = ["--model", weights.path, "--language", selected.japaneseOnly ? "ja" : language, "--device", device]
         if selected.isCohere { args += ["--transcript-mode", mode.rawValue] }
         if streaming { args += ["--stream", selected == .haas ? "haas" : "nemotron"] }
+        if selected == .transcribe { args += ["--long-form", "true"] }
         child.arguments = args
         return child
     }
@@ -87,6 +89,8 @@ actor ASRWorkerRecognizer: ContextualSpeechRecognizer, ForcedBoundarySpeechRecog
         let language: String?
         let continuation_text: String?
         let continuation_end_ms: Int?
+        let pieces: [RecordingPiece]?
+        let untrimmed: String?
     }
 
     private final class Connection {
@@ -125,6 +129,8 @@ actor ASRWorkerRecognizer: ContextualSpeechRecognizer, ForcedBoundarySpeechRecog
     private static let flagCohereJapanese: UInt32 = 1 << 4
     private static let flagCohereEnglish: UInt32 = 1 << 5
     private static let flagCompleteForcedBoundary: UInt32 = 1 << 6
+    private static let flagRecording: UInt32 = 1 << 7
+    private static let flagSpeakers: UInt32 = 1 << 8
     private static let maxPromptBytes = 4096
 
     private let primary: Connection
@@ -326,15 +332,20 @@ actor ASRWorkerRecognizer: ContextualSpeechRecognizer, ForcedBoundarySpeechRecog
     }
 
     func recognize(_ window: AudioWindow, prompt: String) async throws -> String {
-        try await transcribe(window, prompt: prompt).text
+        try await transcribe(window, prompt: prompt).speech.text
     }
 
     func recognizeWithLanguage(_ window: AudioWindow) async throws -> DetectedSpeech {
-        try await transcribe(window, prompt: "")
+        try await transcribe(window, prompt: "").speech
     }
 
     func recognizeCompletingForcedBoundary(_ window: AudioWindow) async throws -> DetectedSpeech {
-        try await transcribe(window, prompt: "", completeForcedBoundary: true)
+        try await transcribe(window, prompt: "", completeForcedBoundary: true).speech
+    }
+
+    func recording(_ window: AudioWindow, speakers: Bool) async throws -> RecordingReply {
+        resetLanguageDetection()
+        return try await transcribe(window, prompt: "", recording: true, speakers: speakers)
     }
 
     func resetLanguageDetection() {
@@ -343,16 +354,19 @@ actor ASRWorkerRecognizer: ContextualSpeechRecognizer, ForcedBoundarySpeechRecog
     }
 
     private func transcribe(
-        _ window: AudioWindow, prompt: String, completeForcedBoundary: Bool = false
-    ) async throws -> DetectedSpeech {
+        _ window: AudioWindow, prompt: String, completeForcedBoundary: Bool = false,
+        recording: Bool = false, speakers: Bool = false
+    ) async throws -> RecordingReply {
         let jobID = nextJobID
         nextJobID &+= 1
         if nextJobID == 0 { nextJobID = 1 }
 
         let samples = window.samples
-        guard !samples.isEmpty else { return DetectedSpeech(text: "", language: nil) }
+        guard !samples.isEmpty else { return RecordingReply(speech: .init(text: "", language: nil)) }
 
         var flags: UInt32 = 0
+        if recording { flags |= Self.flagRecording }
+        if speakers { flags |= Self.flagSpeakers }
         if window.stage == .draft { flags |= Self.flagDraft }
         if window.hasBoundaryContext { flags |= Self.flagBoundaryContext }
         if completeForcedBoundary { flags |= Self.flagCompleteForcedBoundary }
@@ -377,7 +391,11 @@ actor ASRWorkerRecognizer: ContextualSpeechRecognizer, ForcedBoundarySpeechRecog
             let startSec = max(0.0, Double(window.span.lowerBound - window.audioStart) / rate)
             let endSec = max(startSec, Double(window.span.upperBound - window.audioStart) / rate)
             spanStartMs = UInt32((startSec * 1000.0).rounded())
-            spanEndMs = UInt32((endSec * 1000.0).rounded())
+            // The final recording span can end just one sample after a whole
+            // millisecond. Round it outwards and clip to real samples on read.
+            spanEndMs = recording
+                ? UInt32((window.span.upperBound - window.audioStart + 15) / 16)
+                : UInt32((endSec * 1000.0).rounded())
         } else {
             spanStartMs = 0
             spanEndMs = 0
@@ -417,6 +435,8 @@ actor ASRWorkerRecognizer: ContextualSpeechRecognizer, ForcedBoundarySpeechRecog
         submittedSamples += payloadCount
 
         var texts: [String] = []
+        var pieces: [RecordingPiece] = []
+        var untrimmed: String?
         var continuation: DetectedSpeech.Continuation?
         while true {
             let event = try await readEvent(from: connection)
@@ -424,6 +444,8 @@ actor ASRWorkerRecognizer: ContextualSpeechRecognizer, ForcedBoundarySpeechRecog
                 throw JimakuError("speech.cpp の認識応答が要求と一致しない．")
             }
             if event.type == "segment" {
+                if recording, let part = event.pieces { pieces += part }
+                if recording { untrimmed = event.untrimmed }
                 if let text = event.raw_text, !text.isEmpty {
                     texts.append(text)
                 }
@@ -450,11 +472,12 @@ actor ASRWorkerRecognizer: ContextualSpeechRecognizer, ForcedBoundarySpeechRecog
                 if shareDetectedLanguage, !incremental, detectedLanguage == nil {
                     detectedLanguage = language
                 }
-                return DetectedSpeech(
+                let speech = DetectedSpeech(
                     text: texts.joined().trimmingCharacters(in: .whitespacesAndNewlines),
                     language: language,
                     continuation: continuation
                 )
+                return RecordingReply(speech: speech, pieces: pieces, untrimmed: untrimmed)
             }
         }
     }

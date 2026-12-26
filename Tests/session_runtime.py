@@ -145,6 +145,9 @@ class SessionRuntimeTests(unittest.TestCase):
             for args, reason in (
                 (("--speech-model", "haas-ja-v1.5"), "--engine speechcpp"),
                 ((*cpp, "--speech-model", "../unknown"), "--speech-model"),
+                ((*cpp, "--speech-model", "nemotron-3.5-transcribe"), "long-form"),
+                (("--window", "24"), "--segmentation fixed"),
+                (("--segmentation", "fixed"), "reprocess"),
                 ((*ja, "--from", "en"), "日本語専用"),
                 ((*ja, "--draft-model", "nano"), "--draft-model"),
                 ((*ja, "--speech-device", "unknown"), "--speech-device"),
@@ -253,6 +256,108 @@ while header := incoming.read(24):
             saved = json.loads((run / "session.json").read_text())
             self.assertEqual(saved["speechModel"], "haas-ja-v1.5")
             self.assertEqual(saved["speechDevice"], "cpu")
+
+    def test_fixed_windows_recover_empty_output_without_vad_or_terminal_leaks(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            state = Path(scratch)
+            runtime = state / "speech/0.20.1"
+            runtime.mkdir(parents=True)
+            (runtime / "cohere-transcribe-2.0.gguf").touch()
+            worker = runtime / "jimaku-speech-worker"
+            worker.write_text(
+                "#!"
+                + sys.executable
+                + "\n"
+                + r"""
+import json, struct, sys
+print('{"type":"ready","vad_loaded":false}', flush=True)
+data = sys.stdin.buffer
+for index, expected in enumerate([27, 12, 12, 6]):
+    magic, job, _, count, _ = struct.unpack("<4sIIIQ", data.read(24))
+    flags, _, first, last, length, _ = struct.unpack("<6I", data.read(24))
+    assert flags & 128 and not flags & 5 and count == expected * 16000
+    assert (first,last) == [(0,24000),(0,0),(0,0),(3000,6000)][index]
+    assert len(data.read(length+count*4)) == length+count*4
+    if index in (1,3):
+        print(json.dumps({"type":"segment","job_id":job,"raw_text":"PRIVATE_TEXT"}))
+    print(json.dumps({"type":"chunk_done","job_id":job,"language":"en"}), flush=True)
+"""
+            )
+            worker.chmod(0o755)
+            source = state / "original"
+            source.mkdir()
+            metadata = {
+                "schema": 2,
+                "provider": "jimaku",
+                "input": "file",
+                "recording": True,
+                "id": "source",
+                "startedAt": "2026-01-01T00:00:00Z",
+                "speakers": False,
+                "engine": "whispercpp",
+                "language": "auto",
+                "target": "off",
+            }
+            (source / "session.json").write_text(json.dumps(metadata))
+            (source / "end.json").write_text('{"status":"complete"}')
+            with wave.open(str(source / "audio.caf"), "wb") as audio:
+                audio.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+                audio.writeframes(array.array("h", [45, -45] * (27 * 8000)).tobytes())
+            command = [
+                str(APP_BINARY),
+                "reprocess",
+                str(source),
+                "--engine",
+                "speechcpp",
+                "--speech-model",
+                "cohere-transcribe-2.0",
+                "--segmentation",
+                "fixed",
+                "--machine-readable",
+            ]
+            env = {**os.environ, "JIMAKU_STATE": scratch}
+            bad = subprocess.run(
+                [*command, "--window", "25"],
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=15,
+            )
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertFalse((source / "reprocessed").exists())
+            result = subprocess.run(
+                command, env=env, text=True, capture_output=True, timeout=15
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("PRIVATE_TEXT", result.stdout + result.stderr)
+            self.assertNotIn(scratch, result.stdout + result.stderr)
+            self.assertEqual(
+                json.loads(result.stdout.splitlines()[-1])["coverageSeconds"], 27
+            )
+            run = next((source / "reprocessed").iterdir())
+            events = watch(run, 0, 0, 100)["events"]
+            self.assertEqual(
+                [e["source"] for e in events if e["kind"] == "utterance"],
+                ["PRIVATE_TEXT"] * 2,
+            )
+            self.assertEqual(
+                [
+                    (e["start"], e["end"])
+                    for e in events
+                    if e["kind"] == "recognition_review"
+                ],
+                [(12.5, 24)],  # Exclude the 0.5 s uncertainty margin of the preceding line.
+            )
+            self.assertFalse(any(e["kind"] == "input_unprocessed" for e in events))
+            attempts = [
+                json.loads(line)
+                for line in (run / "recognition.jsonl").read_text().splitlines()
+            ]
+            self.assertTrue(attempts[0]["useRetries"])
+            self.assertEqual(attempts[0]["primary"]["warning"], "empty")
+            self.assertEqual(
+                json.loads((source / "session.json").read_text()), metadata
+            )
 
     def test_streamed_deltas_use_per_turn_language_and_private_dictionary(self):
         with tempfile.TemporaryDirectory() as scratch:

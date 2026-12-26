@@ -11,7 +11,7 @@ import unicodedata
 from contextlib import redirect_stdout
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Protocol, TextIO, TypedDict
+from typing import BinaryIO, NotRequired, Protocol, TextIO, TypedDict
 
 SAMPLE_RATE = 16_000
 HEADER = struct.Struct("<4sIIIQ")
@@ -21,6 +21,7 @@ REDETECT_LANGUAGE = 1 << 3
 COHERE_JAPANESE = 1 << 4
 COHERE_ENGLISH = 1 << 5
 COMPLETE_FORCED_BOUNDARY = 1 << 6
+RECORDING = 1 << 7
 LANGUAGE_HINTS = {0: None, COHERE_JAPANESE: "ja", COHERE_ENGLISH: "en"}
 MAX_CONTINUATION_MS = 600
 MAX_CONTINUATION_WORDS = 3
@@ -36,12 +37,14 @@ class Request:
     redetect_language: bool
     language_hint: str | None = None
     complete_forced_boundary: bool = False
+    recording: bool = False
 
 
 class Word(TypedDict):
     word: str
     start: float
     end: float
+    suspect: NotRequired[bool]
 
 
 class TimedSegment(TypedDict):
@@ -117,6 +120,7 @@ def read_request(stream: BinaryIO) -> Request | None:
         bool(flags & REDETECT_LANGUAGE),
         LANGUAGE_HINTS[hint],
         bool(flags & COMPLETE_FORCED_BOUNDARY),
+        bool(flags & RECORDING),
     )
 
 
@@ -224,13 +228,48 @@ def complete_boundary(
     return None
 
 
+def timed_pieces(
+    segments: list[TimedSegment], first: float, last: float, separator: str
+) -> list[Word]:
+    """Preserve punctuation while splitting only at pauses inside the owned span."""
+    pieces: list[Word] = []
+    for segment in segments:
+        words = [w for w in segment["words"] if first <= midpoint(w) < last]
+        group = 0
+        lower = first
+        for index, word in enumerate(words):
+            if index + 1 < len(words) and words[index + 1]["start"] - word["end"] < 0.6:
+                continue
+            upper = midpoint(words[index + 1]) if index + 1 < len(words) else last
+            text = trim_segment(segment, lower, upper, separator)
+            if text:
+                pieces.append(
+                    {
+                        "word": text,
+                        "start": max(first, words[group]["start"]),
+                        "end": min(last, word["end"]),
+                        "suspect": any(
+                            w["end"] - w["start"] > 2.5
+                            for w in words[group : index + 1]
+                        ),
+                    }
+                )
+            lower = upper
+            group = index + 1
+    return pieces
+
+
 def recognize(
-    request: Request, generate: Generate, language: str
+    request: Request,
+    generate: Generate,
+    language: str,
+    pieces: list[Word] | None = None,
+    context: dict[str, str] | None = None,
 ) -> tuple[str, Continuation | None]:
     first, last = request.span
     if first == last:
         return "", None
-    if first == 0 and last * 4 == len(request.pcm):
+    if not request.recording and first == 0 and last * 4 == len(request.pcm):
         text = generate(
             request.pcm, language=language, word_timestamps=False
         ).text.strip()
@@ -262,6 +301,17 @@ def recognize(
                 for segment in result.segments
             ]
             text = separator.join(part for part in parts if part)
+            if request.recording and pieces is not None:
+                pieces.extend(
+                    timed_pieces(
+                        result.segments,
+                        first / SAMPLE_RATE,
+                        last / SAMPLE_RATE,
+                        separator,
+                    )
+                )
+                if context is not None and (first > 0 or last * 4 < len(request.pcm)):
+                    context["untrimmed"] = result.text
             continuation = None
             completion_script = script
             if language != "auto" and inferred_script not in (None, language):
@@ -294,7 +344,11 @@ def serve(
         if request.redetect_language:
             cached = None
         hint = request.language_hint if language == "auto" else None
-        text, continuation = recognize(request, generate, hint or cached or language)
+        pieces: list[Word] = []
+        context: dict[str, str] = {}
+        text, continuation = recognize(
+            request, generate, hint or cached or language, pieces, context
+        )
         done: dict[str, object] = {
             "type": "chunk_done",
             "job_id": request.job_id,
@@ -309,6 +363,8 @@ def serve(
                     "raw_text": text,
                     "start_s": request.span[0] / SAMPLE_RATE,
                     "end_s": request.span[1] / SAMPLE_RATE,
+                    **({"pieces": pieces} if request.recording else {}),
+                    **context,
                     **(continuation or {}),
                 }
             )

@@ -22,6 +22,7 @@ MODELS = (
     "cohere-transcribe-2.0-nano",
     "haas-ja-v1.5",
     "nemotron-3.5-asr-streaming-0.6b",
+    "nemotron-3.5-transcribe",
     "kanaria-v1.0",
 )
 
