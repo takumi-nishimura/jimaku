@@ -15,6 +15,7 @@ from benchmarks.fixtures import render
 from benchmarks.isolation_asr import scores
 from runtime.isolation_worker import PACKET, Utterances
 from runtime.separate import RATE, Separator, pcm16, read_pcm, samples
+from runtime.speaker_context import load_context
 
 INTRUDERS = [
     ("Daniel", "The meeting will take place at the station this afternoon"),
@@ -53,8 +54,32 @@ def interrupts(primary, unknown, gap):
     return mixed, slice(max(end, start), stop)
 
 
-def streaming(model, x, *, checks=None):
-    processor = Utterances(model.run)
+def overlap_gains(primary, other, gap, output):
+    """Measure both components inside the overlap, independently of its tail."""
+    import numpy as np
+
+    start = len(primary) + round(gap * RATE)
+    begin = max(0, start)
+    end = min(len(primary), start + len(other))
+    if end - begin < RATE // 50:
+        return None
+    # Use the same gain and the same lead-in as interrupts().
+    sources = (
+        np.stack((primary[begin:end], other[begin - start : end - start]), axis=1) / 2
+    )
+    if (np.mean(sources**2, axis=0) <= 0.002**2).any():
+        return None
+    section = output[RATE // 2 + begin : RATE // 2 + end]
+    gain, _, rank, _ = np.linalg.lstsq(sources, section, rcond=None)
+    if rank != 2:
+        return None
+    return dict(
+        samples=len(section), primaryGain=float(gain[0]), otherGain=float(gain[1])
+    )
+
+
+def streaming(model, x, *, checks=None, refine=None):
+    processor = Utterances(model.run, refine=refine)
     raw = pcm16(x).tobytes()
     out = bytearray()
 
@@ -84,6 +109,7 @@ def intrusion(run, source, cues, kind, sdk=None):
         voices = INTRUDERS
         gaps = (-1.2, -0.35, 0, 0.1, 0.65)
     n = false_side = intrusion_count = lost = evaluated = 0
+    overlaps = mixed_voice = 0
     totals = {}
     for voice, line in voices:
         other = samples(render(voice, line).tobytes())
@@ -98,6 +124,10 @@ def intrusion(run, source, cues, kind, sdk=None):
             for gap in gaps:
                 audio, exclusive = interrupts(primary, other, gap)
                 out, checks = run(audio)
+                overlap = overlap_gains(primary, other, gap, out[i])
+                if overlap is not None:
+                    overlaps += 1
+                    mixed_voice += int(abs(overlap["otherGain"]) > 0.1)
                 reference = np.linalg.norm(audio[exclusive])
                 ratio = None
                 if reference > 0:
@@ -117,6 +147,7 @@ def intrusion(run, source, cues, kind, sdk=None):
                         absentAudio=absent,
                         missing=bool(missing),
                         residualRatio=ratio,
+                        overlap=overlap,
                         **({"isolationChecks": checks} if checks is not None else {}),
                     )
                 )
@@ -152,6 +183,8 @@ def intrusion(run, source, cues, kind, sdk=None):
                 missing=lost,
                 exclusiveCases=evaluated,
                 residualAbove10Percent=intrusion_count,
+                overlapCases=overlaps,
+                overlapOtherGainAbove10Percent=mixed_voice,
                 **({"asr": totals} if totals else {}),
             )
         )
@@ -163,6 +196,7 @@ def main() -> None:
     parser.add_argument("directory", type=Path)
     parser.add_argument("--intruders", choices=("varied", "short", "replies"))
     parser.add_argument("--stream", action="store_true")
+    parser.add_argument("--speaker-context", action="store_true")
     parser.add_argument(
         "--check-asr",
         action="store_true",
@@ -178,13 +212,20 @@ def main() -> None:
     )
     if args.check_asr and not args.intruders:
         parser.error("--check-asr requires --intruders")
+    if args.speaker_context and not args.stream:
+        parser.error("--speaker-context requires --stream")
     refs = [samples(read_pcm(directory / f"ref-{s}.wav", 30)) for s in "ab"]
     model = Separator(state.resolve() / "models", refs)
+    refine = (
+        load_context(state.resolve() / "models", model.matcher, refs).refine
+        if args.speaker_context
+        else None
+    )
 
     def run(x):
         if args.stream:
             checks = []
-            return streaming(model, x, checks=checks), checks
+            return streaming(model, x, checks=checks, refine=refine), checks
         return model.run(x)[0], None
 
     cues = json.loads((directory / "turns.json").read_text())

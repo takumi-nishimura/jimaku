@@ -13,6 +13,7 @@ from benchmarks.asr import errors, score, summarize, units
 from benchmarks.duplex import score as duplex_score
 from benchmarks.duplex import turn_summary
 from benchmarks.focus import score as focus_score
+from benchmarks.isolation import overlap_gains
 from benchmarks.isolation_asr import HAAS, NANO, responses, scores
 from benchmarks.replies import measure, trial
 
@@ -21,6 +22,25 @@ from benchmarks.replies import measure, trial
     importlib.util.find_spec("numpy"), "NumPy is part of the MLX runtime"
 )
 class ReplyMeasurements(unittest.TestCase):
+    def test_interference_inside_the_overlap_is_independent_of_a_silent_tail(self):
+        import numpy as np
+
+        first = np.full(16000, 0.4, np.float32)
+        second = np.linspace(-0.7, 0.6, 6400, dtype=np.float32)
+        _, main, reply, exclusive = trial(first, second, -0.2)
+        output = 0.85 * main + 0.2 * reply
+        output[exclusive] = 0
+        measured = overlap_gains(first, second, -0.2, output)
+        self.assertIsNotNone(measured)
+        assert measured is not None
+        self.assertEqual(measured["samples"], 3200)
+        self.assertAlmostEqual(measured["primaryGain"], 0.85)
+        self.assertAlmostEqual(measured["otherGain"], 0.2)
+        for gap in (0, 0.2, -0.001):
+            self.assertIsNone(overlap_gains(first, second, gap, output))
+        self.assertIsNone(overlap_gains(first, second * 0, -0.2, output))
+        self.assertIsNone(overlap_gains(first, first, -0.2, output))
+
     def test_overlapping_primary_cannot_earn_reply_credit(self):
         import numpy as np
 

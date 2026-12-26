@@ -440,6 +440,18 @@ done
 
 `short` と `varied` は最初の日英各1文，`replies` は2文目に別の相づちを重ねる．各条件の話者側の音声を一括でNanoに渡し，日本語はHaasでも認識する．`asr` は正規化した原文に対する編集距離と脱落・挿入数，集計は不一致，挿入あり，脱落あり，空文字の件数を返す．ASRそのものによる誤りも含むため，挿入だけで他者の語が混入したとは断定できない．字幕の区切りや訳の評価は含まない．
 
+上の `--stream` に `--speaker-context` を追加すると，参照を使った再確認も含めて比較できる．`residualRatio` は未登録者だけが話す区間での出力と入力の波形ノルムの比．重複区間では，登録者側の出力を混合前の2本の波形で最小二乗近似し，登録者と未登録者の係数を `overlap.primaryGain` と `overlap.otherGain` に示す．重複が20ミリ秒未満，片方のRMSが0.002以下，または2本を独立に測れない場合は `overlap` を `null` にする．係数は音声の聞き取りやすさを示さない．
+
+短い返事の保持も調べるには，同じ言葉を登録者と未登録者が発音する条件を比べる．
+
+```sh
+./jimaku setup-speakers
+uv run --no-project --python "$python" python benchmarks/replies.py --check-asr
+uv run --no-project --python "$python" python benchmarks/replies.py --check-asr --speaker-context
+```
+
+両方に `--alternate` を付けると声，参照文，返事，重なりの長さを変える．各組は登録者の返事40件と未登録者64件．`gap` が負のときは先行文と重なり，`null` は返事のみ．`match` と `primaryMatch` は分離後の返事と先行文，`cleanMatch` と `cleanPrimaryMatch` は同じ時間位置の単独音声でのNanoの原文一致を示す．`replyGain` と `otherGain` は返事の成分がそれぞれ返事側と先行文側に，`primaryGain` は先行文の成分が先行文側にどの程度残ったかを試行全体で測った係数．`absentAudio` は不在の登録者側への出力の有無を示す．
+
 ### ビルドとテスト
 
 ソースディレクトリ内で使う場合は `./jimaku setup` でモデルを取得してビルドし，`./jimaku` で起動する．準備済みの依存を使う再ビルドは `./jimaku build` で行う．

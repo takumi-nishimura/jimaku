@@ -16,6 +16,7 @@ from benchmarks.fixtures import render
 from benchmarks.isolation import interrupts, streaming
 from benchmarks.isolation_asr import NANO, recognize
 from runtime.separate import RATE, Separator, samples
+from runtime.speaker_context import load_context
 
 # Change reply words, enrollment speakers, sentences and offsets together.
 BASE = (
@@ -156,6 +157,7 @@ def study(run, pair, gaps, sdk=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--alternate", action="store_true")
+    parser.add_argument("--speaker-context", action="store_true")
     parser.add_argument("--check-asr", action="store_true")
     args = parser.parse_args()
     os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
@@ -168,8 +170,13 @@ def main():
     gaps = (-0.23, -0.07, 0.09, 0.58) if args.alternate else (-0.16, -0.04, 0.16, 0.5)
     refs = [clip(i, voice, text) for i, (voice, text, *_) in enumerate(pair)]
     model = Separator(state.resolve() / "models", refs)
+    refine = (
+        load_context(state.resolve() / "models", model.matcher, refs).refine
+        if args.speaker_context
+        else None
+    )
     sdk = state / "speech/0.20.1" if args.check_asr else None
-    for row in study(lambda x: streaming(model, x), pair, gaps, sdk):
+    for row in study(lambda x: streaming(model, x, refine=refine), pair, gaps, sdk):
         print(json.dumps(row, ensure_ascii=False, allow_nan=False), flush=True)
 
 
