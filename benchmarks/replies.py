@@ -102,12 +102,29 @@ RESERVE = (
         ("Rishi", "Daniel", "Karen", "Samantha"),
     ),
 )
+TRANSFER = (
+    (
+        "Grandma",
+        "今から会話を始める前に声を確かめておきます",
+        "帰る前に窓を閉めてください",
+        ("了解です", "そうか", "うんうん", "まだです"),
+        ("Kyoko", "Sandy", "Reed", "Flo"),
+    ),
+    (
+        "Tessa",
+        "This recording is a short introduction before we begin the discussion.",
+        "Let us meet by the entrance after work",
+        ("I know.", "Not yet.", "Fine.", "Why not?"),
+        ("Karen", "Moira", "Daniel", "Samantha"),
+    ),
+)
 SETS = {
     "base": (BASE, (-0.16, -0.04, 0.16, 0.5)),
     "alternate": (ALTERNATE, (-0.23, -0.07, 0.09, 0.58)),
     "validation": (VALIDATION, (-0.28, -0.11, 0.21, 0.63)),
     "challenge": (CHALLENGE, (-0.2, -0.09, 0.14, 0.53)),
     "reserve": (RESERVE, (-0.25, -0.06, 0.18, 0.56)),
+    "transfer": (TRANSFER, (-0.19, -0.08, 0.11, 0.61)),
 }
 
 
