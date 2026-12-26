@@ -416,6 +416,210 @@ class ContextTests(unittest.TestCase):
         cut = profile.withheld(track)
         self.assertEqual(cut, slice(RATE + 6 * FRAME, None))
 
+    def interrupted_pair(self):
+        np = self.np
+        context = self.context([], [])
+        self.matcher.vector = lambda x: (
+            np.array([0.9, 0.1]) if x.sum() > 0 else np.array([0.1, 0.9])
+        )
+        context.profiles = tuple(
+            SimpleNamespace(accepts=lambda x: True, withheld=lambda x, **kw: None)
+            for _ in range(2)
+        )
+        tracks = np.zeros((2, 160 * FRAME), np.float32)
+        tracks[0, : 60 * FRAME] = 0.2
+        tracks[1, 60 * FRAME :] = -0.1
+        evidence = np.zeros((2, 320, 3))
+        evidence[:, :220, 0] = 0.99
+        evidence[:, 120:, 1] = 0.99
+        projection = np.zeros_like(tracks)
+        projection[0, : 90 * FRAME] = 0.15
+        return context, tracks, evidence, projection
+
+    def test_pair_extension_preserves_the_original_and_excludes_raw_tails(self):
+        np = self.np
+        context, tracks, evidence, projection = self.interrupted_pair()
+        original = tracks.copy()
+        calls = []
+
+        def retry(*, short):
+            calls.append(short)
+            return (projection * 0 if short else projection), np.ones_like(tracks)
+
+        result = context.complete_pair(tracks.sum(0), tracks, original, evidence, retry)
+        self.assertEqual(calls, [False, True])
+        np.testing.assert_array_equal(tracks, original)
+        expected = original.copy()
+        expected[0, 60 * FRAME : 90 * FRAME] = 0.15
+        np.testing.assert_array_equal(result, expected)
+        # The leading boundary must work for the other speaker as well.
+        rev = -tracks[::-1, ::-1]
+        result = context.complete_pair(
+            rev.sum(0),
+            rev,
+            rev,
+            evidence[:, ::-1, [1, 0, 2]],
+            lambda *, short: (-projection[::-1, ::-1], None),
+        )
+        np.testing.assert_array_equal(result, -expected[::-1, ::-1])
+
+    def test_pair_ending_requires_residual_agreement_and_continuous_support(self):
+        np = self.np
+        context, tracks, evidence, projection = self.interrupted_pair()
+        other = tracks[1]
+        tail = np.full_like(other, 0.01)
+        support = np.repeat(evidence[:, :, 0].min(0), sc.HOP)
+        start = 90 * FRAME
+        for strength, confidence, length in (
+            (1.2, 0.99, RATE // 4),
+            (1.0, 0.9, 0),
+            (-1, 0.99, 0),
+            (3, 0.99, 0),
+        ):
+            with self.subTest(strength=strength, confidence=confidence):
+                part = projection[0].copy()
+                support[start + FRAME] = confidence
+                context.pair_ending(
+                    other + strength * tail, other, part, tail, len(part), support
+                )
+                expected = projection[0].copy()
+                expected[start : start + length] = tail[start : start + length]
+                np.testing.assert_array_equal(part, expected)
+        # A turn boundary is a tighter limit than the maximum tail duration.
+        part = projection[0].copy()
+        context.pair_ending(other + tail, other, part, tail, start + FRAME, support)
+        np.testing.assert_array_equal(part[start : start + FRAME], tail[:FRAME])
+        self.assertFalse(part[start + FRAME :].any())
+
+    def test_pair_requires_one_sustained_overlap_and_unmodified_assignments(self):
+        context, tracks, evidence, projection = self.interrupted_pair()
+
+        def no_retry(*, short):
+            self.fail("an ambiguous or finished pair must not trigger a new separation")
+
+        short = evidence.copy()
+        short[1, 169:, 0] = 0.85
+        unknown = evidence.copy()
+        unknown[0, 180, 2] = 0.2
+        multiple = evidence.copy()
+        multiple[:, :55, 1] = 0.99
+        for scores in [None, short, unknown, multiple]:
+            with self.subTest(none=scores is None):
+                result = context.complete_pair(
+                    tracks.sum(0), tracks, tracks, scores, no_retry
+                )
+                self.assertIs(result, tracks)
+        result = context.complete_pair(
+            tracks.sum(0), tracks, projection, evidence, no_retry
+        )
+        self.assertIs(result, tracks)
+        # A pause with speech on both sides is not a missing boundary.
+        tracks[0, 105 * FRAME : 110 * FRAME] = 0.2
+        result = context.complete_pair(
+            tracks.sum(0), tracks, tracks, evidence, no_retry
+        )
+        self.assertIs(result, tracks)
+
+    def test_a_weak_other_assignment_or_a_long_single_estimate_cannot_extend_the_pair(
+        self,
+    ):
+        context, tracks, evidence, projection = self.interrupted_pair()
+        tracks[1, 60 * FRAME : 100 * FRAME] = 0.05
+        result = context.complete_pair(
+            tracks.sum(0),
+            tracks,
+            tracks,
+            evidence,
+            lambda **kw: self.fail("the other voice changed at the start"),
+        )
+        self.assertIs(result, tracks)
+        tracks[1, 60 * FRAME : 100 * FRAME] = -0.1
+        tracks[0, 40 * FRAME :] = 0
+        result = context.complete_pair(
+            tracks.sum(0),
+            tracks,
+            tracks,
+            evidence,
+            lambda *, short: (projection * 0 if short else projection, tracks * 0),
+        )
+        self.assertIs(result, tracks)
+
+    def test_a_muted_pair_side_requires_a_solo_anchor_and_agreeing_histories(self):
+        np = self.np
+        context, tracks, evidence, projection = self.interrupted_pair()
+        audio = tracks.sum(0)
+        tracks[0] = 0
+        for end in (0, 45, 90):
+            second = projection.copy()
+            second[0, end * FRAME :] = 0
+            result = context.complete_pair(
+                audio,
+                tracks,
+                tracks,
+                evidence,
+                lambda *, short: (second if short else projection, None),
+            )
+            expected = tracks.copy()
+            if end == 90:
+                expected[0] = projection[0]
+            np.testing.assert_array_equal(result, expected)
+        # Even two agreeing retries cannot create their own anchor.
+        audio[: 21 * FRAME] = 0
+        result = context.complete_pair(
+            audio,
+            tracks,
+            tracks,
+            evidence,
+            lambda **kw: self.fail("the isolated passage is under 800 ms"),
+        )
+        self.assertIs(result, tracks)
+
+    def test_a_long_existing_projection_needs_a_separate_solo_match(self):
+        context, tracks, evidence, projection = self.interrupted_pair()
+        evidence[:, 50:, 1] = 0.99
+        tracks[0] = projection[0]
+        audio = tracks.sum(0)
+
+        def confirmed(original=tracks):
+            return context.confirm_projection(
+                audio, tracks[0], 0, lambda: evidence, original
+            )
+
+        self.assertTrue(confirmed())
+        self.assertFalse(confirmed(tracks * 0))
+        evidence[:, 48:50, 1] = 0.99
+        self.assertFalse(confirmed())
+        evidence[:, 48:50, 1] = 0
+        context.profiles[0].accepts = lambda x: False
+        self.assertFalse(confirmed())
+
+    def test_post_overlap_ending_is_checked_on_unchanged_solo_samples_only(self):
+        np = self.np
+        context, tracks, evidence, _ = self.interrupted_pair()
+        cut = slice(130 * FRAME, None)
+        audio = tracks.sum(0)
+        track = tracks[1].copy()
+        with patch.object(context, "confirm_reply", return_value=True) as confirm:
+
+            def check():
+                return context.confirm_ending(
+                    audio, tracks, 1, track, cut, lambda: evidence
+                )
+
+            self.assertTrue(check())
+            signal, pair, side, scores, active = confirm.call_args.args
+            self.assertEqual(side, 1)
+            np.testing.assert_array_equal(signal, audio[cut])
+            np.testing.assert_array_equal(pair, tracks[:, cut])
+            np.testing.assert_array_equal(scores, evidence[:, 260:])
+            self.assertTrue(active.all())
+            evidence[0, 275, 2] = 0.1
+            self.assertFalse(check())
+            evidence[0, 275, 2] = 0
+            track[cut] *= 0.9
+            self.assertFalse(check())
+            confirm.assert_called_once()
+
     def test_rechecking_a_distorted_projection_never_substitutes_input_audio(self):
         np = self.np
         context = self.context([], [])

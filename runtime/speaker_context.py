@@ -539,6 +539,166 @@ class SpeakerContext:
             confirmed |= decide(scores, len(edge)) == side
         return confirmed
 
+    @staticmethod
+    def pair_span(evidence):
+        """Locate one sustained overlap agreed on by both reference orders."""
+        import numpy as np
+
+        if evidence is None or evidence[:, :, 2].max() >= 0.2:
+            return None
+        together = evidence[:, :, :2].min(axis=(0, 2)) > 0.85
+        edges = np.flatnonzero(np.diff(np.r_[False, together, False])) * HOP
+        spans = [(a, b) for a, b in edges.reshape(-1, 2) if b - a >= RATE // 2]
+        return spans[0] if len(spans) == 1 else None
+
+    def missing_edge(self, audio, track, side, evidence, span):
+        """Only fill an outside boundary of the same continuously supported turn."""
+        import numpy as np
+
+        left, right = span
+        right = min(right, len(track))
+        support = np.repeat(evidence[:, :, side].min(0) > 0.5, HOP)[: len(track)]
+        before = np.flatnonzero(~support[:left])
+        after = np.flatnonzero(~support[right:])
+        start = int(before[-1] + 1) if before.size else 0
+        stop = int(right + after[0]) if after.size else len(track)
+        anchors = np.flatnonzero(track)
+        if anchors.size:
+            first, last = anchors[0], anchors[-1] + 1
+            if first < stop and last > start:
+                if first - left >= RATE // 2:
+                    return slice(start, first)
+                if right - last >= RATE // 2:
+                    return slice(last, stop)
+            return None
+
+        # An empty track needs another identifiable solo passage within the
+        # turn. The mixture is used only for verification, never for playback.
+        solo = (evidence[:, :, side].min(0) > 0.9) & (
+            evidence[:, :, 1 - side].max(0) < 0.1
+        )
+        isolated = np.where(np.repeat(solo, HOP)[: len(audio)], audio, 0)[start:stop]
+        frames = blocks(isolated)
+        active = level(frames) > 0.002
+        if (
+            active.sum() >= 40
+            and len(list(regions(active))) == 1
+            and self.matches_solo(frames[active], side)
+            and self.profiles[side].accepts(isolated)
+        ):
+            return slice(start, stop)
+        return None
+
+    @staticmethod
+    def pair_ending(audio, other, part, tail, stop, support):
+        """Use the residual only to check an already separated ending."""
+        import numpy as np
+
+        start = int(np.flatnonzero(part)[-1]) + 1
+        end = min(stop, start + RATE // 4)
+        if start >= end:
+            return
+        section = slice(start, end)
+        if not other[section].any() or not (support[section] > 0.9).all():
+            return
+        estimate = tail[section]
+        residual = audio[section] - other[section]
+        left, right = np.linalg.norm(estimate), np.linalg.norm(residual)
+        if (
+            left > 0
+            and left / 2 <= right <= 2 * left
+            and estimate @ residual >= 0.9 * left * right
+        ):
+            part[section] = estimate
+
+    def pair_projection(self, audio, tracks, side, region, evidence, retry):
+        """Verify alternate projections and keep all previously assigned samples."""
+        import numpy as np
+
+        track = tracks[side]
+        trials = []
+        for short in (False, True):
+            verified, tails = retry(short=short)
+            proposal = verified[side]
+            part = np.zeros_like(track)
+            part[region] = proposal[region]
+            frames = blocks(part)
+            extra = frames[level(frames) > 0.002]
+            if len(extra) < 25:
+                continue
+            frames = blocks(proposal)
+            voiced = frames[level(frames) > 0.002]
+            if (
+                len(voiced) >= 40
+                and self.matches_solo(voiced, side)
+                and self.profiles[side].withheld(proposal) is None
+            ):
+                trials.append((part, extra, tails))
+
+        if not trials:
+            return None
+        part, _, tails = max(trials, key=lambda entry: len(entry[1]))
+        if len(trials) == 2:
+            x, y = trials[0][0], trials[1][0]
+            if x @ y < 0.85 * np.linalg.norm(x) * np.linalg.norm(y):
+                return None
+        elif not track.any() or not self.profiles[side].accepts(part):
+            # A weak tail must not supply the speaker evidence for an
+            # otherwise unsupported extension.
+            return None
+        if track[: region.start].any():
+            support = np.repeat(evidence[:, :, side].min(0), HOP)
+            self.pair_ending(
+                audio, tracks[1 - side], part, tails[side], region.stop, support
+            )
+        if len(trials) == 1:
+            # One history cannot populate a silent channel or supply most
+            # of a sentence. Independently verify the new portion as well.
+            known = np.count_nonzero(level(blocks(track)) > 0.002)
+            frames = blocks(part)
+            added = frames[level(frames) > 0.002]
+            if len(added) > known or not self.matches_solo(added, side):
+                return None
+
+        candidate = track + part
+        return candidate if self.profiles[side].withheld(candidate) is None else None
+
+    def complete_pair(self, audio, tracks, original, evidence, retry):
+        """Try to complete one interrupted sentence, never two at once."""
+        import numpy as np
+
+        span = self.pair_span(evidence)
+        if span is None:
+            return tracks
+        for side, track in enumerate(tracks):
+            if not np.array_equal(track, original[side]):
+                continue
+            other = tracks[1 - side]
+            if np.count_nonzero(level(blocks(original[1 - side])) > 0.002) < 25:
+                continue
+            region = self.missing_edge(audio, track, side, evidence, span)
+            if (
+                region is None
+                or not other[
+                    max(span[0], region.start) : min(span[1], region.stop)
+                ].any()
+            ):
+                continue
+            # A mixture misidentified as the other participant can carry
+            # a third voice. Check both ends of that assignment first.
+            frames = blocks(other)
+            voiced = frames[level(frames) > 0.002]
+            if len(voiced) < 25 or not self.matches_solo(voiced, 1 - side):
+                continue
+            candidate = self.pair_projection(
+                audio, tracks, side, region, evidence, retry
+            )
+            if candidate is not None:
+                result = tracks.copy()
+                result[side] = candidate
+                return result
+        return tracks
+
     def confirm_reply(self, audio, tracks, side, evidence, active):
         """Check an existing short projection against one continuous activity span."""
         import numpy as np
@@ -617,27 +777,51 @@ class SpeakerContext:
         mask = (
             np.repeat(solo, HOP)[: len(audio)] & np.repeat(active, FRAME)[: len(audio)]
         )
-        original = np.where(mask, audio, 0)
-        frames = blocks(original)
+        clean = np.where(mask, audio, 0)
+        frames = blocks(clean)
         selected = level(frames) > 0.002
-        # A brief overlap can start earlier than the acoustic onset. Require
-        # a solo majority and also check support through the remaining audio.
         present = np.maximum.reduceat(support, np.arange(0, len(support), 2)) >= 0.5
-        if (
-            selected.sum() < 40
-            or 3 * selected.sum() < 2 * active.sum()
-            or (active & ~present).sum() >= 3
-            or len(list(regions(selected))) != 1
-        ):
+        if (active & ~present).sum() >= 3 or len(list(regions(selected))) != 1:
             return False
+        if selected.sum() < 40 or 3 * selected.sum() < 2 * active.sum():
+            # When overlap occupies most of an existing projection, require
+            # the entire voice, its edges and a separate 500 ms solo match.
+            span = self.pair_span(evidence)
+            if selected.sum() < 25 or span is None or not track[slice(*span)].any():
+                return False
+            if not self.matches_solo(blocks(track)[active], side):
+                return False
+            if not np.array_equal(track, original[side]):
+                prior = blocks(original[side])
+                voiced = prior[level(prior) > 0.002]
+                if len(voiced) < 40 or not self.matches_solo(voiced, side):
+                    return False
         projection = track[mask]
         source = audio[mask]
         scale = np.linalg.norm(projection) * np.linalg.norm(source)
         if not scale > 0 or projection @ source < 0.9 * scale:
             return False
-        return self.profiles[side].accepts(original) and self.matches_solo(
+        return self.profiles[side].accepts(clean) and self.matches_solo(
             frames[selected], side
         )
+
+    def confirm_ending(self, audio, tracks, side, track, cut, observe):
+        """Check a detached solo ending independently of the earlier overlap."""
+        import numpy as np
+
+        if not np.array_equal(track[cut], tracks[side, cut]):
+            return False
+        active = level(blocks(track[cut])) > 0.002
+        if active.sum() < 25:
+            return False
+        evidence = observe()
+        span = self.pair_span(evidence)
+        if span is None or span[1] > cut.start:
+            return False
+        scores = evidence[:, cut.start // HOP :]
+        if scores[:, :, [1 - side, 2]].max() >= 0.1:
+            return False
+        return self.confirm_reply(audio[cut], tracks[:, cut], side, scores, active)
 
     def reply(self, audio, tracks, evidence):
         """Consider one brief residual only on a still empty side."""
@@ -802,6 +986,8 @@ class SpeakerContext:
                 adjusted = self.opening(audio, adjusted, evidence, retry)
                 if len(views) > 1:
                     adjusted = damp_intrusion(audio, adjusted, evidence, tracks)
+        if retry is not None:
+            adjusted = self.complete_pair(audio, adjusted, tracks, observe(), retry)
         # A veto must not make the same samples available for re-attribution.
         for side, profile in enumerate(self.profiles):
             track = adjusted[side]
@@ -809,6 +995,12 @@ class SpeakerContext:
                 self.confirm_projection, audio, track, side, observe, tracks
             )
             cut = profile.withheld(track, confirm=confirm)
+            if (
+                cut is not None
+                and cut.start is not None
+                and self.confirm_ending(audio, tracks, side, track, cut, observe)
+            ):
+                cut = None
             if cut is not None:
                 if adjusted is tracks:
                     adjusted = tracks.copy()
