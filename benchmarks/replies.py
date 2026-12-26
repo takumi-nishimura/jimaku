@@ -18,7 +18,7 @@ from benchmarks.asr import units
 from benchmarks.fixtures import render
 from benchmarks.isolation import interrupts, streaming
 from benchmarks.isolation_asr import NANO, recognize
-from runtime.separate import RATE, Separator, pcm16, samples
+from runtime.separate import FRAME, RATE, Separator, pcm16, samples
 from runtime.speaker_context import load_context
 
 # Change reply words, enrollment speakers, sentences and offsets together.
@@ -218,14 +218,15 @@ def clip(side, name, text):
     return samples(render(name, text).tobytes())
 
 
-def trial(first, reply, gap):
+def trial(first, reply, gap, *, lead_samples=0):
     """Return time-aligned clean components at the exact levels in the mix."""
     import numpy as np
 
     primary = np.empty(0, np.float32) if gap is None else first
-    audio, exclusive = interrupts(primary, reply, gap or 0)
+    offset = RATE // 2 + lead_samples
+    audio, exclusive = interrupts(primary, reply, gap or 0, offset=offset)
     main = np.zeros_like(audio)
-    main[RATE // 2 : RATE // 2 + len(primary)] = primary / 2
+    main[offset : offset + len(primary)] = primary / 2
     return audio, main, audio - main, exclusive
 
 
@@ -344,7 +345,7 @@ def recognition(language, script, clean, observed, *, primary=False):
     )
 
 
-def openings(run, pair, gaps, sdk=None, *, source=None):
+def openings(run, pair, gaps, sdk=None, *, source=None, lead_samples=0):
     """Swap the opening voice, keeping the reply and its timing unchanged."""
     source = source or clip
     for side, (voice, _, sentence, _, outsiders) in enumerate(pair):
@@ -357,11 +358,16 @@ def openings(run, pair, gaps, sdk=None, *, source=None):
             first = source(side, name, sentence)
             for gap in (None, gaps[0], gaps[2]):
                 if gap is None:
-                    audio, second, start, exclusive = trial(None, first, None)
+                    audio, second, start, exclusive = trial(
+                        None, first, None, lead_samples=lead_samples
+                    )
                 else:
-                    audio, start, second, _ = trial(first, reply, gap)
-                    end = RATE // 2 + len(first) + min(0, round(gap * RATE))
-                    exclusive = slice(RATE // 2, end)
+                    audio, start, second, _ = trial(
+                        first, reply, gap, lead_samples=lead_samples
+                    )
+                    offset = RATE // 2 + lead_samples
+                    end = offset + len(first) + min(0, round(gap * RATE))
+                    exclusive = slice(offset, end)
                 tracks = run(audio)
                 fit = measure(tracks, side, known, second, start, exclusive)
                 rows.append(
@@ -396,7 +402,15 @@ def openings(run, pair, gaps, sdk=None, *, source=None):
 
 
 def study(
-    run, pair, gaps, sdk=None, *, all_offsets=False, quiet_replies=False, source=None
+    run,
+    pair,
+    gaps,
+    sdk=None,
+    *,
+    all_offsets=False,
+    quiet_replies=False,
+    source=None,
+    lead_samples=0,
 ):
     source = source or clip
     for side, (name, _, _, words, strangers) in enumerate(pair):
@@ -418,7 +432,9 @@ def study(
                 # outsider at all four offsets as well as in isolation.
                 interrupt = all_offsets or speaker in (name, strangers[0])
                 for gap in (None, *gaps) if interrupt else (None,):
-                    audio, main, last, exclusive = trial(first, reply, gap)
+                    audio, main, last, exclusive = trial(
+                        first, reply, gap, lead_samples=lead_samples
+                    )
                     tracks = run(audio)
                     row = dict(
                         language=language,
@@ -527,6 +543,12 @@ def main():
     )
     parser.add_argument("--openings", action="store_true")
     parser.add_argument(
+        "--lead-samples",
+        type=int,
+        default=0,
+        help=f"delay the whole mixture by 0 to {FRAME - 1} samples within a frame",
+    )
+    parser.add_argument(
         "--all-offsets",
         action="store_true",
         help="test all outsiders at every reply offset",
@@ -540,6 +562,8 @@ def main():
     parser.add_argument("--speaker-context", action="store_true")
     parser.add_argument("--check-asr", action="store_true")
     args = parser.parse_args()
+    if not 0 <= args.lead_samples < FRAME:
+        parser.error(f"--lead-samples must be between 0 and {FRAME - 1}")
     if args.paired and not args.speaker_context:
         parser.error("--paired requires --speaker-context")
     if args.openings and (args.all_offsets or args.quiet_replies):
@@ -564,13 +588,14 @@ def main():
     )
     sdk = state / "speech/0.20.1" if args.check_asr else None
     evaluate = (
-        partial(openings, source=source)
+        partial(openings, source=source, lead_samples=args.lead_samples)
         if args.openings
         else partial(
             study,
             all_offsets=args.all_offsets,
             quiet_replies=args.quiet_replies,
             source=source,
+            lead_samples=args.lead_samples,
         )
     )
     if args.paired:
@@ -580,6 +605,8 @@ def main():
     for row in rows:
         row["set"] = args.pair
         row["referenceSHA256"] = reference_ids
+        if args.lead_samples:
+            row["leadSamples"] = args.lead_samples
         if not args.openings:
             row["allOffsets"] = args.all_offsets
             row["replyAmplitude"] = 0.5 if args.quiet_replies else 1.0

@@ -402,6 +402,41 @@ class ReplyMeasurements(unittest.TestCase):
         self.assertIsNone(overlap_gains(first, second * 0, -0.2, output))
         self.assertIsNone(overlap_gains(first, first, -0.2, output))
 
+    def test_subframe_shift_moves_both_sources_and_the_exclusive_region_together(self):
+        import numpy as np
+
+        first = np.linspace(-0.5, 0.2, 9600, dtype=np.float32)
+        second = np.linspace(0.3, -0.4, 7200, dtype=np.float32)
+        for gap in (None, -0.2, 0.0, 0.19):
+            original = trial(first, second, gap)
+            shifted = trial(first, second, gap, lead_samples=319)
+            for before, after in zip(original[:3], shifted[:3], strict=True):
+                np.testing.assert_array_equal(after, np.pad(before, (319, 0)))
+            self.assertEqual(shifted[3].start, original[3].start + 319)
+            self.assertEqual(shifted[3].stop, original[3].stop + 319)
+
+    def test_subframe_shift_keeps_the_opener_mask_clear_of_the_reply(self):
+        import numpy as np
+
+        pair, gaps = SETS["base"]
+
+        def source(side, voice, text):
+            return np.ones(16000, np.float32)
+
+        def leak_onset(audio):
+            first = np.flatnonzero(audio)[0]
+            self.assertEqual(first, 8000 + 159)
+            tracks = np.zeros((2, len(audio)), np.float32)
+            tracks[0, first] = audio[first]
+            tracks[1, first + 16000] = 1
+            return tracks
+
+        rows = list(openings(leak_onset, pair, gaps, source=source, lead_samples=159))
+        for row in rows:
+            if not row["enrolled"]:
+                length = 16000 + min(0, round((row["gap"] or 0) * 16000))
+                self.assertAlmostEqual(row["residualRatio"], 1 / np.sqrt(length))
+
     def test_quiet_replies_change_only_the_reply_at_all_outsider_offsets(self):
         import numpy as np
 

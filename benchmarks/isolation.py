@@ -48,10 +48,9 @@ OTHER_REPLIES = [
 ]
 
 
-def interrupts(primary, unknown, gap):
+def interrupts(primary, unknown, gap, *, offset=RATE // 2):
     import numpy as np
 
-    offset = RATE // 2
     end = offset + len(primary)
     start = end + round(gap * RATE)
     if start < 0:
