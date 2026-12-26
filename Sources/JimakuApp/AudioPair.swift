@@ -45,6 +45,7 @@ struct PairTiming: Encodable {
         var repeatedFrames = 0
         var tailFrames = 0
         var peak = Float(0)
+        var peakQueuedFrames: Int?
     }
     let sampleRate = AudioPair.rate
     var frames = 0
@@ -211,8 +212,8 @@ final class PairedInput {
             watchdog.cancel()
             stop()
         }
-        var left = local.samples.makeAsyncIterator()
-        var right = peer?.samples.makeAsyncIterator()
+        var left = local.pairedPackets.makeAsyncIterator()
+        var right = peer?.pairedPackets.makeAsyncIterator()
         guard let first = try await left.next() else {
             throw JimakuError("音声入力からデータを受信できなかった．")
         }
@@ -242,9 +243,11 @@ final class PairedInput {
             }
         }
         if stalled { throw JimakuError("音声入力が5秒以上停止した．") }
-        if let isolation { return try await isolation.finish(aligner.timing, deliver: deliver) }
-        for output in filter?.finish() ?? [] { try await deliver(output) }
         var timing = aligner.timing
+        timing.local.peakQueuedFrames = local.backlog?.peak
+        timing.peer.peakQueuedFrames = peer?.backlog?.peak
+        if let isolation { return try await isolation.finish(timing, deliver: deliver) }
+        for output in filter?.finish() ?? [] { try await deliver(output) }
         timing.bleed = filter?.counts
         return timing
     }

@@ -7,6 +7,7 @@ import Foundation
 @MainActor
 final class DeviceInput: AudioInput {
     let samples: AsyncThrowingStream<AudioPacket, Error>
+    let backlog: CaptureBacklog? = CaptureBacklog()
     private let sink: AsyncThrowingStream<AudioPacket, Error>.Continuation
     private let device: AudioObjectID
     private var ioProc: AudioDeviceIOProcID?
@@ -18,7 +19,7 @@ final class DeviceInput: AudioInput {
             throw JimakuError("マイクの使用が許可されていない．macOSのプライバシー設定を確認する．")
         }
         self.device = device.id
-        (samples, sink) = AsyncThrowingStream.makeStream(bufferingPolicy: .bufferingOldest(256))
+        (samples, sink) = AsyncThrowingStream.makeStream(bufferingPolicy: .bufferingOldest(CaptureBacklog.limit))
         do {
             try start(channel: channel)
         } catch {
@@ -39,6 +40,7 @@ final class DeviceInput: AudioInput {
         let clock = CaptureClock()
         let resampler = try MonoResampler(rate: rate)
         let continuation = sink
+        let backlog = backlog
         let queue = DispatchQueue(label: "jimaku.device-input.\(device).\(channel)")
         let status = AudioDeviceCreateIOProcIDWithBlock(&ioProc, device, queue) { _, input, inputTime, _, _ in
             let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
@@ -66,7 +68,9 @@ final class DeviceInput: AudioInput {
                         mono, hostTime: stamp.mFlags.contains(.hostTimeValid) ? stamp.mHostTime : nil,
                         frames: frames, rate: rate
                     )
-                    if !mono.isEmpty, case .dropped = continuation.yield(packet) {
+                    guard !mono.isEmpty else { return }
+                    try backlog?.enqueue(mono.count)
+                    if case .dropped = continuation.yield(packet) {
                         continuation.finish(throwing: JimakuError("指定した音声入力の処理が追いつかなかった．"))
                     }
                 } catch {

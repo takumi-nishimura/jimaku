@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreAudio
 import Foundation
+import os
 
 struct JimakuError: LocalizedError {
     let message: String
@@ -16,6 +17,47 @@ struct AudioPacket: Sendable {
     let samples: [Float]
     var missingSeconds: Double? = nil
     var startSeconds: Double? = nil
+}
+
+/// Callback sizes differ between devices. Limit paired live input by time,
+/// independently of how many callbacks deliver the same amount of audio.
+final class CaptureBacklog: Sendable {
+    static let limit = 5 * AudioPair.rate
+    private struct State {
+        var queued = 0
+        var peak = 0
+        var overrun = false
+    }
+    private let state = OSAllocatedUnfairLock(initialState: State())
+    var peak: Int { state.withLock { $0.peak } }
+
+    func enqueue(_ count: Int) throws {
+        let accepted = state.withLock { value in
+            guard !value.overrun, count > 0, count <= Self.limit - value.queued else {
+                value.overrun = true
+                return false
+            }
+            value.queued += count
+            value.peak = max(value.peak, value.queued)
+            return true
+        }
+        guard accepted else { throw Self.failure }
+    }
+
+    func dequeue(_ count: Int) throws {
+        // Stop on the first read after overflow. Draining buffered packets
+        // could otherwise conceal the loss when a duration limit is reached.
+        let valid = state.withLock { value in
+            guard !value.overrun, count > 0, count <= value.queued else { return false }
+            value.queued -= count
+            return true
+        }
+        guard valid else { throw Self.failure }
+    }
+
+    private static var failure: JimakuError {
+        JimakuError("双方向通訳で未処理の音声が5秒分の上限を超えた．")
+    }
 }
 
 final class CaptureClock {
@@ -44,20 +86,35 @@ final class CaptureClock {
 @MainActor
 protocol AudioInput: AnyObject {
     var samples: AsyncThrowingStream<AudioPacket, Error> { get }
+    var backlog: CaptureBacklog? { get }
     func stop()
+}
+
+extension AudioInput {
+    var backlog: CaptureBacklog? { nil }
+
+    var pairedPackets: AsyncThrowingMapSequence<AsyncThrowingStream<AudioPacket, Error>, AudioPacket> {
+        let backlog = backlog
+        return samples.map { packet in
+            try backlog?.dequeue(packet.samples.count)
+            return packet
+        }
+    }
 }
 
 @MainActor
 final class SystemAudio: AudioInput {
     let samples: AsyncThrowingStream<AudioPacket, Error>
+    let backlog: CaptureBacklog?
     private let sink: AsyncThrowingStream<AudioPacket, Error>.Continuation
     private var tap = AudioObjectID(kAudioObjectUnknown)
     private var device = AudioObjectID(kAudioObjectUnknown)
     private var ioProc: AudioDeviceIOProcID?
     private var started = false
 
-    init(excludePlayback: Bool = false, onlyProcess: AudioObjectID? = nil) throws {
-        (samples, sink) = AsyncThrowingStream.makeStream(bufferingPolicy: .bufferingOldest(128))
+    init(excludePlayback: Bool = false, onlyProcess: AudioObjectID? = nil, duplex: Bool = false) throws {
+        backlog = duplex ? CaptureBacklog() : nil
+        (samples, sink) = AsyncThrowingStream.makeStream(bufferingPolicy: .bufferingOldest(duplex ? CaptureBacklog.limit : 128))
         do {
             try start(excludePlayback: excludePlayback, onlyProcess: onlyProcess)
         } catch {
@@ -106,6 +163,7 @@ final class SystemAudio: AudioInput {
         let clock = CaptureClock()
         let queue = DispatchQueue(label: "jimaku.audio-tap")
         let continuation = sink
+        let backlog = backlog
         try check(AudioDeviceCreateIOProcIDWithBlock(&ioProc, device, queue) { _, input, inputTime, _, _ in
             guard input.pointee.mNumberBuffers > 0 else { return }
             let buffer = input.pointee.mBuffers
@@ -121,7 +179,9 @@ final class SystemAudio: AudioInput {
                     converted, hostTime: stamp.mFlags.contains(.hostTimeValid) ? stamp.mHostTime : nil,
                     frames: pcm.count, rate: rate
                 )
-                if !converted.isEmpty, case .dropped = continuation.yield(packet) {
+                guard !converted.isEmpty else { return }
+                try backlog?.enqueue(converted.count)
+                if case .dropped = continuation.yield(packet) {
                     continuation.finish(throwing: JimakuError("再生音声の入力バッファが上限に達した．"))
                 }
             } catch {

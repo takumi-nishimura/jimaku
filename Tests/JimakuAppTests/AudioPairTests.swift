@@ -7,6 +7,53 @@ final class AudioPairTests: XCTestCase {
         AudioPacket(samples: values, startSeconds: 9_000 + Double(position) / 16_000)
     }
 
+    func testLiveBacklogUsesDurationAndFailsClosedOnOverrun() throws {
+        for size in [40, 160, 1_600] {
+            let backlog = CaptureBacklog()
+            for _ in 0..<(80_000 / size) { try backlog.enqueue(size) }
+            XCTAssertEqual(backlog.peak, 80_000)
+            try backlog.dequeue(size)
+            try backlog.enqueue(size)
+            XCTAssertThrowsError(try backlog.enqueue(1))
+            XCTAssertThrowsError(try backlog.dequeue(size))
+            XCTAssertThrowsError(try backlog.enqueue(size))
+        }
+    }
+
+    @MainActor
+    func testPairedInputDrainsUnequalCallbackSizesWithoutLosingSamples() async throws {
+        final class Input: AudioInput {
+            let samples: AsyncThrowingStream<AudioPacket, Error>
+            let backlog: CaptureBacklog?
+            init(_ size: Int) throws {
+                let queue = CaptureBacklog()
+                backlog = queue
+                let (stream, sink) = AsyncThrowingStream<AudioPacket, Error>.makeStream()
+                samples = stream
+                for start in stride(from: 0, to: 32_000, by: size) {
+                    try queue.enqueue(size)
+                    sink.yield(AudioPacket(samples: (start..<(start + size)).map { Float($0) / 32_000 },
+                                           startSeconds: Double(start) / 16_000))
+                }
+                sink.finish()
+            }
+            func stop() {}
+        }
+        let a = try Input(40), b = try Input(160)
+        let input = PairedInput(local: a, peer: b, live: true)
+        var received = [Float]()
+        let timing = try await input.read { pair in
+            XCTAssertEqual(pair.start, received.count)
+            XCTAssertEqual(pair.local, pair.peer)
+            received += pair.local
+        }
+        XCTAssertEqual(received, (0..<32_000).map { Float($0) / 32_000 })
+        XCTAssertEqual(timing.local.peakQueuedFrames, 32_000)
+        XCTAssertEqual(timing.peer.peakQueuedFrames, 32_000)
+        try XCTUnwrap(a.backlog).enqueue(CaptureBacklog.limit)
+        try XCTUnwrap(b.backlog).enqueue(CaptureBacklog.limit)
+    }
+
     func testClockAccountsForResamplingDelayAndMissingHardwareTimestamps() throws {
         let clock = CaptureClock()
         func packet(_ ms: UInt64, _ count: Int) -> AudioPacket {

@@ -212,11 +212,11 @@ struct DuplexOptions {
                 guard let device, try SpeechDevice.inputs().contains(where: { $0.id == device.id && $0.uid == device.uid })
                 else { throw JimakuError("音声入力が見つからない．") }
                 return try DeviceInput(device: device, channel: channel)
-            case .system: return try SystemAudio(excludePlayback: translation?.local.speak == true)
+            case .system: return try SystemAudio(excludePlayback: translation?.local.speak == true, duplex: true)
             case .separated: throw JimakuError("話者分離の準備が完了していない．")
             case .process:
                 guard let id = devices.process else { throw JimakuError("再生プロセスが見つからない．") }
-                return try SystemAudio(onlyProcess: id)
+                return try SystemAudio(onlyProcess: id, duplex: true)
             }
         }
         let first = try make(local, devices.local)
