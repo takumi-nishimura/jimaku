@@ -50,6 +50,21 @@ def metrics(row, opening):
         yield "exclusiveResidualOver10pct", residual > 0.1
 
 
+def count_pair(counts, name, old, new):
+    """Keep gains and losses even when the marginal counts are equal."""
+    if not isinstance(old, bool) or not isinstance(new, bool):
+        raise ValueError(f"invalid or unmatched {name} measurement")
+    result = counts.setdefault(
+        name,
+        dict(total=0, withoutContext=0, withContext=0, withoutOnly=0, withOnly=0),
+    )
+    result["total"] += 1
+    result["withoutContext"] += old
+    result["withContext"] += new
+    result["withoutOnly"] += old and not new
+    result["withOnly"] += new and not old
+
+
 def summarize(rows):
     """Compare only matched trials of one design, once per cast and stimulus."""
     counts = {}
@@ -108,19 +123,7 @@ def summarize(rows):
                 and name in ("sameAsClean", "primarySameAsClean")
             ):
                 continue
-            if not isinstance(old, bool) or not isinstance(new, bool):
-                raise ValueError(f"invalid or unmatched {name} measurement")
-            result = counts.setdefault(
-                name,
-                dict(
-                    total=0, withoutContext=0, withContext=0, withoutOnly=0, withOnly=0
-                ),
-            )
-            result["total"] += 1
-            result["withoutContext"] += old
-            result["withContext"] += new
-            result["withoutOnly"] += old and not new
-            result["withOnly"] += new and not old
+            count_pair(counts, name, old, new)
     if not conditions:
         raise ValueError("no trials to score")
     return dict(

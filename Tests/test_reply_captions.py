@@ -1,0 +1,146 @@
+"""Score real duplex output separately from single-window speech recognition."""
+
+import importlib.util
+import sys
+import tempfile
+import unittest
+import wave
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from benchmarks.reply_captions import prepare, score, validate_stream
+from runtime.separate import FRAME, RATE
+
+
+def sample(known=True, gap=-0.12):
+    return dict(
+        start=0,
+        end=3,
+        language="ja",
+        enrolled=known,
+        word="はい",
+        gap=gap,
+        primary="Please continue.",
+    )
+
+
+def caption(side="local", source="はい。", block=1, recovered=False):
+    before = dict(side=side, estimated=True, recoveredFromSilence=recovered)
+    before.update(
+        {"from": "ja", "to": "en"} if side == "local" else {"from": "en", "to": "ja"}
+    )
+    c = dict(
+        stage="final",
+        block=block,
+        revision=1,
+        start=1.2,
+        end=1.6,
+        source=source,
+        translationComplete=False,
+    )
+    return [
+        {**before, "caption": c},
+        {**before, "caption": {**c, "translation": "ok", "translationComplete": True}},
+    ]
+
+
+class ReplyCaptions(unittest.TestCase):
+    def test_primary_voice_cannot_count_as_the_absent_reply(self):
+        first = caption("peer", "Please continue.")
+        false = caption(recovered=True)
+        counts = score([sample(False)], first, first + false)
+        self.assertNotIn("match", counts)
+        self.assertEqual(counts["primaryMatch"]["total"], 1)
+        self.assertEqual(counts["absentText"]["withOnly"], 1)
+        self.assertEqual(counts["recoveredAbsent"]["withOnly"], 1)
+        self.assertEqual(counts["outsiderText"]["withOnly"], 1)
+
+    def test_recovered_match_must_be_on_the_reply_side_and_correct(self):
+        correct = caption(recovered=True)
+        for events in (
+            caption("peer", "Please continue.", recovered=True) + caption(),
+            caption(source="もう一度", recovered=True),
+        ):
+            counts = score([sample()], events, correct)
+            self.assertEqual(counts["recoveredMatch"]["withOnly"], 1)
+            self.assertNotIn("recoveredAbsent", counts)
+
+    def test_solo_outsider_can_be_captioned_on_either_side(self):
+        counts = score([sample(False, None)], caption("peer", "Yes."), [])
+        self.assertNotIn("primaryMatch", counts)
+        self.assertEqual(counts["absentText"]["withoutOnly"], 1)
+        self.assertEqual(counts["outsiderText"]["withoutContext"], 0)
+
+    def test_matching_text_uses_each_final_once_and_combines_fragments(self):
+        a = caption(source="は")
+        b = caption(source="い。", block=2)
+        for e in b:
+            e["caption"].update(start=1.7, end=2.0)
+        counts = score([sample()], [], a + b)
+        self.assertNotIn("absentText", counts)
+        self.assertEqual(counts["overlapMatch"]["withOnly"], 1)
+        self.assertEqual(counts["match"]["withOnly"], 1)
+
+    def test_do_not_drop_failed_translations_or_misrouted_updates(self):
+        a, b = caption()
+        for bad in (
+            [a],
+            [b],
+            [a, a, b],
+            [a, b, b],
+            [a, dict(b, estimated=False)],
+            [a, dict(b, to="ja")],
+            [a, dict(b, caption=dict(b["caption"], translation=""))],
+            [a, dict(b, caption=dict(b["caption"], source="別"))],
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                score([sample()], [], bad)
+        for e in (a, b):
+            e["caption"].update(start=5, end=6)
+        with self.assertRaises(ValueError):
+            score([sample()], [a, b], [])
+
+    def test_mismatched_or_incomplete_stream_is_not_scored_as_silence(self):
+        mixture = dict(gapFrames=0, repeatedFrames=0)
+        report = dict(frames=640, sampleRate=RATE, isolation=dict(mixture=mixture))
+        validate_stream(report, 640, False)
+        for n, ctx in [(639, False), (640, True)]:
+            with self.assertRaises(ValueError):
+                validate_stream(report, n, ctx)
+        mixture["gapFrames"] = 1
+        with self.assertRaises(ValueError):
+            validate_stream(report, 640, False)
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("numpy"), "NumPy is part of the MLX runtime"
+    )
+    def test_file_concatenates_exact_benchmark_pcm_without_changing_frame_phase(self):
+        import numpy as np
+        from benchmarks.replies import fingerprint, trial
+        from runtime.separate import samples
+
+        pair = (
+            ("A", "ref-a", "a", ("はい",), ("C",)),
+            ("B", "ref-b", "b", ("OK",), ("D",)),
+        )
+
+        def get(i, v, text):
+            return np.full(9003, (ord(v) - 60) / 100, dtype=np.float32)
+
+        with tempfile.TemporaryDirectory() as root:
+            cases, n = prepare(Path(root), pair, (-0.1,), get)
+            self.assertEqual(len(cases), 8)
+            with wave.open(str(Path(root) / "dialogue.wav"), "rb") as f:
+                self.assertEqual(n, f.getnframes())
+                x = samples(f.readframes(n))
+            for c in cases:
+                i = ("ja", "en").index(c["language"])
+                other, _, sentence, *_ = pair[1 - i]
+                audio = trial(
+                    get(1 - i, other, sentence), get(i, c["voice"], c["word"]), c["gap"]
+                )[0]
+                start = round(c["start"] * RATE)
+                self.assertEqual(start % FRAME, 0)
+                self.assertEqual(
+                    fingerprint(x[start : round(c["end"] * RATE)]), fingerprint(audio)
+                )

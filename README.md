@@ -509,6 +509,16 @@ uv run --no-project --python "$python" python benchmarks/replies.py --check-asr 
 
 `--check-asr` では，不在の登録者側に音が出たときだけ，その側の言語でNanoに入力する．`absentASR` の `ja` と `en` に，認識した文字が残ったかを `nonempty` で，未登録者の発話原文と一致したかを `matchesOutsider` で示す．別言語側への漏れなど，原文を直接比較できない場合は `null`．不在側がすべて無音なら `absentASR` は空のオブジェクトになる．これは区間全体に対する認識で，実際の字幕として表示されるかは通訳コマンドで別に確認する．
 
+次の例では `--lobby` の通常音量・全タイミングの200条件を合成して保存し，同じ音声を実際の `duplex --shared-file --json` に補正なし・ありで渡す．通訳用の翻訳モデルも準備しておく．2行目は保存したZIPだけで繰り返せる．
+
+```sh
+uv run --no-project --python "$python" python benchmarks/replies.py --lobby --all-offsets \
+    --speaker-context --paired --check-asr --save-clips "$scratch/lobby.zip"
+uv run --no-project --python "$python" python benchmarks/reply_captions.py lobby "$scratch/lobby.zip"
+```
+
+`reply_captions.py` は，試行の間に6秒の無音を入れ，入力フレーム内での発声位置を保つ．各原文と翻訳完了の通知を対応付け，訳文が欠けた場合や入力の長さが変わった場合は採点を中止する．`match` は登録者の返事の原文一致，`absentText` は未登録者の試行で不在の登録者側に字幕が出た件数．それぞれのうち，該当する側に `recoveredFromSilence` が付いた件数が `recoveredMatch` と `recoveredAbsent`．復元の印は正しい返事と誤帰属の両方に付く．訳文の意味は採点しない．
+
 通常は言語ごとに未登録者4人の単独発声を調べ，うち1人を全タイミングで先行文に重ねる．`--all-offsets` を付けると4人とも全タイミングで評価する（各組の未登録者160件）．`--quiet-replies` を付けると登録者，未登録者とも返事の振幅だけを半分にする．単独音声による認識と係数の計算にも同じ振幅を使う．
 
 録音開始位置の影響は，同じ `--load-clips` に対して `--lead-samples 0` と `--lead-samples 159` などを比較する．16 kHzの1フレーム内（0〜319サンプル）で先頭の無音を延ばし，両方の発話と採点区間を同じだけ遅らせる．参照音声と発話間隔は変えない．0以外では出力の `leadSamples` に追加したサンプル数を記録する．
