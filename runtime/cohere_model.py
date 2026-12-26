@@ -32,6 +32,7 @@ class Snapshot:
     weights_sha256: str
     files: dict[str, int]
     additional_sha256: dict[str, str] = field(default_factory=dict)
+    primary: str = "model.safetensors"
 
 
 FULL = Snapshot(
@@ -68,7 +69,7 @@ def verify(snapshot: Path, spec: Snapshot) -> tuple[str | None, str | None]:
                 return None, f"Missing {name}"
             if path.stat().st_size != size:
                 return None, f"Unexpected size for {name} (expected {size} bytes)"
-        hashes = {"model.safetensors": spec.weights_sha256, **spec.additional_sha256}
+        hashes = {spec.primary: spec.weights_sha256, **spec.additional_sha256}
         primary = None
         for name, expected in hashes.items():
             digest = hashlib.sha256()
@@ -76,7 +77,7 @@ def verify(snapshot: Path, spec: Snapshot) -> tuple[str | None, str | None]:
                 for block in iter(lambda: data.read(1 << 20), b""):
                     digest.update(block)
             actual = digest.hexdigest()
-            if name == "model.safetensors":
+            if name == spec.primary:
                 primary = actual
             if actual != expected:
                 return primary, f"SHA-256 mismatch for {name} (expected {expected})"
@@ -151,7 +152,7 @@ def status(models: Path, spec: Snapshot, version: str | None) -> dict[str, objec
         "model": str(model),
         "repo": spec.repo,
         "revision": spec.revision,
-        "weights_size": spec.files["model.safetensors"],
+        "weights_size": spec.files[spec.primary],
         "sha256": digest,
         "model_error": error,
         "mlx_audio_version": version,

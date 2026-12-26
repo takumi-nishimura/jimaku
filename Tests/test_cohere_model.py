@@ -13,6 +13,28 @@ from runtime import cohere_model
 
 
 class CohereModelTests(unittest.TestCase):
+    def test_nested_primary_weight_has_independent_digest_and_size(self):
+        digest = hashlib.sha256(b"primary").hexdigest()
+        spec = replace(
+            cohere_model.NANO,
+            primary="encoder/model.safetensors",
+            weights_sha256=digest,
+            files={"encoder/model.safetensors": 7, "stats": 1},
+            additional_sha256={"stats": hashlib.sha256(b"a").hexdigest()},
+        )
+        with tempfile.TemporaryDirectory() as root:
+            snapshot = Path(root) / spec.directory
+            (snapshot / "encoder").mkdir(parents=True)
+            (snapshot / spec.primary).write_bytes(b"primary")
+            (snapshot / "stats").write_bytes(b"a")
+            result = cohere_model.status(Path(root), spec, None)
+            self.assertEqual((result["sha256"], result["weights_size"]), (digest, 7))
+            self.assertIsNone(result["model_error"])
+            (snapshot / "stats").write_bytes(b"b")
+            self.assertIn(
+                "mismatch for stats", cohere_model.verify(snapshot, spec)[1] or ""
+            )
+
     def test_voice_tokenizer_digest_is_checked_even_if_size_matches(self):
         spec = replace(
             cohere_model.NANO,
