@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import sys
 import tempfile
@@ -13,6 +14,45 @@ from benchmarks.duplex import score as duplex_score
 from benchmarks.duplex import turn_summary
 from benchmarks.focus import score as focus_score
 from benchmarks.isolation_asr import HAAS, NANO, responses, scores
+from benchmarks.replies import measure, trial
+
+
+@unittest.skipUnless(
+    importlib.util.find_spec("numpy"), "NumPy is part of the MLX runtime"
+)
+class ReplyMeasurements(unittest.TestCase):
+    def test_overlapping_primary_cannot_earn_reply_credit(self):
+        import numpy as np
+
+        first = np.full(16000, 0.4, dtype=np.float32)
+        second = np.linspace(0.1, 0.4, 3200, dtype=np.float32)
+        audio, main, reply, exclusive = trial(first, second, -0.1)
+        np.testing.assert_allclose(main + reply, audio)
+        leaked = np.stack((main, main + reply * 0.25))
+        record = measure(leaked, 0, False, main, reply, exclusive)
+        self.assertTrue(record["absentAudio"])
+        self.assertAlmostEqual(record["primaryGain"], 1)
+        self.assertAlmostEqual(record["replyGain"], 0)
+        self.assertAlmostEqual(record["otherGain"], 0.25)
+        self.assertAlmostEqual(record["residualRatio"], 0.25)
+        complete = measure(np.stack((main, reply)), 1, True, main, reply, exclusive)
+        self.assertFalse(complete["absentAudio"])
+        self.assertAlmostEqual(complete["replyGain"], 1)
+        self.assertAlmostEqual(complete["otherGain"], 0)
+        self.assertIsNone(complete["residualRatio"])
+
+    def test_solo_unknown_requires_silence_on_both_sides(self):
+        import numpy as np
+
+        audio, main, reply, exclusive = trial(None, np.ones(4000), None)
+        self.assertFalse(main.any())
+        for leaked in (np.stack((audio, main)), np.stack((main, audio))):
+            record = measure(leaked, 0, False, main, reply, exclusive)
+            self.assertTrue(record["absentAudio"])
+            self.assertIsNone(record["primaryGain"])
+            self.assertEqual(record["residualRatio"], 1)
+        with self.assertRaises(ValueError):
+            measure(np.stack((main, audio))[:, :-1], 0, False, main, reply, exclusive)
 
 
 class BenchmarkTests(unittest.TestCase):

@@ -1,0 +1,177 @@
+"""Compare enrolled and unregistered voices saying the same short replies."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from functools import cache
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from benchmarks.asr import units
+from benchmarks.fixtures import render
+from benchmarks.isolation import interrupts, streaming
+from benchmarks.isolation_asr import NANO, recognize
+from runtime.separate import RATE, Separator, samples
+
+# Change reply words, enrollment speakers, sentences and offsets together.
+BASE = (
+    (
+        "Kyoko",
+        "これは研究用に用意した日本語の読み上げ音声です",
+        "午前中に実験結果を確認しましょう",
+        ("はい", "いいえ", "うん", "そうです"),
+        ("Flo", "Rocko", "Shelley", "Eddy"),
+    ),
+    (
+        "Samantha",
+        "This is an independent voice sample for a conversation test",
+        "Please send me a copy of the notes",
+        ("Yes.", "No.", "Okay.", "Right."),
+        ("Daniel", "Rocko", "Flo", "Eddy"),
+    ),
+)
+ALTERNATE = (
+    (
+        "Reed",
+        "今日は別の話者の声で新しい文章を読み上げています",
+        "駅前の図書館で待ち合わせましょう",
+        ("了解", "ええ", "違います", "そうですね"),
+        ("Grandma", "Grandpa", "Sandy", "Kyoko"),
+    ),
+    (
+        "Karen",
+        "Here is a different speaker reading a sentence to test the system.",
+        "Will you be there in the morning",
+        ("Sure.", "Thanks.", "Great.", "I see."),
+        ("Grandma", "Grandpa", "Sandy", "Samantha"),
+    ),
+)
+
+
+@cache
+def clip(side, name, text):
+    if name not in ("Kyoko", "Samantha", "Daniel", "Karen"):
+        name += (" (日本語（日本）)", " (英語（アメリカ）)")[side]
+    return samples(render(name, text).tobytes())
+
+
+def trial(first, reply, gap):
+    """Return time-aligned clean components at the exact levels in the mix."""
+    import numpy as np
+
+    primary = np.empty(0, np.float32) if gap is None else first
+    audio, exclusive = interrupts(primary, reply, gap or 0)
+    main = np.zeros_like(audio)
+    main[RATE // 2 : RATE // 2 + len(primary)] = primary / 2
+    return audio, main, audio - main, exclusive
+
+
+def measure(tracks, side, known, main, reply, exclusive):
+    """Fit both clean waveforms jointly so overlap alone earns no reply credit."""
+    import numpy as np
+
+    if tracks.shape != (2, len(main)) or not np.isfinite(tracks).all():
+        raise ValueError("invalid output tracks")
+    paired = bool(main.any())
+    sources = np.stack([reply, main] if paired else [reply], axis=1)
+    gain, _, rank, _ = np.linalg.lstsq(sources, tracks.T, rcond=None)
+    if rank != sources.shape[1]:
+        raise ValueError("indistinguishable test signals")
+    reference = np.linalg.norm(reply[exclusive])
+    absent = [i for i in range(2) if not (known if i == side else paired)]
+    return dict(
+        replyGain=float(gain[0, side]),
+        otherGain=float(gain[0, 1 - side]),
+        primaryGain=float(gain[1, 1 - side]) if paired else None,
+        absentAudio=any(tracks[i].any() for i in absent),
+        residualRatio=float(np.linalg.norm(tracks[:, exclusive]) / reference)
+        if not known and reference > 0
+        else None,
+    )
+
+
+def study(run, pair, gaps, sdk=None):
+    for side, (name, _, _, words, strangers) in enumerate(pair):
+        language = ("ja", "en")[side]
+        voice, _, sentence, _, _ = pair[1 - side]
+        first = clip(1 - side, voice, sentence)
+        primary_language = ("ja", "en")[1 - side]
+        for word in words:
+            rows = []
+            windows = []
+            primary_windows = []
+            for speaker in (name, *strangers):
+                known = speaker == name
+                reply = clip(side, speaker, word)
+                # Every outsider is tested in isolation. The first also
+                # interrupts the same sentence at all enrolled reply offsets.
+                for gap in (
+                    (None, *gaps) if speaker in (name, strangers[0]) else (None,)
+                ):
+                    audio, main, last, exclusive = trial(first, reply, gap)
+                    tracks = run(audio)
+                    row = dict(
+                        language=language,
+                        word=word,
+                        voice=speaker,
+                        enrolled=known,
+                        gap=gap,
+                        duration=len(reply) / RATE,
+                        **measure(tracks, side, known, main, last, exclusive),
+                    )
+                    if known and sdk is not None:
+                        windows.extend([last, tracks[side]])
+                    if sdk is not None and gap is not None:
+                        primary_windows.extend([main, tracks[1 - side]])
+                    rows.append(row)
+            if sdk is not None and windows:
+                results = iter(recognize(sdk, NANO, language, windows))
+                for row in rows:
+                    if row["enrolled"]:
+                        clean, observed = next(results), next(results)
+                        row["cleanMatch"] = units(clean, language) == units(
+                            word, language
+                        )
+                        row["match"] = units(observed, language) == units(
+                            word, language
+                        )
+            if sdk is not None and primary_windows:
+                outputs = iter(recognize(sdk, NANO, primary_language, primary_windows))
+                expected = units(sentence, primary_language)
+                for row in rows:
+                    if row["gap"] is not None:
+                        row["cleanPrimaryMatch"] = (
+                            units(next(outputs), primary_language) == expected
+                        )
+                        row["primaryMatch"] = (
+                            units(next(outputs), primary_language) == expected
+                        )
+            yield from rows
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--alternate", action="store_true")
+    parser.add_argument("--check-asr", action="store_true")
+    args = parser.parse_args()
+    os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
+    state = Path(
+        os.environ.get(
+            "JIMAKU_STATE", Path.home() / "Library/Application Support/jimaku"
+        )
+    )
+    pair = ALTERNATE if args.alternate else BASE
+    gaps = (-0.23, -0.07, 0.09, 0.58) if args.alternate else (-0.16, -0.04, 0.16, 0.5)
+    refs = [clip(i, voice, text) for i, (voice, text, *_) in enumerate(pair)]
+    model = Separator(state.resolve() / "models", refs)
+    sdk = state / "speech/0.20.1" if args.check_asr else None
+    for row in study(lambda x: streaming(model, x), pair, gaps, sdk):
+        print(json.dumps(row, ensure_ascii=False, allow_nan=False), flush=True)
+
+
+if __name__ == "__main__":
+    main()
