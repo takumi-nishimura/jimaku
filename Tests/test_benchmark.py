@@ -18,13 +18,29 @@ from benchmarks.duplex import turn_summary
 from benchmarks.focus import score as focus_score
 from benchmarks.isolation import intrusion, overlap_gains, streaming
 from benchmarks.isolation_asr import HAAS, NANO, responses, scores
-from benchmarks.replies import SETS, compare, measure, openings, study, trial
+from benchmarks.replies import (
+    SETS,
+    compare,
+    fingerprint,
+    measure,
+    openings,
+    study,
+    trial,
+)
 
 
 @unittest.skipUnless(
     importlib.util.find_spec("numpy"), "NumPy is part of the MLX runtime"
 )
 class ReplyMeasurements(unittest.TestCase):
+    def test_synthetic_ids_match_pcm16_precision_and_channel_order(self):
+        import numpy as np
+
+        audio = np.array([[0.1, 0.2], [-0.1, 0.0]], np.float32)
+        self.assertEqual(fingerprint(audio), fingerprint(audio.astype(float) + 1e-8))
+        self.assertNotEqual(fingerprint(audio), fingerprint(audio[::-1]))
+        self.assertNotEqual(fingerprint(audio), fingerprint(audio + 1 / 32768))
+
     def test_intrusion_pairs_each_asr_window_with_its_own_measurement(self):
         import numpy as np
 

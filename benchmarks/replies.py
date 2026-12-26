@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -16,7 +17,7 @@ from benchmarks.asr import units
 from benchmarks.fixtures import render
 from benchmarks.isolation import interrupts, streaming
 from benchmarks.isolation_asr import NANO, recognize
-from runtime.separate import RATE, Separator, samples
+from runtime.separate import RATE, Separator, pcm16, samples
 from runtime.speaker_context import load_context
 
 # Change reply words, enrollment speakers, sentences and offsets together.
@@ -136,6 +137,11 @@ def trial(first, reply, gap):
     return audio, main, audio - main, exclusive
 
 
+def fingerprint(audio):
+    """Identify the exact synthetic PCM16 in a trial, independently of float layout."""
+    return hashlib.sha256(pcm16(audio).tobytes()).hexdigest()
+
+
 def measure(tracks, side, known, main, reply, exclusive):
     """Fit both clean waveforms jointly so overlap alone earns no reply credit."""
     import numpy as np
@@ -186,6 +192,8 @@ def openings(run, pair, gaps, sdk=None):
                         voice=name,
                         enrolled=known,
                         gap=gap,
+                        inputSHA256=fingerprint(audio),
+                        outputSHA256=fingerprint(tracks),
                         openerGain=fit["replyGain"],
                         openerOtherGain=fit["otherGain"],
                         replyGain=fit["primaryGain"],
@@ -232,6 +240,8 @@ def study(run, pair, gaps, sdk=None, *, all_offsets=False, quiet_replies=False):
                         voice=speaker,
                         enrolled=known,
                         gap=gap,
+                        inputSHA256=fingerprint(audio),
+                        outputSHA256=fingerprint(tracks),
                         duration=len(reply) / RATE,
                         **measure(tracks, side, known, main, last, exclusive),
                     )
@@ -289,7 +299,15 @@ def compare(evaluate, model, refine, pair, gaps, sdk=None):
     for current, original in zip(after, before, strict=True):
         if current.keys() != original.keys():
             raise ValueError("paired measurements differ")
-        for key in ("language", "voice", "gap", "word", "sentence", "enrolled"):
+        for key in (
+            "language",
+            "voice",
+            "gap",
+            "word",
+            "sentence",
+            "enrolled",
+            "inputSHA256",
+        ):
             if current.get(key) != original.get(key):
                 raise ValueError("paired trial order differs")
         yield dict(current, withoutContext=original)
@@ -330,6 +348,7 @@ def main():
     )
     pair, gaps = SETS[args.pair]
     refs = [clip(i, voice, text) for i, (voice, text, *_) in enumerate(pair)]
+    reference_ids = [fingerprint(x) for x in refs]
     model = Separator(state.resolve() / "models", refs)
     refine = (
         load_context(state.resolve() / "models", model.matcher, refs).refine
@@ -350,6 +369,7 @@ def main():
         rows = evaluate(lambda x: streaming(model, x, refine=refine), pair, gaps, sdk)
     for row in rows:
         row["set"] = args.pair
+        row["referenceSHA256"] = reference_ids
         if not args.openings:
             row["allOffsets"] = args.all_offsets
             row["replyAmplitude"] = 0.5 if args.quiet_replies else 1.0
