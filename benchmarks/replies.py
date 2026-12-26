@@ -68,16 +68,42 @@ VALIDATION = (
         ("Karen", "Tessa", "Samantha", "Daniel"),
     ),
 )
+CHALLENGE = (
+    (
+        "Eddy",
+        "参加者を区別するため少し長めの文章を読んでいます",
+        "その書類は机の右側に置いてください",
+        ("たしかに", "えっと", "なるほど", "大丈夫"),
+        ("Rocko", "Reed", "Sandy", "Kyoko"),
+    ),
+    (
+        "Rishi",
+        "I am reading this paragraph out loud to provide a sample of my voice.",
+        "We can finish the report before lunch",
+        ("Right away.", "Probably.", "Of course.", "Sounds good."),
+        ("Aman", "Daniel", "Moira", "Samantha"),
+    ),
+)
 SETS = {
     "base": (BASE, (-0.16, -0.04, 0.16, 0.5)),
     "alternate": (ALTERNATE, (-0.23, -0.07, 0.09, 0.58)),
     "validation": (VALIDATION, (-0.28, -0.11, 0.21, 0.63)),
+    "challenge": (CHALLENGE, (-0.2, -0.09, 0.14, 0.53)),
 }
 
 
 @cache
 def clip(side, name, text):
-    if name not in ("Kyoko", "Samantha", "Daniel", "Karen", "Moira", "Tessa"):
+    if name not in (
+        "Kyoko",
+        "Samantha",
+        "Daniel",
+        "Karen",
+        "Moira",
+        "Tessa",
+        "Rishi",
+        "Aman",
+    ):
         name += (" (日本語（日本）)", " (英語（アメリカ）)")[side]
     return samples(render(name, text).tobytes())
 
@@ -256,7 +282,7 @@ def compare(evaluate, model, refine, pair, gaps, sdk=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group()
-    for name in ("alternate", "validation"):
+    for name in sorted(SETS.keys() - {"base"}):
         group.add_argument(f"--{name}", dest="pair", action="store_const", const=name)
     parser.set_defaults(pair="base")
     parser.add_argument("--openings", action="store_true")
