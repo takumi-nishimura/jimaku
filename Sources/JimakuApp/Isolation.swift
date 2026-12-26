@@ -30,6 +30,8 @@ struct IsolationCheck: Codable, Equatable {
     let end: Int
     let local: Int
     let peer: Int
+    var localRecovered: Bool?
+    var peerRecovered: Bool?
 }
 
 /// A suspected three-speaker interval, even if neither track survived.
@@ -106,6 +108,8 @@ struct IsolationCursor {
                       span.end - span.start <= 8 * AudioPair.rate,
                       (0...(span.end - span.start)).contains(span.local),
                       (0...(span.end - span.start)).contains(span.peer),
+                      span.localRecovered == nil || (changed && span.localRecovered == true && span.local > 0),
+                      span.peerRecovered == nil || (changed && span.peerRecovered == true && span.peer > 0),
                       changed ? span.local + span.peer > 0 : span.end - span.start >= 2 * AudioPair.rate else { throw error }
                 previous = span.end
             }
@@ -140,6 +144,12 @@ struct IsolationCursor {
             for i in (span[0] - received)..<(span[1] - received) where local[i] != 0 || peer[i] != 0 {
                 throw error
             }
+        }
+        // On a previously silent channel every nonzero sample must be a change.
+        for span in message.adjustments ?? [] {
+            let range = (span.start - received)..<(span.end - received)
+            if span.localRecovered == true, local[range].lazy.filter({ $0 != 0 }).count != span.local { throw error }
+            if span.peerRecovered == true, peer[range].lazy.filter({ $0 != 0 }).count != span.peer { throw error }
         }
         submitted += inputCount
         sequence += 1
@@ -242,7 +252,7 @@ final class IsolationWorker {
     func prepare(_ references: IsolationReferences) async throws {
         let hello = try await request(["type": "configure", "local": references.local.path, "peer": references.peer.path,
                                        "speakerContext": references.speakerContext])
-        guard hello.type == "ready", hello.version == (references.speakerContext ? 4 : 2),
+        guard hello.type == "ready", hello.version == (references.speakerContext ? 5 : 2),
               hello.rate == AudioPair.rate else {
             let hint = references.speakerContext ? " --speaker-context には setup-speakers も必要です．" : ""
             throw JimakuError("話者分離の準備に失敗した．異なる2人の参照音声と jimaku doctor を確認する．" + hint)

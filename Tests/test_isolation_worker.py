@@ -281,15 +281,35 @@ class StreamingTests(unittest.TestCase):
         out = []
         iso.serve(messages, out.append, lambda _: worker)
         self.assertEqual(observed, [iso.samples(audio).tobytes()])
-        self.assertEqual(out[0], dict(type="ready", version=4, rate=16000))
+        self.assertEqual(out[0], dict(type="ready", version=5, rate=16000))
         self.assertEqual(out[1]["adjustments"], [])
         self.assertEqual(out[1]["threeWayOverlap"], [])
         self.assertEqual(
             out[-1]["adjustments"],
-            [dict(start=iso.FRAME, end=iso.FRAME + 729, local=0, peer=712)],
+            [
+                dict(
+                    start=iso.FRAME,
+                    end=iso.FRAME + 729,
+                    local=0,
+                    peer=712,
+                    peerRecovered=True,
+                )
+            ],
         )
         self.assertFalse(out[-1]["checks"])
         self.assertFalse(out[-1]["held"])
+
+    def test_recovery_tag_does_not_cover_attenuation_or_removal(self):
+        np = self.np
+
+        def refine(x, tracks, *args, **kwargs):
+            return np.stack([tracks[0] * 0.5, tracks[1] * 0])
+
+        worker = iso.Utterances(lambda x: (np.stack([x, x]), []), refine=refine)
+        result = worker.push(b"\x00\x40" * 457, final=True)
+        self.assertEqual(
+            result["adjustments"], [dict(start=0, end=457, local=457, peer=457)]
+        )
 
     def test_three_way_ranges_keep_absolute_time_when_neither_channel_is_recovered(
         self,

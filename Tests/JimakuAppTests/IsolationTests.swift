@@ -130,6 +130,27 @@ final class IsolationTests: XCTestCase {
         XCTAssertEqual(input.timing.frames, 6)
     }
 
+    func testRecoveryLabelsAreSpecificToThePreviouslySilentSide() throws {
+        var cursor = IsolationCursor(speakerContext: true)
+        let pcm = Data([0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0])
+        let change: [String: Any] = ["start": 0, "end": 3, "local": 0, "peer": 2, "peerRecovered": true]
+        func changed(_ fields: [String: Any]) throws -> IsolationCursor.Message {
+            try record(["count": 3, "windows": 1, "pcm": pcm.base64EncodedString(),
+                        "adjustments": [change.merging(fields) { _, new in new }], "threeWayOverlap": []])
+        }
+        for bad: [String: Any] in [["localRecovered": true], ["peer": 1], ["local": 1, "localRecovered": true]] {
+            XCTAssertThrowsError(try cursor.accept(changed(bad), inputCount: 3, final: false))
+        }
+        XCTAssertEqual(cursor.sequence, 0)
+        XCTAssertNotNil(try cursor.accept(changed([:]), inputCount: 3, final: false))
+        let spans = cursor.checks(start: 0, end: 1, changed: true)
+        XCTAssertTrue(TranslationChannel.Side.peer.includesRecovery(spans))
+        XCTAssertFalse(TranslationChannel.Side.local.includesRecovery(spans))
+        XCTAssertFalse(TranslationChannel.Side.peer.includesRecovery(
+            cursor.checks(start: 3.0 / 16_000, end: 1, changed: true)
+        ))
+    }
+
     func testSpeakerContextChangesAreBoundedAndDistinctFromLongRechecks() throws {
         var cursor = IsolationCursor(speakerContext: true)
         var legacy = IsolationCursor()

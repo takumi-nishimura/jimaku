@@ -178,14 +178,25 @@ class Utterances:
                     ):
                         raise ValueError("bad refinement")
                     if updated is not tracks:
-                        changed = (pcm16(updated) != pcm16(tracks)).sum(axis=1)
+                        before = pcm16(tracks)
+                        changed = (pcm16(updated) != before).sum(axis=1)
                         if changed.any():
+                            # Tag an entirely new assignment separately from
+                            # attenuation or an extension to a prior match.
+                            recovered = {
+                                key: True
+                                for i, key in enumerate(
+                                    ("localRecovered", "peerRecovered")
+                                )
+                                if changed[i] and not before[i].any()
+                            }
                             adjustments.append(
                                 dict(
                                     start=self.start,
                                     end=self.start + count,
                                     local=int(changed[0]),
                                     peer=int(changed[1]),
+                                    **recovered,
                                 )
                             )
                     return updated
@@ -295,7 +306,7 @@ def serve(stream, emit, initialize=load):
     processor = initialize(config)
     if enabled != (processor.refine is not None):
         raise ValueError("speaker context unavailable")
-    emit(dict(type="ready", version=4 if enabled else 2, rate=RATE))
+    emit(dict(type="ready", version=5 if enabled else 2, rate=RATE))
     seq = 0
     while True:
         message = read()

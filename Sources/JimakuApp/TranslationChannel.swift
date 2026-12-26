@@ -13,6 +13,10 @@ final class TranslationChannel {
         func waitsForListener(_ state: TurnCursor.Wait) -> Bool {
             listener == .local ? state.local : state.peer
         }
+
+        func includesRecovery(_ changes: [IsolationCheck]?) -> Bool {
+            changes?.contains { (self == .local ? $0.localRecovered : $0.peerRecovered) == true } ?? false
+        }
     }
 
     private struct Update: Encodable {
@@ -20,6 +24,7 @@ final class TranslationChannel {
         let estimated: Bool?
         let isolationChecks: [IsolationCheck]?
         let isolationAdjustments: [IsolationCheck]?
+        let recoveredFromSilence: Bool?
         let threeWayOverlap: [IsolationOverlap]?
         let from: CaptionLanguage
         let to: CaptionLanguage
@@ -124,6 +129,7 @@ final class TranslationChannel {
                         let overlaps = self.isolation?.threeWayOverlap(start: caption.start, end: caption.end)
                         try Self.emit(Update(side: self.side, estimated: self.estimated ? true : nil,
                                              isolationChecks: checks, isolationAdjustments: changes,
+                                             recoveredFromSilence: self.side.includesRecovery(changes) ? true : nil,
                                              threeWayOverlap: overlaps,
                                              from: self.from, to: self.to, caption: caption), to: .standardOutput)
                         try self.queue?.receive(caption, target: self.to)
