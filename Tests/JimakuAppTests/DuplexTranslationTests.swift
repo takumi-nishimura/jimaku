@@ -5,6 +5,17 @@ final class DuplexTranslationTests: XCTestCase {
     private let inputs = ["--local-input", "a", "--system", "--json"]
     private let outputs = ["--speak", "--local-output", "b", "--peer-output", "c"]
 
+    func testTurnTakingFollowsTheListenerAndIsOptIn() throws {
+        XCTAssertFalse(try XCTUnwrap(DuplexOptions(inputs).translation).turnTaking)
+        XCTAssertTrue(try XCTUnwrap(DuplexOptions(inputs + ["--turn-taking"]).translation).turnTaking)
+        let options = try DuplexOptions(inputs + outputs + ["--turn-taking", "--speech-interrupt", "--local-language", "en"])
+        XCTAssertTrue(try XCTUnwrap(options.translation).turnTaking)
+        XCTAssertThrowsError(try DuplexOptions(["--mic", "--system", "--pcm", "--turn-taking"]))
+        let localBusy = TurnCursor.Wait(local: true, peer: false)
+        XCTAssertTrue(TranslationChannel.Side.peer.waitsForListener(localBusy))
+        XCTAssertFalse(TranslationChannel.Side.local.waitsForListener(localBusy))
+    }
+
     func testIncompatibleModesAndInvalidRoutesFailBeforeWorkersStart() {
         for extra in [
             ["--pcm"], ["--machine-readable"], ["--speak"], ["--speak", "--local-output", "b"],

@@ -7,6 +7,12 @@ import JimakuCore
 final class TranslationChannel {
     enum Side: String, Encodable {
         case local, peer
+
+        var listener: Side { self == .local ? .peer : .local }
+
+        func waitsForListener(_ state: TurnCursor.Wait) -> Bool {
+            listener == .local ? state.local : state.peer
+        }
     }
 
     private struct Update: Encodable {
@@ -22,8 +28,18 @@ final class TranslationChannel {
         let synthesis: SynthesisTiming
     }
 
+    private struct SpeechDecision: Encodable {
+        let side: Side
+        let listener: Side
+        let block: Int
+        let turnSpeech: SpeechQueue.Action
+        let decisionSample: Int
+    }
+
     private let side: Side
     private let estimated: Bool
+    private let turnTaking: Bool
+    private var decisionSample = 0
     private let options: LiveOptions
     private let from: CaptionLanguage
     private let to: CaptionLanguage
@@ -39,6 +55,7 @@ final class TranslationChannel {
     init(side: Side, config: DuplexTranslation) throws {
         self.side = side
         estimated = config.estimated
+        turnTaking = config.turnTaking
         options = side == .local ? config.local : config.peer
         output = side == .local ? config.peerOutput : config.localOutput
         wav = config.directory?.appendingPathComponent(side == .local ? "to-peer" : "to-local", isDirectory: true)
@@ -64,7 +81,12 @@ final class TranslationChannel {
         guard cleanup == nil else { throw CancellationError() }
         if options.speak {
             guard wav != nil || output != nil else { throw JimakuError("通訳音声の出力先がない．") }
-            let speech = SpeechQueue(interrupt: options.interruptSpeech, report: { [side] timing in
+            let observe: (Int, SpeechQueue.Action) -> Void = { [weak self] block, action in
+                guard let self else { return }
+                try? Self.emit(SpeechDecision(side: self.side, listener: self.side.listener, block: block,
+                                              turnSpeech: action, decisionSample: self.decisionSample), to: .standardError)
+            }
+            let speech = SpeechQueue(interrupt: options.interruptSpeech, turn: turnTaking ? observe : nil, report: { [side] timing in
                 try? Self.emit(Synthesis(side: side, synthesis: timing), to: .standardError)
             }, cancelled: { _ in }, fail: { [weak self] in
                 fail(self?.queue?.failure ?? JimakuError("通訳音声の再生に失敗した．"))
@@ -110,6 +132,11 @@ final class TranslationChannel {
         var json = try JSONEncoder().encode(value)
         json.append(10)
         try output.write(contentsOf: json)
+    }
+
+    func apply(_ change: TurnWorker.Change) throws {
+        decisionSample = change.sample
+        try queue?.waitForListener(side.waitsForListener(change.waitFor))
     }
 
     func finish() async throws {

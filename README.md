@@ -126,7 +126,7 @@ jimaku --translate-final-only       # Translate only finalized captions to reduc
 
 - 会議アプリの音声に絞る場合は，実際に再生しているプロセスのPIDを指定する．ブラウザなどではウィンドウを表示するプロセスと異なることがある．指定PIDの音声を開けない場合にシステム全体へは切り替えない．[Core Audioのプロセスタップ](https://developer.apple.com/documentation/coreaudio/capturing-system-audio-with-core-audio-taps)を使うため，macOSのシステムオーディオ録音の許可が必要になる．
 - モデルの準備後に入力を開き，標準エラーに `{"duplex":"ready"}` を出す．両方向で独立した認識・翻訳プロセスを使うため，片方向の字幕よりもメモリが必要になる．`--engine` の既定は `whispercpp`．両方に同じspeech.cppモデルを使う場合は `--engine speechcpp --speech-model cohere-transcribe-2.0-nano` などを指定する．
-- 標準出力はJSONLで，`side` は入力元（`local` または `peer`），`from` と `to` は言語，`caption` は字幕．`side` と `caption.block` の組で更新をまとめる．`caption.stage` が `final` かつ `caption.translationComplete` が真のときに訳が確定する．`--drafts` を付けると暫定原文も出る．ファイル入力ではこの場合だけ実時間で流す．
+- 標準出力はJSONLで，`side` は入力元（`local` または `peer`），`from` と `to` は言語，`caption` は字幕．`side` と `caption.block` の組で更新をまとめる．`caption.stage` が `final` かつ `caption.translationComplete` が真のときに訳が確定する．`--drafts` を付けると暫定原文も出る．ファイル入力は暫定原文を表示するときと，発話交替を予測しながら読み上げるときに実時間で流す．
 
 読み上げには両言語のモデルを準備し，最初にファイルで送り先を確認する．
 
@@ -141,6 +141,22 @@ jimaku --translate-final-only       # Translate only finalized captions to reduc
 - ファイル通訳は新しいディレクトリの `to-local/` に自分が聞く訳，`to-peer/` に相手が聞く訳を書き出す．既存パスへの書き込みやデバイスへの再生は行わない．
 - ライブでは会議アプリの入力に `$VIRTUAL_MIC` に対応する仮想デバイスを選び，アプリの再生先をヘッドホンにする．`--local-output` は自分が聞く出力，`--peer-output` は相手が聞く出力．2つの出力UIDは互いに異なり，入力デバイスとも重ならないようにする．`--system` で読み上げる際はJimaku自身の再生を取得から除く．スピーカーからマイクへの音響的な回り込みは残る．
 - `--speech-interrupt` は同じ方向の古い読み上げだけを打ち切る．`--voice-reference` と `--voice-transcript` はローカル側が日本語のときだけ使える．入力を話者本人の声に限定できる場合に使用する．
+
+#### 聞き手の発話に合わせて読み上げる（実験用）
+
+```sh
+./jimaku setup-speech vap-medium-mc-jp-kyoto
+./jimaku duplex --local-file me.wav --peer-file other.wav --json --turn-taking
+./jimaku duplex --local-file me.wav --peer-file other.wav --json --turn-taking --speak --speech-wav ./rehearsal
+./jimaku duplex --local-input "$MY_MIC" --peer-pid "$CALL_AUDIO_PID" --json --turn-taking --speak \
+    --local-output "$HEADPHONES" --peer-output "$VIRTUAL_MIC"
+```
+
+- `--turn-taking` は独立した2入力で使う．`--speak` を省くと標準エラーの `turn` で判定だけを確認できる．`sample` は16 kHzの入力位置．`waitFor.peer` が真なら相手に届ける訳を待たせ，`waitFor.local` が真なら自分に届ける訳を待たせる．どちらも字幕は更新する．
+- [発話交替の予測](#発話交替の予測実験用)と同じ80 msの判定をCPUで行い，3回連続で聞き手が静かなら読み上げを許可する．20 ms区間の音量（RMS 0.005以上）も発話開始の手掛かりにする．入力欠落を補った無音では許可しない．ライブでは取得から400 msを過ぎた予測を失効させ，入力終了時に読み上げを止める．
+- `turnSpeech` と `listener` で各字幕の扱いを追える．最初の音声が届く前なら待機（`deferred`）し，開始（`started`）後の割り込みでは中断（`interrupted`）して同じ訳を繰り返さない．待ちが8件を超えたときや `--speech-interrupt` では古い訳を外す（`superseded`）．終了時に待機中の訳は字幕だけを残す（`withheld`）．
+- ファイル試験では音声の長さに合わせて再生終了を見積もり，最後まで読めた訳だけをWAVに保存する．入力終了時に聞き手が静かなら残りの処理を続ける．末尾の80 ms未満の端数は予測に使わない．統計の `turns` は予測数，端数のサンプル数，遅延で無効にした予測数を示す．
+- 予測モデルは日本語向けで，英語の発話，短い相づち，環境音による誤判定はあり得る．単一マイクの推定結果にはこの制御を適用できない．
 
 #### 対面で2本のマイクを使う
 
@@ -360,6 +376,8 @@ uv run --no-project python benchmarks/duplex.py "$scratch/clips" --suppress-blee
 ```
 
 単独発話と同時発話を組み合わせた日英の音声を使い，音漏れなし，2段階の音漏れ，混合音声の複製を比較する．確定訳の余分な件数，欠落件数，方向・原文の不一致や空の訳を個別に数える．複製条件では話者を割り当てられないため，訳を出さないことを期待する．訳文の意味や実際の部屋での性能は評価しない．
+
+発話交替の予測と日英の読み上げモデルを準備したら，最後のコマンドに `--turn-taking` を加えると，一時ディレクトリのWAVと再生判定を照合できる．`turns.decisionErrors` は聞き手の取り違え，待機中の開始，中断した訳の保存，予測数の不一致などを数える．予測そのものの正しさは評価しない．
 
 ### 話者の混入を検証する
 

@@ -23,11 +23,13 @@ struct DuplexOptions {
     --json translates both directions and emits JSON lines with a source side.
       [--local-language ja|en] [--engine whispercpp|cohere|speechcpp] [--drafts] [--no-vad]
       [--speech-model MODEL | --local-model MODEL --peer-model MODEL]
-      [--speech-stream] [--speech-device auto|cpu|gpu]
+      [--speech-stream] [--speech-device auto|cpu|gpu] [--turn-taking]
       [--speak --local-output UID --peer-output UID [--speech-interrupt]]
       [--speak --speech-wav NEW_DIRECTORY] (files only)
       [--voice-reference WAV --voice-transcript TEXT_FILE] (local ja to peer en only)
     The default local language is ja. Each output is named for its listener.
+    --turn-taking predicts listener activity from two independent inputs, reports
+    changes on stderr and, with --speak, defers or cancels speech for busy listeners.
     Timing and per-channel diagnostics go to stderr. Use Ctrl+C to finish.
     """
 
@@ -233,6 +235,7 @@ final class DuplexRun {
     private let options: DuplexOptions
     private var input: PairedInput?
     private var isolation: IsolationWorker?
+    private var turns: TurnWorker?
     private var interrupted = false
     private var channels: [TranslationChannel] = []
     private var failure: Error?
@@ -278,6 +281,7 @@ final class DuplexRun {
     private func stop() {
         input?.stop()
         isolation?.stop()
+        turns?.stop()
         for channel in channels { channel.stop() }
     }
 
@@ -309,12 +313,25 @@ final class DuplexRun {
         let local = try TranslationChannel(side: .local, config: config)
         let peer = try TranslationChannel(side: .peer, config: config)
         channels = [local, peer]
+        let fail: (Error) -> Void = { [weak self] error in
+            guard let self, self.failure == nil else { return }
+            self.failure = error
+            self.stop()
+        }
+        if config.turnTaking {
+            let worker = try TurnWorker(state: state, update: { change in
+                try local.apply(change)
+                try peer.apply(change)
+                var data = try JSONEncoder().encode(["turn": change])
+                data.append(10)
+                try FileHandle.standardError.write(contentsOf: data)
+            }, fail: fail)
+            turns = worker
+            try await worker.prepare()
+            if interrupted { throw CancellationError() }
+        }
         for channel in channels {
-            try await channel.prepare(state: state) { [weak self] error in
-                guard let self, self.failure == nil else { return }
-                self.failure = error
-                self.stop()
-            }
+            try await channel.prepare(state: state, fail: fail)
             if interrupted { throw CancellationError() }
         }
         guard let left = local.session, let right = peer.session else {
@@ -324,14 +341,15 @@ final class DuplexRun {
         input = source
         try FileHandle.standardError.write(contentsOf: Data("{\"duplex\":\"ready\"}\n".utf8))
         let start = ContinuousClock.now
-        let realtime = options.live || config.local.enableDrafts
-        let timing = try await source.read(limit: options.limit, suppressBleed: options.suppressBleed, gain: options.gain) { pair in
+        let realtime = options.live || config.local.enableDrafts || (config.turnTaking && config.local.speak)
+        var timing = try await source.read(limit: options.limit, suppressBleed: options.suppressBleed, gain: options.gain) { pair in
             if let failure { throw failure }
             if interrupted { throw CancellationError() }
             if !options.live && realtime {
                 let seconds = Double(pair.start + pair.local.count) / Double(AudioPair.rate)
                 try await ContinuousClock().sleep(until: start.advanced(by: .seconds(seconds)))
             }
+            try await turns?.append(pair, origin: source.liveOrigin, gaps: source.gaps)
             if realtime {
                 await left.append(pair.local)
                 await right.append(pair.peer)
@@ -342,6 +360,7 @@ final class DuplexRun {
             }
         }
         if let failure { throw failure }
+        timing.turns = try await turns?.finish(samples: timing.frames, live: options.live)
         async let a: Void = local.finish()
         async let b: Void = peer.finish()
         _ = try await (a, b)

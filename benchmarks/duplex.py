@@ -108,6 +108,66 @@ def score(events: list[dict], reference: dict[str, str], *, duplicate: bool) -> 
     }
 
 
+def turn_summary(events: list[dict], diagnostics: list[dict], folder: Path) -> dict:
+    """Reconcile decisions, actual output routes and captions, including interrupted audio."""
+    listeners = {"local": "peer", "peer": "local"}
+    rates = {"ja": 48000, "en": 24000}
+    captions = {
+        (e["side"], e["caption"]["block"]): e["to"]
+        for e in events
+        if e["caption"]["translationComplete"] and e["caption"]["stage"] == "final"
+    }
+    # A cancellation can be logged in the callback that publishes the change.
+    decisions = {
+        d["turn"]["sample"]: d["turn"]["waitFor"] for d in diagnostics if "turn" in d
+    }
+    (summary,) = (d for d in diagnostics if "turns" in d)
+    predicted, remainder = divmod(summary["frames"], 1280)
+    mistakes = int(
+        predicted != summary["turns"]["predictions"]
+        or remainder != summary["turns"]["remainder"]
+        or not decisions
+    )
+    actions = {}
+    counts = dict(deferred=0, started=0, interrupted=0, superseded=0, withheld=0)
+    for item in diagnostics:
+        if "turnSpeech" not in item:
+            continue
+        action, listener = item["turnSpeech"], item["listener"]
+        key = (item["side"], item["block"])
+        hold = decisions.get(item["decisionSample"], {}).get(listener)
+        valid = key in captions and listeners.get(key[0]) == listener
+        previous = actions.get(key)
+        if action == "started":
+            valid &= hold is False and previous in (None, "deferred")
+        elif action == "interrupted":
+            valid &= hold is True and previous == "started"
+        elif action in ("withheld", "deferred"):
+            valid &= hold is True and previous in (None, "deferred")
+        elif action != "superseded":
+            raise ValueError("unexpected speech decision")
+        mistakes += int(not valid)
+        actions[key] = action
+        counts[action] += 1
+    expected = {}
+    for (side, block), language in captions.items():
+        action = actions.get((side, block))
+        if action == "started":
+            expected[
+                folder / f"to-{listeners[side]}" / f"{block:06}-{language}.wav"
+            ] = rates[language]
+        elif action not in ("interrupted", "withheld", "superseded"):
+            mistakes += 1
+    written = set(folder.rglob("*.wav"))
+    mistakes += len(written.symmetric_difference(expected))
+    for path in written.intersection(expected):
+        with wave.open(str(path)) as wav:
+            mistakes += int(
+                wav.getparams()[:3] != (1, 2, expected[path]) or not wav.getnframes()
+            )
+    return dict(**counts, wavs=len(written), decisionErrors=mistakes)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
@@ -115,6 +175,11 @@ def main() -> None:
         "--conditions", nargs="+", choices=list(CONDITIONS), default=list(CONDITIONS)
     )
     parser.add_argument("--suppress-bleed", action="store_true")
+    parser.add_argument(
+        "--turn-taking",
+        action="store_true",
+        help="rehearse gated speech to temporary WAVs and check the listener routes",
+    )
     parser.add_argument("--model", default="cohere-transcribe-2.0-nano")
     args = parser.parse_args()
     a, b, reference = tracks(args.directory)
@@ -135,13 +200,33 @@ def main() -> None:
         ]
         if args.suppress_bleed:
             command.append("--suppress-bleed")
-        for condition in args.conditions:
+        for index, condition in enumerate(args.conditions):
             write_pair(directory, a, b, condition)
-            proc = subprocess.run(
-                command, check=True, stdout=subprocess.PIPE, text=True, timeout=180
+            output = directory / f"speech-{index}-{condition}"
+            extra = (
+                ["--turn-taking", "--speak", "--speech-wav", str(output)]
+                if args.turn_taking
+                else []
             )
+            proc = subprocess.run(
+                [*command, *extra],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE if extra else None,
+                text=True,
+                timeout=180,
+            )
+            if proc.returncode and proc.stderr:
+                print(proc.stderr, file=sys.stderr)
+            proc.check_returncode()
             events = [json.loads(line) for line in proc.stdout.splitlines()]
             result = score(events, reference, duplicate=condition == "duplicate")
+            if extra:
+                diagnostics = [
+                    json.loads(line)
+                    for line in proc.stderr.splitlines()
+                    if line.startswith("{")
+                ]
+                result["turns"] = turn_summary(events, diagnostics, output)
             print(
                 json.dumps(
                     dict(

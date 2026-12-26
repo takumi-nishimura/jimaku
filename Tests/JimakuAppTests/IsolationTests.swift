@@ -23,6 +23,7 @@ final class IsolationTests: XCTestCase {
             ["--shared-mic", "--suppress-bleed"], ["--shared-mic", "--peer-input", "peer"],
             ["--shared-mic", "--speak", "--local-output", "a", "--peer-output", "b"],
             ["--shared-mic", "--voice-reference", "ref"], ["--shared-mic", "--drafts"],
+            ["--shared-mic", "--turn-taking"],
             ["--shared-mic", "--local-gain-db", "2"], ["--shared-file", files[0].path],
             ["--shared-file", alias.path], ["--shared-file", files[2].path, "--shared-channel", "1"],
             ["--mic", "--system"]

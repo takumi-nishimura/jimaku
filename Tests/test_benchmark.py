@@ -1,11 +1,14 @@
 import sys
+import tempfile
 import unittest
+import wave
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from benchmarks.asr import errors, score, summarize, units
 from benchmarks.duplex import score as duplex_score
+from benchmarks.duplex import turn_summary
 from benchmarks.focus import score as focus_score
 
 
@@ -30,6 +33,48 @@ class BenchmarkTests(unittest.TestCase):
             "at": at,
             "caption": {"block": 1, "source": text, "stage": stage, **fields},
         }
+
+    def test_listener_checks_reject_wrong_routes_busy_starts_and_saved_interruptions(
+        self,
+    ):
+        events = [
+            dict(
+                side="local",
+                to="en",
+                caption=dict(block=2, stage="final", translationComplete=True),
+            )
+        ]
+        action = dict(
+            side="local",
+            block=2,
+            listener="peer",
+            turnSpeech="started",
+            decisionSample=3840,
+        )
+        quiet = {"turn": {"sample": 3840, "waitFor": {"local": True, "peer": False}}}
+        busy = {"turn": {"sample": 5120, "waitFor": {"local": False, "peer": True}}}
+        stats = dict(frames=5121, turns=dict(predictions=4, remainder=1))
+        stop = dict(action, turnSpeech="interrupted", decisionSample=5120)
+
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+
+            def errors(*items):
+                return turn_summary(events, [quiet, busy, *items, stats], folder)[
+                    "decisionErrors"
+                ]
+
+            self.assertEqual(errors(action, stop), 0)
+            self.assertGreater(errors(action), 0)
+            self.assertGreater(errors(action | {"decisionSample": 5120}, stop), 0)
+            self.assertGreater(errors(action | {"listener": "local"}, stop), 0)
+            self.assertGreater(errors(action, action, stop), 0)
+            (folder / "to-peer").mkdir()
+            with wave.open(str(folder / "to-peer/000002-en.wav"), "wb") as wav:
+                wav.setparams((1, 2, 24000, 0, "NONE", ""))
+                wav.writeframes(bytes(100))
+            self.assertGreater(errors(action, stop), 0)
+            self.assertEqual(errors(action), 0)
 
     def test_duplex_score_counts_cross_channel_and_overlap_errors_even_if_totals_match(
         self,

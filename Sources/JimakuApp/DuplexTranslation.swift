@@ -3,7 +3,7 @@ import JimakuCore
 
 struct DuplexTranslation {
     static let flags: Set<String> = [
-        "--json", "--drafts", "--no-vad", "--speech-stream", "--speak", "--speech-interrupt"
+        "--json", "--drafts", "--no-vad", "--speech-stream", "--speak", "--speech-interrupt", "--turn-taking"
     ]
     static let values: Set<String> = [
         "--local-language", "--engine", "--speech-device", "--speech-model", "--local-model", "--peer-model",
@@ -16,9 +16,14 @@ struct DuplexTranslation {
     let peerOutput: String?
     let directory: URL?
     let estimated: Bool
+    let turnTaking: Bool
 
     init(_ options: [String: String], files: Bool, inputUIDs: [String], estimated: Bool = false) throws {
         self.estimated = estimated
+        turnTaking = options["--turn-taking"] != nil
+        guard !turnTaking || !estimated else {
+            throw JimakuError("--turn-taking は話者ごとに独立した2つの入力が必要です．")
+        }
         let language = options["--local-language"] ?? "ja"
         guard language == "ja" || language == "en" else {
             throw JimakuError("--local-language に ja または en を指定する．")
