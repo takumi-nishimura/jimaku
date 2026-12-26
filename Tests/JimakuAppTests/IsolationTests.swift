@@ -15,6 +15,8 @@ final class IsolationTests: XCTestCase {
         XCTAssertEqual(inputs.references?.peer.path, files[1].path)
         XCTAssertTrue(inputs.live)
         XCTAssertTrue(inputs.translation?.estimated == true)
+        XCTAssertTrue(try XCTUnwrap(inputs.translation).captionSettings.joinForcedTranslations)
+        XCTAssertFalse(try XCTUnwrap(inputs.translation).captionSettings.translateDrafts)
         XCTAssertFalse(try DuplexOptions(["--shared-file", files[2].path] + options).live)
         let alias = folder.appendingPathComponent("hardlink")
         try FileManager.default.linkItem(at: files[1], to: alias)

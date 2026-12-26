@@ -17,6 +17,9 @@ struct DuplexTranslation {
     let directory: URL?
     let estimated: Bool
     let turnTaking: Bool
+    var captionSettings: CaptionTranslationSettings {
+        CaptionTranslationSettings(translateDrafts: false, joinForcedTranslations: estimated || local.speak)
+    }
 
     init(_ options: [String: String], files: Bool, inputUIDs: [String], estimated: Bool = false) throws {
         self.estimated = estimated

@@ -39,6 +39,7 @@ final class TranslationChannel {
     private let side: Side
     private let estimated: Bool
     private let turnTaking: Bool
+    private let captionSettings: CaptionTranslationSettings
     private var decisionSample = 0
     private let options: LiveOptions
     private let from: CaptionLanguage
@@ -56,6 +57,7 @@ final class TranslationChannel {
         self.side = side
         estimated = config.estimated
         turnTaking = config.turnTaking
+        captionSettings = config.captionSettings
         options = side == .local ? config.local : config.peer
         output = side == .local ? config.peerOutput : config.localOutput
         wav = config.directory?.appendingPathComponent(side == .local ? "to-peer" : "to-local", isDirectory: true)
@@ -103,7 +105,7 @@ final class TranslationChannel {
             emitTranslationPartials: false, enableDrafts: options.enableDrafts,
             previewForcedContinuations: aligned, completeForcedBoundaries: aligned,
             incrementalRecognition: incremental, bridgeQuietSpeech: true,
-            translationSettings: CaptionTranslationSettings(translateDrafts: false, joinForcedTranslations: options.speak)
+            translationSettings: captionSettings
         )
         self.session = session
         receive = Task { @MainActor [weak self] in

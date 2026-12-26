@@ -7,9 +7,11 @@ final class DuplexTranslationTests: XCTestCase {
 
     func testTurnTakingFollowsTheListenerAndIsOptIn() throws {
         XCTAssertFalse(try XCTUnwrap(DuplexOptions(inputs).translation).turnTaking)
+        XCTAssertFalse(try XCTUnwrap(DuplexOptions(inputs).translation).captionSettings.joinForcedTranslations)
         XCTAssertTrue(try XCTUnwrap(DuplexOptions(inputs + ["--turn-taking"]).translation).turnTaking)
         let options = try DuplexOptions(inputs + outputs + ["--turn-taking", "--speech-interrupt", "--local-language", "en"])
         XCTAssertTrue(try XCTUnwrap(options.translation).turnTaking)
+        XCTAssertTrue(try XCTUnwrap(options.translation).captionSettings.joinForcedTranslations)
         XCTAssertThrowsError(try DuplexOptions(["--mic", "--system", "--pcm", "--turn-taking"]))
         let localBusy = TurnCursor.Wait(local: true, peer: false)
         XCTAssertTrue(TranslationChannel.Side.peer.waitsForListener(localBusy))
