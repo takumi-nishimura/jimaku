@@ -507,8 +507,18 @@ class SpeakerContext:
         clear = (target > 0.9) & (evidence[:, :, 2].max(axis=0) < 0.05)
         edges = np.flatnonzero(np.diff(np.r_[False, clear, False]))
         first, last = np.flatnonzero(active)[[0, -1]]
+        other = 1 - side
+        isolated = (
+            len(edges) == 2
+            and not tracks[other].any()
+            and evidence[:, :, [other, 2]].max() < 0.05
+        )
+        margin = 1 if isolated else 0
         for start, stop in edges.reshape(-1, 2):
-            if start // 2 > first or (stop - 1) // 2 < last or stop - start > 80:
+            # A separation frame can straddle the activity boundary. Allow
+            # one such frame only for a single, uncontested reply.
+            overhang = max(start // 2 - first, last - (stop - 1) // 2)
+            if stop - start > 80 or overhang > margin:
                 continue
             section = slice(start * HOP, stop * HOP)
             region = np.zeros_like(audio)
@@ -517,22 +527,32 @@ class SpeakerContext:
                 return False
             track = tracks[side]
             scale = np.linalg.norm(track) * np.linalg.norm(region)
-            other = 1 - side
             overlap = (
                 tracks[other, section].any()
                 and evidence[:, start:stop, other].min(axis=0).max() > 0.9
             )
-            # Even during overlap the projection must explain a majority of
-            # the energy. For an isolated reply require close agreement.
-            limit = 0.5**0.5 if overlap else 0.9
-            if not scale > 0 or track @ region < limit * scale:
+            agreement = track @ region
+            if not scale > 0 or agreement < 0.5**0.5 * scale:
                 return False
-            for frames in (blocks(track), blocks(region)):
+            # A weak or slightly clipped projection needs independent
+            # support from both full and short enrollment comparisons.
+            recheck = overhang > 0 or (not overlap and agreement < 0.9 * scale)
+            if recheck and not isolated:
+                return False
+            for candidate in (track, region):
+                frames = blocks(candidate)
                 speech = frames[level(frames) > 0.002]
                 if len(speech) < 25:
                     return False
                 scores = self.matcher.references @ self.matcher.vector(speech)
                 if decide(scores, len(speech)) != side:
+                    return False
+                if recheck and (
+                    len(speech) > 35
+                    or not self.replies[side].accepts(
+                        candidate, other=self.replies[other]
+                    )
+                ):
                     return False
             return True
         return False

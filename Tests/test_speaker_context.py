@@ -450,6 +450,54 @@ class ContextTests(unittest.TestCase):
             self.assertFalse(apply().any())
             np.testing.assert_array_equal(tracks[0], own)
 
+    def test_isolated_weak_reply_needs_two_matches_and_at_most_one_frame_of_overhang(
+        self,
+    ):
+        np = self.np
+        context = self.context([], [])
+        t = np.arange(32 * FRAME) / RATE
+        own = np.sin(2 * np.pi * 200 * t)
+        audio = 0.2 * own
+        masked = 0.07 * (own + 0.65 * np.sin(2 * np.pi * 400 * t))
+        tracks = np.stack([masked, masked * 0])
+        evidence = np.zeros((2, 64, 3))
+        evidence[:, :, 0] = 0.98
+        self.matcher.vector = lambda x: np.array([0.64, 0.12])
+        with (
+            patch.object(context, "observe", return_value=evidence),
+            patch.object(
+                context.profiles[0], "accepts", side_effect=lambda a: a.max() > 0.17
+            ),
+            patch.object(context.replies[0], "accepts", return_value=True) as verify,
+        ):
+
+            def apply():
+                return context.refine(audio, tracks, [tracks])[0]
+
+            np.testing.assert_array_equal(apply(), masked)
+            self.assertEqual(verify.call_count, 2)
+            for call in verify.call_args_list:
+                self.assertIs(call.kwargs["other"], context.replies[1])
+            evidence[1, -2:, 0] = 0.75
+            np.testing.assert_array_equal(apply(), masked)
+            evidence[1, -4:, 0] = 0.75
+            self.assertFalse(apply().any())
+            evidence[1, :, 0] = 0.98
+            for slot in (1, 2):
+                evidence[0, 20, slot] = 0.05
+                self.assertFalse(apply().any())
+                evidence[0, 20, slot] = 0
+            evidence[:, 4:6, 0] = 0.3
+            self.assertFalse(apply().any())
+            evidence[:, :, 0] = 0.98
+            tracks[1, 20] = 0.1
+            self.assertFalse(apply().any())
+            tracks[1, 20] = 0
+            for votes in ([False], [True, False]):
+                verify.side_effect = votes
+                self.assertFalse(apply().any())
+            np.testing.assert_array_equal(tracks[0], masked)
+
     def test_short_rejection_cannot_change_sides_or_erase_a_verified_leading_turn(self):
         np = self.np
         t = np.arange(2 * RATE) / RATE
