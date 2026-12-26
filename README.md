@@ -27,6 +27,30 @@ Cohere を試すには `./jimaku install --with-cohere`（アプリだけを準�
 
 任意の話者分離を最初から使うには `./jimaku install --with-speakers`（アプリだけを準備する場合は `./jimaku setup --with-speakers`）を実行する．`--with-cohere` と併用できる．話者分離用の Python 環境を用意し，固定リビジョンの Nemotron 3 Diarization MLX 変換版を追加で約 0.2 GB 取得して各ファイルの SHA-256 を検証する．検証済みのファイルは再取得しない．インストール後に追加する場合は，従来どおり `./jimaku setup-speakers` を実行する．
 
+### speech.cpp を追加する（任意）
+
+通常のセットアップの後，リポジトリから必要なモデル名だけを指定する．以下は日本語のHaasと多言語のNemotronを追加する例．
+
+```sh
+./jimaku setup-speech haas-ja-v1.5 nemotron-3.5-asr-streaming-0.6b
+./jimaku doctor
+./jimaku --engine speechcpp --speech-model haas-ja-v1.5 --from ja --to en
+./jimaku --engine speechcpp --speech-model nemotron-3.5-asr-streaming-0.6b --from en --to ja
+```
+
+| モデル名 | 言語 | ダウンロード量（概算） |
+|---|---|---:|
+| `haas-ja-v1.5` | 日本語 | 684 MB |
+| `kanaria-v1.0` | 日本語 | 282 MB |
+| `nemotron-3.5-asr-streaming-0.6b` | 日英 | 681 MB |
+| `cohere-transcribe-2.0` | 日英 | 2.3 GB |
+| `cohere-transcribe-2.0-nano` | 日英 | 493 MB |
+
+- [speech.cpp v0.20.1](https://github.com/nyosegawa/speech.cpp/releases/tag/v0.20.1) のmacOS arm64版をSHA-256で照合し，C APIと接続するワーカーをビルドする．固定版に含まれるカタログを使い，GGUFファイルのサイズとSHA-256を検証する．`doctor` の `speechcpp.models` にモデルごとのリビジョンと検証結果が出る．起動時にモデルは取得しない．
+- `--speech-device auto` が既定．Metalを必須にする場合は `gpu`，CPUだけで動かす場合は `cpu`（2スレッド）を指定する．日本語専用モデルでは `--from auto` でも日本語を使う．CohereのGGUF版は `--cohere-transcript-mode` に対応し，FullとNanoの両方を追加するとFullで `--draft-model nano` を使える．
+- 強制区切りでは前後の文脈を含めて認識し，時刻付きトークンを担当区間に割り当てる．境界をまたぐ同じ3トークンが近い時刻で一意に一致した場合は，1トークン以内のずれを補正する．区切りが単語の途中に入ることがある．保存セッションの再認識ではモデルとデバイスを引き継ぎ，別のエンジンを明示すると切り替わる．
+- speech.cpp は [MIT](https://github.com/nyosegawa/speech.cpp/blob/v0.20.1/LICENSE)．各モデルは配布元の条件に従う．[Haas](https://huggingface.co/third-intelligence/Haas-ja-v1.5)・[Kanaria](https://huggingface.co/Parakeet-Inc/kanaria)・[Nemotron](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b)・[Cohere](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)
+
 ### ライブ字幕（デスクトップ音声・マイク）
 
 ```sh

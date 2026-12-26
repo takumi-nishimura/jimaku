@@ -11,6 +11,11 @@ target_include_directories(test_whisper_worker_protocol PRIVATE
 target_compile_options(test_whisper_worker_protocol PRIVATE -UNDEBUG)
 add_test(NAME protocol COMMAND test_whisper_worker_protocol)
 
+add_executable(test_speech_input ../speech_worker/tests/test_input.cpp)
+target_include_directories(test_speech_input PRIVATE src ../speech_worker)
+target_compile_options(test_speech_input PRIVATE -UNDEBUG)
+add_test(NAME speech_input COMMAND test_speech_input)
+
 option(JIMAKU_PROTOCOL_TESTS_ONLY "Build the protocol test without whisper.cpp" OFF)
 if(JIMAKU_PROTOCOL_TESTS_ONLY)
     return()

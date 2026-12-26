@@ -4,12 +4,49 @@ import JimakuCore
 enum ASREngine: String {
     case whispercpp
     case cohere
+    case speechcpp
 
     var displayName: String {
         switch self {
         case .whispercpp: "whisper.cpp"
         case .cohere: "Cohere"
+        case .speechcpp: "speech.cpp"
         }
+    }
+}
+
+enum SpeechModel: String, CaseIterable {
+    case cohere = "cohere-transcribe-2.0"
+    case nano = "cohere-transcribe-2.0-nano"
+    case haas = "haas-ja-v1.5"
+    case nemotron = "nemotron-3.5-asr-streaming-0.6b"
+    case kanaria = "kanaria-v1.0"
+
+    var japaneseOnly: Bool { self == .kanaria || self == .haas }
+    var isCohere: Bool { self == .cohere || self == .nano }
+}
+
+struct SpeechOptions {
+    let model: SpeechModel
+    let device: String
+
+    func process(
+        state: URL, language: String, mode: CohereTranscriptMode, nano: Bool = false
+    ) throws -> Process {
+        let selected: SpeechModel = nano ? .nano : model
+        let directory = state.appendingPathComponent("speech/0.20.1")
+        let worker = directory.appendingPathComponent("jimaku-speech-worker")
+        let weights = directory.appendingPathComponent(selected.rawValue + ".gguf")
+        guard FileManager.default.isExecutableFile(atPath: worker.path),
+              FileManager.default.isReadableFile(atPath: weights.path) else {
+            throw JimakuError("speech.cpp の準備が必要です．./jimaku setup-speech \(selected.rawValue) を実行する．")
+        }
+        let child = Process()
+        child.executableURL = worker
+        var args = ["--model", weights.path, "--language", selected.japaneseOnly ? "ja" : language, "--device", device]
+        if selected.isCohere { args += ["--transcript-mode", mode.rawValue] }
+        child.arguments = args
+        return child
     }
 }
 
@@ -70,6 +107,7 @@ actor ASRWorkerRecognizer: ContextualSpeechRecognizer, ForcedBoundarySpeechRecog
     private let primary: Connection
     private let nano: Connection?
     private let shareDetectedLanguage: Bool
+    private let speechCPP: Bool
     private var nextJobID: UInt32 = 1
     private var useVad: Bool
     private var redetectLanguage = false
@@ -194,6 +232,7 @@ actor ASRWorkerRecognizer: ContextualSpeechRecognizer, ForcedBoundarySpeechRecog
     init(
         engine: ASREngine, state: URL, models: URL, language: String, enableVad: Bool,
         draftModel: String?, cohereTranscriptMode: CohereTranscriptMode,
+        speech: SpeechOptions? = nil,
         errorOutput: FileHandle = .standardError
     ) throws {
         let child: Process
@@ -204,6 +243,13 @@ actor ASRWorkerRecognizer: ContextualSpeechRecognizer, ForcedBoundarySpeechRecog
             (child, useVad) = try Self.whisperProcess(
                 state: state, models: models, language: language, enableVad: enableVad, draftModel: draftModel
             )
+        case .speechcpp:
+            guard let speech else { throw JimakuError("Missing --speech-model.") }
+            child = try speech.process(state: state, language: language, mode: cohereTranscriptMode)
+            if draftModel == "nano" {
+                nanoChild = try speech.process(state: state, language: language, mode: cohereTranscriptMode, nano: true)
+            }
+            useVad = false
         case .cohere:
             child = try Self.cohereProcess(
                 state: state, model: models.appendingPathComponent("cohere"), language: language,
@@ -225,7 +271,8 @@ actor ASRWorkerRecognizer: ContextualSpeechRecognizer, ForcedBoundarySpeechRecog
             throw error
         }
         self.primary = primary
-        shareDetectedLanguage = nanoChild != nil && language == "auto"
+        speechCPP = engine == .speechcpp
+        shareDetectedLanguage = (nanoChild != nil || engine == .speechcpp) && language == "auto"
         self.useVad = useVad
     }
 
@@ -341,6 +388,9 @@ actor ASRWorkerRecognizer: ContextualSpeechRecognizer, ForcedBoundarySpeechRecog
         var continuation: DetectedSpeech.Continuation?
         while true {
             let event = try await readEvent(from: connection)
+            if speechCPP && (event.job_id != jobID || !["segment", "chunk_done"].contains(event.type)) {
+                throw JimakuError("speech.cpp の認識応答が要求と一致しない．")
+            }
             if event.type == "segment" {
                 if let text = event.raw_text, !text.isEmpty {
                     texts.append(text)
@@ -354,7 +404,16 @@ actor ASRWorkerRecognizer: ContextualSpeechRecognizer, ForcedBoundarySpeechRecog
                 continue
             }
             if event.type == "chunk_done" {
-                let language = event.language.flatMap(CaptionLanguage.init(rawValue:))
+                var language = event.language.flatMap(CaptionLanguage.init(rawValue:))
+                if speechCPP && language == nil && shareDetectedLanguage {
+                    // Some backends return text without a detected language tag.
+                    let text = texts.joined()
+                    if text.range(of: "[ぁ-ヿ一-鿿]", options: .regularExpression) != nil {
+                        language = .japanese
+                    } else if text.range(of: "[a-zA-Z]", options: .regularExpression) != nil {
+                        language = .english
+                    }
+                }
                 if shareDetectedLanguage, detectedLanguage == nil {
                     detectedLanguage = language
                 }

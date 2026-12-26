@@ -138,6 +138,22 @@ class SessionRuntimeTests(unittest.TestCase):
                 run("--engine", "whispercpp", "--draft-model", "base").stderr,
             )
             self.assertIn("Cohere の音声認識", run("--engine", "cohere").stderr)
+            cpp = ("--engine", "speechcpp")
+            ja = (*cpp, "--speech-model", "haas-ja-v1.5")
+            self.assertIn("--speech-model", run(*cpp).stderr)
+            self.assertIn("setup-speech", run(*ja).stderr)
+            for args, reason in (
+                (("--speech-model", "haas-ja-v1.5"), "--engine speechcpp"),
+                ((*cpp, "--speech-model", "../unknown"), "--speech-model"),
+                ((*ja, "--from", "en"), "日本語専用"),
+                ((*ja, "--draft-model", "nano"), "--draft-model"),
+                ((*ja, "--speech-device", "unknown"), "--speech-device"),
+                ((*ja, "--cohere-transcript-mode", "clean"), "--engine cohere"),
+            ):
+                with self.subTest(args=args):
+                    result = run(*args)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(reason, result.stderr)
             self.assertIn(
                 "Cohere の音声認識",
                 run("--engine", "cohere", "--draft-model", "nano", "--drafts").stderr,
@@ -159,6 +175,73 @@ class SessionRuntimeTests(unittest.TestCase):
             self.assertEqual(invalid.returncode, 1)
             self.assertIn("verbatim", invalid.stderr)
             self.assertIn("clean", invalid.stderr)
+
+    def test_speech_replay_keeps_model_and_requests_timed_overlaps(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            state = Path(scratch)
+            runtime = state / "speech/0.20.1"
+            runtime.mkdir(parents=True)
+            (runtime / "haas-ja-v1.5.gguf").touch()
+            helper = runtime / "jimaku-speech-worker"
+            helper.write_text(
+                "#!"
+                + sys.executable
+                + "\n"
+                + r"""
+import json, struct, sys
+assert sys.argv[sys.argv.index("--device") + 1] == "cpu"
+assert sys.argv[sys.argv.index("--language") + 1] == "ja"
+print('{"type":"ready","vad_loaded":false}', flush=True)
+incoming = sys.stdin.buffer
+while header := incoming.read(24):
+    magic, job, _, samples, _ = struct.unpack("<4sIIIQ", header)
+    if not samples:
+        break
+    flags, _, first, last, prompt, _ = struct.unpack("<6I", incoming.read(24))
+    incoming.read(prompt + samples * 4)
+    assert flags & 2 and first < last
+    assert (first == 0 and last < samples // 16) if job == 1 else first > 0
+    print(json.dumps({"type": "segment", "job_id": job, "raw_text": "はい"}))
+    print(json.dumps({"type": "chunk_done", "job_id": job, "language": "ja"}), flush=True)
+"""
+            )
+            helper.chmod(0o755)
+            directory = state / "source"
+            directory.mkdir()
+            metadata = {
+                "schema": 2,
+                "id": "original",
+                "provider": "jimaku",
+                "input": "file",
+                "language": "auto",
+                "target": "off",
+                "engine": "speechcpp",
+                "speechModel": "haas-ja-v1.5",
+                "speechDevice": "cpu",
+                "startedAt": "2026-01-01T00:00:00Z",
+                "recording": True,
+                "speakers": False,
+            }
+            (directory / "session.json").write_text(json.dumps(metadata))
+            (directory / "end.json").write_text("{}")
+            with wave.open(str(directory / "audio.caf"), "wb") as output:
+                output.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+                pcm = [4000, -4000] * 57600 + [0] * 3200 + [4000, -4000] * 18000
+                output.writeframes(array.array("h", pcm).tobytes())
+            result = subprocess.run(
+                [str(APP_BINARY), "reprocess", str(directory), "--json"],
+                env={**os.environ, "JIMAKU_STATE": scratch},
+                timeout=20,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            captions = [json.loads(line) for line in result.stdout.splitlines()]
+            self.assertEqual([c["source"] for c in captions], ["はい", "はい"])
+            run = next((directory / "reprocessed").iterdir())
+            saved = json.loads((run / "session.json").read_text())
+            self.assertEqual(saved["speechModel"], "haas-ja-v1.5")
+            self.assertEqual(saved["speechDevice"], "cpu")
 
     def test_cohere_workers_share_language_and_use_selected_transcript_mode(self):
         repo = Path(__file__).resolve().parents[1]

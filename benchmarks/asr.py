@@ -171,6 +171,8 @@ def main() -> None:
     parser.add_argument("--mode", choices=["offline", "realtime"], required=True)
     parser.add_argument("--engine", required=True)
     parser.add_argument("--draft-model")
+    parser.add_argument("--speech-model")
+    parser.add_argument("--speech-device", choices=["auto", "cpu", "gpu"])
     parser.add_argument("--target", choices=["off", "auto", "en", "ja"], default="off")
     parser.add_argument("--clips", nargs="+")
     parser.add_argument("--repeat", type=int, default=1)
@@ -210,6 +212,10 @@ def main() -> None:
             ]
             if args.draft_model:
                 command += ["--draft-model", args.draft_model]
+            if args.speech_model:
+                command += ["--speech-model", args.speech_model]
+            if args.speech_device:
+                command += ["--speech-device", args.speech_device]
             events, seconds = run(command, args.timeout)
             if args.trace_dir:
                 (args.trace_dir / f"{len(rows):04}.json").write_text(
@@ -221,6 +227,8 @@ def main() -> None:
             row.update(
                 wallSeconds=seconds,
                 engine=args.engine,
+                speechModel=args.speech_model,
+                speechDevice=args.speech_device,
                 draft=args.draft_model,
                 target=args.target,
                 trial=trial,

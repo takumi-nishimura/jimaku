@@ -77,6 +77,7 @@ private struct LiveOptions {
     var source = "auto"
     var target: String? = "ja"
     var engine: ASREngine = .whispercpp
+    var speech: SpeechOptions?
     var cohereTranscriptMode: CohereTranscriptMode?
     var enableVad = true
     var file: URL?
@@ -98,6 +99,8 @@ private struct LiveOptions {
 
     init(_ args: [String], defaults: SessionMetadata? = nil) throws {
         var index = 0
+        var speechName: String?
+        var speechDevice: String?
         var targetSpecified = defaults != nil
         if let defaults {
             source = defaults.language
@@ -161,7 +164,8 @@ private struct LiveOptions {
                 } else {
                     save = .automatic(RuntimePaths.resolveSessionsDirectory())
                 }
-            case "--from", "--to", "--file", "--engine", "--draft-model", "--cohere-transcript-mode":
+            case "--from", "--to", "--file", "--engine", "--draft-model", "--cohere-transcript-mode",
+                 "--speech-model", "--speech-device":
                 guard index < args.count, !args[index].hasPrefix("--") else {
                     throw JimakuError("\(option) の値を指定する．")
                 }
@@ -174,9 +178,11 @@ private struct LiveOptions {
                     target = value == "off" ? nil : value
                 case "--engine":
                     guard let selected = ASREngine(rawValue: value) else {
-                        throw JimakuError("認識エンジンは whispercpp または cohere を指定する．")
+                        throw JimakuError("認識エンジンは whispercpp，cohere，speechcpp を指定する．")
                     }
                     engine = selected
+                case "--speech-model": speechName = value
+                case "--speech-device": speechDevice = value
                 case "--draft-model":
                     guard !value.isEmpty else { throw JimakuError("--draft-model の値を指定する．") }
                     draftModel = value
@@ -202,7 +208,27 @@ private struct LiveOptions {
                 throw JimakuError("--benchmark offline は確定認識のみを計測する．")
             }
         }
-        if cohereTranscriptMode != nil, engine != .cohere {
+        if engine == .speechcpp {
+            guard let name = speechName ?? defaults?.speechModel,
+                  let selected = SpeechModel(rawValue: name) else {
+                let list = SpeechModel.allCases.map(\.rawValue).joined(separator: "，")
+                throw JimakuError("--speech-model には \(list) のいずれかを指定する．")
+            }
+            let device = speechDevice ?? defaults?.speechDevice ?? "auto"
+            guard ["auto", "cpu", "gpu"].contains(device) else {
+                throw JimakuError("--speech-device には auto，cpu，gpu を指定する．")
+            }
+            guard !selected.japaneseOnly || source != "en" else {
+                throw JimakuError("\(name) は日本語専用です．--from ja または auto を指定する．")
+            }
+            if let draftModel, selected != .cohere || draftModel != "nano" {
+                throw JimakuError("speech.cpp の --draft-model nano は cohere-transcribe-2.0 専用です．")
+            }
+            speech = SpeechOptions(model: selected, device: device)
+        } else if speechName != nil || speechDevice != nil {
+            throw JimakuError("--speech-model と --speech-device には --engine speechcpp を指定する．")
+        }
+        if cohereTranscriptMode != nil, engine != .cohere, speech?.model.isCohere != true {
             throw JimakuError("--cohere-transcript-mode には --engine cohere を指定する．")
         }
         if engine == .cohere, let draftModel, draftModel != "nano" {
@@ -297,13 +323,14 @@ struct Jimaku {
             Live captions and two-way English–Japanese translation for macOS
 
             jimaku [--mic] [--from auto|en|ja] [--to auto|en|ja|off] [--no-vad]
-                   [--engine whispercpp|cohere] [--draft-model MODEL] [--file PATH]
+                   [--engine whispercpp|cohere|speechcpp] [--draft-model MODEL] [--file PATH]
+                   [--speech-model MODEL] [--speech-device auto|cpu|gpu]
                    [--cohere-transcript-mode verbatim|clean]
                    [--headless] [--drafts] [--no-drafts]
                    [--json] [--timing] [--check-audio] [--translate-final-only]
                    [--benchmark realtime|offline]
                    [--machine-readable] [--save [DIRECTORY] [--record] [--speakers]]
-            jimaku reprocess DIRECTORY [--engine whispercpp|cohere] [--from auto|en|ja]
+            jimaku reprocess DIRECTORY [--engine whispercpp|cohere|speechcpp] [--from auto|en|ja]
                    [--to auto|en|ja|off] [--speakers|--no-speakers] [--json] [--timing]
                    [--machine-readable] [--whole-file] [--cohere-transcript-mode verbatim|clean]
 
@@ -332,7 +359,7 @@ struct Jimaku {
                       FileManager.default.isReadableFile(atPath: directory.appendingPathComponent("end.json").path)
                 else { throw JimakuError("Reprocessing requires a closed session with a recording.") }
                 options = try LiveOptions(Array(arguments.dropFirst(2)), defaults: metadata)
-                if options.engine == .cohere, options.draftModel != nil {
+                if options.engine != .whispercpp, options.draftModel != nil {
                     throw JimakuError("Cohere Nano の --draft-model はライブ認識で指定する．")
                 }
                 guard !options.mic, options.file == nil, options.save == nil, !options.record, !options.checkAudio
@@ -557,7 +584,7 @@ private final class LiveSession {
                 input: options.file != nil ? "file" : options.mic ? "microphone" : "system",
                 language: options.source, target: options.target, engine: options.engine, record: options.record,
                 speakers: options.speakers, reprocessOf: options.reprocessOf,
-                segmentation: options.wholeFile ? "whole-file" : nil
+                segmentation: options.wholeFile ? "whole-file" : nil, speech: options.speech
             )
         }
         diagnostics = BackendDiagnostics(sessionDirectory: storage?.directory, machineReadable: options.machineReadable)
@@ -606,7 +633,7 @@ private final class LiveSession {
             }
         }
 
-        let draftModel = options.engine == .cohere && !options.enableDrafts ? nil : options.draftModel
+        let draftModel = options.engine != .whispercpp && !options.enableDrafts ? nil : options.draftModel
         let recognizer: ASRWorkerRecognizer
         do {
             recognizer = try ASRWorkerRecognizer(
@@ -617,6 +644,7 @@ private final class LiveSession {
                 enableVad: options.enableVad,
                 draftModel: draftModel,
                 cohereTranscriptMode: options.cohereTranscriptMode ?? .verbatim,
+                speech: options.speech,
                 errorOutput: diagnostics?.processStandardError ?? .standardError
             )
             asrWorker = recognizer
@@ -640,6 +668,7 @@ private final class LiveSession {
         let timingHandler: (@Sendable (CaptionTiming) -> Void)?
         if options.timing {
             let cohere = options.engine == .cohere
+            let speech = options.speech
             timingHandler = { (timing: CaptionTiming) in
                 let ms = Int((timing.elapsedSeconds * 1000).rounded())
                 let line = String(
@@ -654,6 +683,9 @@ private final class LiveSession {
                 if cohere, timing.kind == .recognition {
                     let model = timing.stage == .draft && draftModel == "nano" ? "cohere-nano" : "cohere"
                     message += " model=\(model)"
+                } else if let speech, timing.kind == .recognition {
+                    let model: SpeechModel = timing.stage == .draft && draftModel == "nano" ? .nano : speech.model
+                    message += " model=\(model.rawValue)"
                 }
                 FileHandle.standardError.write(Data((message + "\n").utf8))
             }
@@ -672,7 +704,9 @@ private final class LiveSession {
         let fixedLanguage = CaptionLanguage(rawValue: options.source)
         let emitTranslationPartials = !options.headless || options.json || options.benchmark == .realtime
         let translationSettings = CaptionTranslationSettings(translateDrafts: !options.translateFinalOnly)
-        let hasAlignedContinuations = options.engine == .cohere
+        // Keep context on both sides of a closure. Even a long quiet run can be
+        // inside a word. Timed backends assign each token to the owning span.
+        let hasAlignedContinuations = options.engine == .cohere || options.engine == .speechcpp
         // Cohere drafts use the primary worker unless Nano was explicitly loaded.
         // whisper.cpp drafts intentionally use cheaper decode parameters even when
         // no separate draft model exists, so they are not final-quality reusable.

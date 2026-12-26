@@ -16,8 +16,10 @@ app_bin="$app/Contents/MacOS/jimaku"
 cohere_worker="$app/Contents/Resources/cohere_asr_worker.py"
 if [ "$is_source_repo" -eq 1 ]; then
     cohere_metadata="$script_dir/runtime/cohere_model.py"
+    speech_runtime="$script_dir/runtime/speech_runtime.py"
 else
     cohere_metadata="$app/Contents/Resources/cohere_model.py"
+    speech_runtime="$app/Contents/Resources/speech_runtime.py"
 fi
 whisper_revision=a8d002cfd879315632a579e73f0148d06959de36
 whisper_source_path="src/whisper-$(printf '%.12s' "$whisper_revision")"
@@ -37,7 +39,8 @@ usage() {
 Live captions and two-way English–Japanese translation for macOS
 
 jimaku [--mic] [--from auto|en|ja] [--to auto|en|ja|off] [--no-vad]
-       [--engine whispercpp|cohere] [--draft-model MODEL] [--file PATH]
+       [--engine whispercpp|cohere|speechcpp] [--draft-model MODEL] [--file PATH]
+       [--speech-model MODEL] [--speech-device auto|cpu|gpu]
        [--cohere-transcript-mode verbatim|clean]
        [--headless] [--drafts] [--no-drafts]
        [--json] [--timing] [--check-audio] [--translate-final-only]
@@ -46,10 +49,11 @@ jimaku [--mic] [--from auto|en|ja] [--to auto|en|ja|off] [--no-vad]
 
 jimaku open     Open the default session directory in Finder
 jimaku watch DIRECTORY [--cursor BYTES] [--wait SECONDS] [--limit COUNT]
-jimaku reprocess DIRECTORY [--engine whispercpp|cohere] [--from auto|en|ja]
+jimaku reprocess DIRECTORY [--engine whispercpp|cohere|speechcpp] [--from auto|en|ja]
        [--to auto|en|ja|off] [--speakers|--no-speakers] [--json] [--timing]
        [--machine-readable] [--whole-file] [--cohere-transcript-mode verbatim|clean]
 jimaku setup-speakers  Prepare optional local speaker diarization
+jimaku setup-speech MODEL...  Prepare the optional speech.cpp runtime and selected models
 
 jimaku setup [--with-cohere] [--with-speakers]
        Download models and build jimaku.app on this Mac
@@ -298,6 +302,7 @@ build_app() (
     require_command git
     target_state=$1
     target_cache=$2
+    python3 -B "$speech_runtime" rebuild "$target_state"
     whisper_src="$target_cache/$whisper_source_path"
     if ! whisper_source_ready "$whisper_src"; then
         printf '%s\n' "jimaku: The pinned whisper.cpp source is missing at $whisper_src. Run ./jimaku setup." >&2
@@ -430,6 +435,11 @@ case "${1:-}" in
             printf 'Ready. Run ./jimaku to start captions.\n'
         fi
         ;;
+    setup-speech)
+        require_source_repo setup-speech
+        shift
+        exec python3 -B "$speech_runtime" --cache "$cache_dir/speech" setup "$JIMAKU_STATE" "$@"
+        ;;
     setup-speakers)
         require_source_repo setup-speakers
         prepare_speakers "$JIMAKU_STATE" "$cache_dir"
@@ -451,8 +461,12 @@ case "${1:-}" in
         launch "$@"
         ;;
     doctor)
+        speech_status='{}'
+        if [ -r "$speech_runtime" ]; then
+            speech_status=$(python3 -B "$speech_runtime" status "$JIMAKU_STATE")
+        fi
         python3 - "$JIMAKU_STATE" "$app_bin" "$(missing_plamo_files "$JIMAKU_STATE")" \
-            "$(cohere_status "$JIMAKU_STATE")" "$cohere_worker" <<'PY'
+            "$(cohere_status "$JIMAKU_STATE")" "$cohere_worker" "$speech_status" <<'PY'
 import json
 import os
 import sys
@@ -486,6 +500,7 @@ report = {
     "cohere_worker": str(cohere_worker),
     "cohere": cohere,
     "cohere_nano": cohere_nano,
+    "speechcpp": json.loads(sys.argv[6]),
     "silero_vad_ready": vad_ready,
     "translation_ready": plamo_ready and python_ready,
     "speakers_ready": os.access(state / "speaker-python/bin/python", os.X_OK)
