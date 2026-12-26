@@ -147,7 +147,7 @@ class VoiceProfile:
         if not len(active):
             return None
         if not self.accepts(track) and not (
-            len(active) >= 40 and confirm is not None and confirm()
+            len(active) >= 25 and confirm is not None and confirm()
         ):
             return slice(None)
         if len(active) > 40:
@@ -432,17 +432,61 @@ class SpeakerContext:
             confirmed |= decide(scores, len(edge)) == side
         return confirmed
 
-    def confirm_projection(self, audio, track, side, observe):
+    def confirm_reply(self, audio, tracks, side, evidence, active):
+        """Check an existing short projection against one continuous activity span."""
+        import numpy as np
+
+        target = evidence[:, :, side].min(axis=0)
+        clear = (target > 0.9) & (evidence[:, :, 2].max(axis=0) < 0.05)
+        edges = np.flatnonzero(np.diff(np.r_[False, clear, False]))
+        first, last = np.flatnonzero(active)[[0, -1]]
+        for start, stop in edges.reshape(-1, 2):
+            if start // 2 > first or (stop - 1) // 2 < last or stop - start > 80:
+                continue
+            section = slice(start * HOP, stop * HOP)
+            region = np.zeros_like(audio)
+            region[section] = audio[section]
+            if not self.profiles[side].accepts(region):
+                return False
+            track = tracks[side]
+            scale = np.linalg.norm(track) * np.linalg.norm(region)
+            other = 1 - side
+            overlap = (
+                tracks[other, section].any()
+                and evidence[:, start:stop, other].min(axis=0).max() > 0.9
+            )
+            # Even during overlap the projection must explain a majority of
+            # the energy. For an isolated reply require close agreement.
+            limit = 0.5**0.5 if overlap else 0.9
+            if not scale > 0 or track @ region < limit * scale:
+                return False
+            for frames in (blocks(track), blocks(region)):
+                speech = frames[level(frames) > 0.002]
+                if len(speech) < 25:
+                    return False
+                scores = self.matcher.references @ self.matcher.vector(speech)
+                if decide(scores, len(speech)) != side:
+                    return False
+            return True
+        return False
+
+    def confirm_projection(self, audio, track, side, observe, original):
         """Check possible mask distortion without copying the unseparated audio."""
         import numpy as np
 
         evidence = observe()
         if evidence is None:
             return False
+        active = level(blocks(track)) > 0.002
+        if active.sum() < 40:
+            # A newly proposed reply cannot use this exception to bypass
+            # the profile check or bring back any previously muted audio.
+            return np.array_equal(track, original[side]) and self.confirm_reply(
+                audio, original, side, evidence, active
+            )
         support = evidence[:, :, side].min(axis=0)
         others = evidence[:, :, [1 - side, 2]].max(axis=(0, 2))
         solo = (support > 0.9) & (others < 0.1)
-        active = level(blocks(track)) > 0.002
         mask = (
             np.repeat(solo, HOP)[: len(audio)] & np.repeat(active, FRAME)[: len(audio)]
         )
@@ -634,7 +678,9 @@ class SpeakerContext:
         # A veto must not make the same samples available for re-attribution.
         for side, profile in enumerate(self.profiles):
             track = adjusted[side]
-            confirm = partial(self.confirm_projection, audio, track, side, observe)
+            confirm = partial(
+                self.confirm_projection, audio, track, side, observe, tracks
+            )
             cut = profile.withheld(track, confirm=confirm)
             if cut is not None:
                 if adjusted is tracks:

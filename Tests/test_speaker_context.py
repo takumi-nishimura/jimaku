@@ -316,6 +316,45 @@ class ContextTests(unittest.TestCase):
             )
             self.assertEqual(profile.withheld(reply, confirm=self.fail), slice(None))
 
+    def test_an_already_assigned_reply_can_be_confirmed_but_never_reconstructed(self):
+        np = self.np
+        context = self.context([], [])
+        t = np.arange(32 * FRAME) / RATE
+        own = 0.14 * np.sin(2 * np.pi * 220 * t)
+        peer = 0.1 * np.sin(2 * np.pi * 450 * t)
+        audio = own + peer
+        tracks = np.stack([own, peer])
+        evidence = np.zeros((2, 64, 3))
+        evidence[:, :, :2] = 0.98
+        self.matcher.vector = lambda x: np.array([0.64, 0.12])
+        with (
+            patch.object(context, "observe", return_value=evidence),
+            patch.object(
+                context.profiles[0], "accepts", side_effect=lambda a: a.max() > 0.17
+            ),
+            patch.object(context.profiles[1], "accepts", return_value=True),
+        ):
+
+            def apply():
+                return context.refine(audio, tracks, [tracks])[0]
+
+            np.testing.assert_array_equal(apply(), own)
+            evidence[0, 30:32, 2] = 0.25
+            self.assertFalse(apply().any())
+            evidence[0, 30:32, 2] = 0
+            evidence[1, :, 1] = 0.01
+            self.assertFalse(apply().any())
+            evidence[1, :, 1] = 0.98
+            self.matcher.vector = lambda x: np.array(
+                [0.45 if x.max() > 0.17 else 0.64, 0.12]
+            )
+            self.assertFalse(apply().any())
+            self.matcher.vector = lambda x: np.array(
+                [0.45 if x.max() < 0.17 else 0.64, 0.12]
+            )
+            self.assertFalse(apply().any())
+            np.testing.assert_array_equal(tracks[0], own)
+
     def test_short_rejection_cannot_change_sides_or_erase_a_verified_leading_turn(self):
         np = self.np
         t = np.arange(2 * RATE) / RATE
@@ -337,6 +376,22 @@ class ContextTests(unittest.TestCase):
         y = context.refine(burst, both, [both])
         self.assertFalse(y[0].any())
         np.testing.assert_array_equal(y[1], burst)
+
+    def test_a_new_candidate_cannot_claim_the_original_projection_exception(self):
+        np = self.np
+        context = self.context([], [])
+        audio = np.full(30 * FRAME, 0.2, np.float32)
+        initial = np.zeros((2, len(audio)), np.float32)
+        proposed = np.stack([audio, audio * 0])
+        evidence = np.zeros((2, 60, 3))
+        evidence[:, :, 0] = 1
+        with (
+            patch.object(context, "observe", return_value=evidence),
+            patch.object(context, "reply", return_value=proposed),
+            patch.object(context.profiles[0], "accepts", return_value=False),
+            patch.object(context, "confirm_reply", side_effect=AssertionError),
+        ):
+            self.assertFalse(context.refine(audio, initial, [initial]).any())
 
     def test_duration_limits_prevent_matching_fragments_and_bound_reference_work(self):
         np = self.np
