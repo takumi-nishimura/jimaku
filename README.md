@@ -481,6 +481,18 @@ uv run --no-project --python "$python" python benchmarks/replies.py --check-asr 
 
 補正の効果を測るときは `--paired` を使うと，音声を合成・分離し直さずに同じ入力を比較できる．各行に補正後の結果，`withoutContext` に補正前の結果を出す．両方とも同じタイミングでPCM16に量子化し，補正前の音声をファイルに保存しない．
 
+同じ設定で測ったペアを集計するには，標準入力か複数のJSONLファイルを `benchmarks/reply_scores.py` に渡す．区間のずらし方，音量，話速，発話の種類が違う結果は別々に集計する．同じ条件の重複や，補正前後で入力の違う行があればエラーになる．
+
+```sh
+uv run --no-project --python "$python" python benchmarks/replies.py --check-asr --speaker-context --paired --all-offsets \
+  | uv run --no-project --python "$python" python benchmarks/reply_scores.py
+```
+
+- `total` は測れた件数，`withoutContext` と `withContext` はそれぞれ補正前と補正後に該当した件数．`withoutOnly` は補正前だけ，`withOnly` は補正後だけに該当した件数を表す．
+- 原文に一致した返事を `match`，先行文を `primaryMatch` で数える．登録者同士で発話が重なり，両方の認識結果がそれぞれの単独音声と同じだった場合は `bothSameAsClean` に数える．単独音声の認識が空なら，同じかどうかの集計から除く．
+- 未登録者の試験では，不在の登録者側に音が出た場合を `absentAudio`，文字が出た場合を `absentText`，未登録者の発話と文字が一致した場合を `outsiderText` で数える．
+- 発話中の登録者側だけに未登録者の声が混ざることもある．未登録者の波形に対する係数の絶対値がどちらかの出力で0.1を超えた場合を `outsiderGainOver10pct`，相手側で超えた場合を `outsiderOnPartnerOver10pct` で数える．`exclusiveResidualOver10pct` は未登録者だけが話す区間でL2ノルム比が0.1を超えた件数．いずれも音の残り方を調べる目安であり，聞き取れた単語の割合は表さない．
+
 合成音声の再試験では `referenceSHA256`（参照2本），`inputSHA256`（混合音），`outputSHA256`（片側ずつ連結した出力）の一致を確認できる．いずれもPCM16のハッシュで，実際の通訳時には記録しない．
 
 同じ声と文でも合成し直すと波形が変わる場合がある．初回に `--save-clips sample.zip` を付けると，その組の合成音声を新規ZIPに保存してから評価する．次回は同じ組で `--load-clips sample.zip` を指定する．参照，先行文，返事を再合成せず，重なり方や音量を変えて再試験できる．既存のZIPは上書きしない．
