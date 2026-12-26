@@ -113,7 +113,7 @@ class VoiceProfile:
         if len(periods) >= max(32, len(times) / 4):
             self.pitch_range = np.percentile(RATE / periods, (10, 25, 50, 75, 90, 95))
 
-    def accepts(self, audio):
+    def accepts(self, audio, *, low_ending=False):
         import numpy as np
 
         times, frames = spectral_detail(audio)
@@ -122,6 +122,16 @@ class VoiceProfile:
         nearest = (frames @ self.bank.T).max(axis=1)
         if np.percentile(nearest, 90) < self.minimum:
             return False
+        if low_ending:
+            # A final phrase can sit entirely in the lower register. It
+            # still needs strong spectral support and enough voiced frames.
+            if self.pitch_range is None or np.median(nearest) < self.lower:
+                return False
+            periods = voiced_periods(audio, times)
+            if len(periods) < max(8, len(times) / 4):
+                return False
+            median, high = np.percentile(RATE / periods, (50, 90))
+            return self.pitch_range[0] <= median <= high <= self.pitch_range[2]
         if self.pitch_range is not None:
             # Intonation can change the register of a whole question. Once
             # 800 ms of active frames match as well as the reference itself,
@@ -528,6 +538,8 @@ class SpeakerContext:
 
     def matches_solo(self, voiced, side):
         """Require an identified passage and independent support at both ends."""
+        if len(voiced) < 25:
+            return False
         scores = self.matcher.references @ self.matcher.vector(voiced)
         if decide(scores, len(voiced)) != side:
             return False
@@ -823,6 +835,49 @@ class SpeakerContext:
             return False
         return self.confirm_reply(audio[cut], tracks[:, cut], side, scores, active)
 
+    def low_ending(self, original, side, track, cut, observe):
+        """Retain only an independently verified continuation across a brief pause."""
+        import numpy as np
+
+        if np.count_nonzero(level(blocks(track[cut])) > 0.002) < 25:
+            return cut
+        prior = blocks(track[: cut.start])
+        voiced = level(prior) > 0.002
+        if voiced.sum() < 40:
+            return cut
+        last = int(np.flatnonzero(voiced)[-1])
+        if len(prior) - last - 1 > 8:
+            return cut
+        evidence = observe()
+        if evidence is None:
+            return cut
+        # The pause itself must be attributed to this participant only.
+        start = last * FRAME // HOP
+        if evidence[:, start : cut.start // HOP, 1 - side].max() >= 0.1:
+            return cut
+        passage = evidence[:, start:]
+        support = (passage[:, :, side].min(0) > 0.9) & (passage[:, :, 2].max(0) < 0.1)
+        gaps = np.flatnonzero(~support)
+        stop = (start + int(gaps[0])) * HOP if gaps.size else len(track)
+        # A replacement or a newly added sample cannot use this exception.
+        changed = np.flatnonzero(track[cut] != original[side, cut])
+        if changed.size:
+            stop = min(stop, cut.start + int(changed[0]))
+        if stop - cut.start < 25 * FRAME:
+            return cut
+        part = track[cut.start : stop]
+        frames = blocks(part)
+        active = frames[level(frames) > 0.002]
+        if (
+            len(active) >= 25
+            and self.profiles[side].accepts(part, low_ending=True)
+            and self.matches_solo(active, side)
+            and self.matches_solo(prior[voiced], side)
+            and self.replies[side].accepts(part, other=self.replies[1 - side])
+        ):
+            return slice(stop, None)
+        return cut
+
     def reply(self, audio, tracks, evidence):
         """Consider one brief residual only on a still empty side."""
         import numpy as np
@@ -995,12 +1050,11 @@ class SpeakerContext:
                 self.confirm_projection, audio, track, side, observe, tracks
             )
             cut = profile.withheld(track, confirm=confirm)
-            if (
-                cut is not None
-                and cut.start is not None
-                and self.confirm_ending(audio, tracks, side, track, cut, observe)
-            ):
-                cut = None
+            if cut is not None and cut.start is not None:
+                if self.confirm_ending(audio, tracks, side, track, cut, observe):
+                    cut = None
+                else:
+                    cut = self.low_ending(tracks, side, track, cut, observe)
             if cut is not None:
                 if adjusted is tracks:
                     adjusted = tracks.copy()

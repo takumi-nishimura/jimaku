@@ -593,6 +593,79 @@ class ContextTests(unittest.TestCase):
         context.profiles[0].accepts = lambda x: False
         self.assertFalse(confirmed())
 
+    def test_low_register_ending_needs_spectral_and_pitch_support(self):
+        np = self.np
+        profile = sc.VoiceProfile(self.references[0])
+        profile.bank = np.array([[1.0, 0.0]])
+        profile.lower = 0.76
+        profile.minimum = 0.8
+        profile.pitch_range = np.array([70, 80, 90, 100, 110, 115])
+        frames = np.tile([0.82, 0.0], (50, 1))
+        with (
+            patch.object(sc, "spectral_detail", return_value=(np.arange(50), frames)),
+            patch.object(sc, "voiced_periods") as measure,
+        ):
+
+            def check():
+                return profile.accepts(self.audio, low_ending=True)
+
+            measure.return_value = np.full(48, RATE / 78)
+            self.assertTrue(check())
+            frames[:30, 0] = 0.7
+            self.assertFalse(check())
+            frames[:, 0] = 0.82
+            for hz in (65, 120):
+                measure.return_value = np.full(48, RATE / hz)
+                self.assertFalse(check())
+            measure.return_value = np.full(10, RATE / 78)
+            self.assertFalse(check())
+            profile.pitch_range = None
+            self.assertFalse(check())
+
+    def test_low_ending_keeps_only_existing_speech_up_to_the_first_conflict(self):
+        np = self.np
+        context = self.context([], [])
+        cut = slice(57 * FRAME, None)
+        signal = np.full(97 * FRAME, 0.2, np.float32)
+        signal[50 * FRAME : cut.start] = 0
+        tracks = np.stack([signal, signal * 0])
+        evidence = np.zeros((2, 194, 3))
+        evidence[:, :, 0] = 0.99
+        with (
+            patch.object(context.profiles[0], "accepts", return_value=True) as profile,
+            patch.object(context, "matches_solo", return_value=True) as match,
+            patch.object(context.replies[0], "accepts", return_value=True) as reply,
+        ):
+
+            def keep():
+                return context.low_ending(
+                    tracks, 0, signal, cut, lambda: evidence
+                ).start
+
+            self.assertEqual(keep(), len(signal))
+            self.assertTrue(profile.call_args.kwargs["low_ending"])
+            self.assertIs(reply.call_args.kwargs["other"], context.replies[1])
+            for vote in (profile, match, reply):
+                vote.return_value = False
+                self.assertEqual(keep(), cut.start)
+                vote.return_value = True
+            evidence[1, 170, 2] = 0.1
+            self.assertEqual(keep(), 85 * FRAME)
+            evidence[1, 170, 2] = 0
+            tracks[0, 86 * FRAME] = 0
+            self.assertEqual(keep(), 86 * FRAME)
+            tracks[0, 76 * FRAME] = 0
+            self.assertEqual(keep(), cut.start)
+            tracks[0] = signal
+            # A competing voice, a break in support or a longer pause must veto.
+            for slot, score in [(1, 0.1), (2, 0.1), (0, 0.9)]:
+                previous = evidence[1, 108, slot]
+                evidence[1, 108, slot] = score
+                self.assertEqual(keep(), cut.start)
+                evidence[1, 108, slot] = previous
+            signal[48 * FRAME : 50 * FRAME] = 0
+            self.assertEqual(keep(), cut.start)
+
     def test_post_overlap_ending_is_checked_on_unchanged_solo_samples_only(self):
         np = self.np
         context, tracks, evidence, _ = self.interrupted_pair()
