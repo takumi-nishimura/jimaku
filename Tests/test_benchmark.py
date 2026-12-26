@@ -25,6 +25,7 @@ from benchmarks.isolation import (
 )
 from benchmarks.isolation_asr import HAAS, NANO, responses, scores
 from benchmarks.replies import (
+    RECOMBINED,
     SETS,
     check_absent,
     compare,
@@ -351,6 +352,36 @@ class ReplyMeasurements(unittest.TestCase):
             others = {(r["word"], r["gap"]) for r in rows if not r["enrolled"]}
             self.assertEqual(len(known), 40)
             self.assertEqual(set(known), others)
+
+    def test_recombined_voices_use_new_lines_and_keep_both_roles_separate(self):
+        previous = {
+            text
+            for pair, _ in SETS.values()
+            for _, ref, sentence, words, _ in pair
+            for text in (ref, sentence, *words)
+        }
+        for pair, gaps in RECOMBINED.values():
+            enrolled = {name for name, *_ in pair}
+            self.assertEqual(len(enrolled), 2)
+            self.assertEqual(len(gaps), 4)
+            self.assertLess(gaps[1], 0)
+            self.assertGreater(gaps[2], 0)
+            for _, ref, sentence, words, outsiders in pair:
+                self.assertTrue(enrolled.isdisjoint(outsiders))
+                self.assertEqual(len(set(outsiders)), 4)
+                self.assertEqual(len(words), 4)
+                for text in (ref, sentence, *words):
+                    self.assertNotIn(text, previous)
+                    previous.add(text)
+        # Include the same two voices on opposite sides of the decision.
+        for cast, enrolled, outsider in (
+            (SETS["challenge"], "Eddy", "Reed"),
+            (RECOMBINED["train"], "Reed", "Eddy"),
+        ):
+            japanese = cast[0][0]
+            name, _, _, _, others = japanese
+            self.assertEqual(name, enrolled)
+            self.assertIn(outsider, others)
 
     def test_interference_inside_the_overlap_is_independent_of_a_silent_tail(self):
         import numpy as np

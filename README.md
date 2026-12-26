@@ -483,6 +483,8 @@ uv run --no-project --python "$python" python benchmarks/replies.py --check-asr 
 
 各コマンドに `--alternate`，`--validation`，`--challenge`，`--reserve`，`--transfer`，`--cafe`，`--workshop` のいずれかを付けると声，参照文，返事，重なりの長さを変える．登録者と発話文は8組で異なり，未登録者には別の組の登録者も含める．各組は登録者の返事40件と未登録者64件．`gap` が負のときは先行文と重なり，`null` は返事のみ．
 
+さらに `--park` と `--train` では，一部の声を別の言語や役割で組み合わせ，新しい台詞で試す．特に `--train` は列車についての会話で，`--challenge` で日本語を話す登録者だったEddyを未登録者にし，Reedを登録する．声の似た2人の役割を入れ替えた影響を追えるように，この2組の結果は上の8組と分けて集計する．
+
 `match` と `primaryMatch` は分離後の返事と先行文，`cleanMatch` と `cleanPrimaryMatch` は同じ時間位置の単独音声でのNanoの原文一致を示す．`sameAsClean` と `primarySameAsClean` は単独音声と分離後の認識結果が同じなら真，単独音声の認識結果が空なら `null` になる．例えば「十時半」がどちらでも「10時半」になれば，原文一致は偽で，認識結果の一致は真になる．どの比較でも句読点などの正規化は共通．
 
 `replyGain` と `otherGain` は返事の成分がそれぞれ返事側と先行文側に，`primaryGain` は先行文の成分が先行文側にどの程度残ったかを試行全体で測った係数．`absentAudio` は不在の登録者側への出力の有無を示す．

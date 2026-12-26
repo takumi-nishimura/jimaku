@@ -161,6 +161,45 @@ SETS = {
     "workshop": (WORKSHOP, (-0.26, -0.10, 0.13, 0.59)),
 }
 
+# Reuse voice names in different pairings, languages and roles. Keep these
+# separate from the eight casts with disjoint enrollment names.
+PARK = (
+    (
+        "Grandpa",
+        "私はふだん朝の散歩を楽しみにしています",
+        "明日は午後から公園で散歩しましょう",
+        ("行きます", "はいはいはい", "あとで", "そうなんだ"),
+        ("Reed", "Eddy", "Sandy", "Kyoko"),
+    ),
+    (
+        "Tara",
+        "We will talk for a while and then take a break outside.",
+        "I will wait for you by the front gate",
+        ("Of course not.", "I can.", "Will do.", "Not now."),
+        ("Karen", "Moira", "Samantha", "Tessa"),
+    ),
+)
+TRAIN = (
+    (
+        "Reed",
+        "私の声がどのように聞こえるか確かめましょう",
+        "電車を降りたら出口で待っていてください",
+        ("大丈夫です", "そうかも", "いいです", "はい了解"),
+        ("Grandpa", "Eddy", "Sandy", "Kyoko"),
+    ),
+    (
+        "Rocko",
+        "I would like to check how this short recording sounds to you.",
+        "Make sure you have your bags and your phone",
+        ("I did.", "Right here.", "Sure thing.", "All done."),
+        ("Grandpa", "Eddy", "Aman", "Daniel"),
+    ),
+)
+RECOMBINED = {
+    "park": (PARK, (-0.22, -0.12, 0.17, 0.57)),
+    "train": (TRAIN, (-0.24, -0.03, 0.15, 0.52)),
+}
+
 
 @cache
 def clip(side, name, text):
@@ -173,6 +212,7 @@ def clip(side, name, text):
         "Tessa",
         "Rishi",
         "Aman",
+        "Tara",
     ):
         name += (" (日本語（日本）)", " (英語（アメリカ）)")[side]
     return samples(render(name, text).tobytes())
@@ -470,7 +510,8 @@ def compare(evaluate, model, refine, pair, gaps, sdk=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group()
-    for name in sorted(SETS.keys() - {"base"}):
+    casts = SETS | RECOMBINED
+    for name in sorted(casts.keys() - {"base"}):
         group.add_argument(f"--{name}", dest="pair", action="store_const", const=name)
     parser.set_defaults(pair="base")
     archive = parser.add_mutually_exclusive_group()
@@ -509,7 +550,7 @@ def main():
             "JIMAKU_STATE", Path.home() / "Library/Application Support/jimaku"
         )
     )
-    pair, gaps = SETS[args.pair]
+    pair, gaps = casts[args.pair]
     source = clip
     if path := args.save_clips or args.load_clips:
         source = recorded_clips(path, pair, save=args.save_clips is not None)
