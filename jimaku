@@ -46,9 +46,11 @@ jimaku [--mic] [--from auto|en|ja] [--to auto|en|ja|off] [--no-vad]
        [--headless] [--drafts] [--no-drafts] [--low-power]
        [--json] [--timing] [--check-audio] [--translate-final-only]
        [--benchmark realtime|offline]
+       [--speak [--speech-output UID | --speech-wav NEW_DIRECTORY] [--speech-interrupt]]
        [--machine-readable] [--save [DIRECTORY] [--record] [--speakers]]
 
 jimaku open     Open the default session directory in Finder
+jimaku --list-output-devices   List local audio outputs and stable UIDs
 jimaku watch DIRECTORY [--cursor BYTES] [--wait SECONDS] [--limit COUNT]
 jimaku reprocess DIRECTORY [--engine whispercpp|cohere|speechcpp] [--from auto|en|ja]
        [--to auto|en|ja|off] [--speakers|--no-speakers] [--json] [--timing]

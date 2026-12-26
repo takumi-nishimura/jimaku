@@ -24,6 +24,8 @@ MODELS = (
     "nemotron-3.5-asr-streaming-0.6b",
     "nemotron-3.5-transcribe",
     "kanaria-v1.0",
+    "qwen3-tts-0.6b",
+    "irodori-tts-v5-pdd4",
 )
 
 

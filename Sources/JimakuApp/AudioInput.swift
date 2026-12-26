@@ -47,18 +47,19 @@ final class SystemAudio: AudioInput {
     private var ioProc: AudioDeviceIOProcID?
     private var started = false
 
-    init() throws {
+    init(excludePlayback: Bool = false) throws {
         (samples, sink) = AsyncThrowingStream.makeStream(bufferingPolicy: .bufferingOldest(128))
         do {
-            try start()
+            try start(excludePlayback: excludePlayback)
         } catch {
             stop()
             throw error
         }
     }
 
-    private func start() throws {
-        let description = CATapDescription(monoGlobalTapButExcludeProcesses: [])
+    private func start(excludePlayback: Bool) throws {
+        let excluded = excludePlayback ? [try SpeechDevice.ownProcess()] : []
+        let description = CATapDescription(monoGlobalTapButExcludeProcesses: excluded)
         description.name = "jimaku"
         description.isPrivate = true
         description.muteBehavior = .unmuted

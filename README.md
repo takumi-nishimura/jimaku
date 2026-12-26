@@ -46,6 +46,8 @@ Cohere を試すには `./jimaku install --with-cohere`（アプリだけを準�
 | `cohere-transcribe-2.0` | 日英 | 2.3 GB |
 | `cohere-transcribe-2.0-nano` | 日英 | 493 MB |
 | `nemotron-3.5-transcribe` | 日英，長時間再処理 | 19 GB |
+| `qwen3-tts-0.6b` | 英語読み上げ | 1.2 GB |
+| `irodori-tts-v5-pdd4` | 日本語読み上げ | 1.7 GB |
 
 - [speech.cpp v0.20.1](https://github.com/nyosegawa/speech.cpp/releases/tag/v0.20.1) のmacOS arm64版をSHA-256で照合し，C APIと接続するワーカーをビルドする．固定版に含まれるカタログを使い，GGUFファイルのサイズとSHA-256を検証する．`doctor` の `speechcpp.models` にモデルごとのリビジョンと検証結果が出る．起動時にモデルは取得しない．
 - `--speech-device auto` が既定．Metalを必須にする場合は `gpu`，CPUだけで動かす場合は `cpu`（2スレッド）を指定する．日本語専用モデルでは `--from auto` でも日本語を使う．CohereのGGUF版は `--cohere-transcript-mode` に対応し，FullとNanoの両方を追加するとFullで `--draft-model nano` を使える．
@@ -90,6 +92,23 @@ jimaku --translate-final-only       # Translate only finalized captions to reduc
 - `--json` での日英音声合成など，完成した英訳だけを使う場合は `--from ja --to en` を指定し，`stage == "final"` かつ `translationComplete == true` の空でない `translation` を選ぶ．同じ実行の `block` ごとに一度だけ処理する．`stage` は原文の確定状態で，同じブロックに訳の途中経過が複数回届く．`committedTranslation` は字幕の確定済みの先頭部分であり，全文の完成を表さない．旧版で完了フラグがない場合は，保存セッションの `translation` イベントを使う．
 - `--timing` で認識・翻訳の所要時間（ms）を標準エラーに出力する．Cohere の認識時間には使用モデルも表示する．
 - 暫定翻訳は電力消費を抑えるため，前回開始から 0.8 秒未満の更新を間引き，12 文字以上の変化または句読点区切りがある場合だけ再実行する．新しい暫定本文へ切り替えるときは実行中の古い翻訳をキャンセルする．`--translate-final-only` を指定すると確定字幕だけを翻訳する．
+
+### 訳文を読み上げる
+
+入力と翻訳は従来のモデルを使える．読み上げは明示的に `--speak` を付けたときだけ有効になる．まずファイルで出力と内容を確かめる．
+
+```sh
+./jimaku setup-speech qwen3-tts-0.6b irodori-tts-v5-pdd4
+./jimaku --file example.wav --from ja --to en --speak --speech-wav ./translated-audio --headless
+./jimaku --list-output-devices
+./jimaku --mic --from ja --to en --speak --speech-output BlackHole2ch_UID
+./jimaku --from en --to ja --speak --speech-interrupt
+```
+
+- 英訳にはQwen3-TTS CustomVoiceのRyan，和訳にはIrodori-TTS v5 PDD 4ステップを使う．必要な訳先のモデルだけを準備する．`--from auto --to auto` では入力言語に応じて逆方向に訳す．
+- 確定した原文だけを翻訳し，ブロック単位で完成した訳文を一度ずつ読む．長い発話では文の途中で区切られることがある．通常は順番に再生し，再生待ちが8件を超えるとエラー終了する．`--speech-interrupt` は新しいブロックの原文が得られた時点で前の音声と待ち行列を取り消す．途中で止めるにはCtrl+Cを使う．
+- 出力先の指定を省くと起動時の既定出力を使う．`--speech-output` は一覧の `uid` を指定する．仮想デバイスを使う場合，Web会議側のマイクにも同じデバイスを指定する．jimakuはドライバーの導入やシステムの既定出力の変更を行わない．実際の会議に参加する前に，会議アプリのマイクテストで確認する．
+- システム音声の取得対象から自分の再生プロセスを除く．マイクがスピーカーの音を拾う場合はヘッドホンを使う．`--speech-wav` はファイル入力専用で，新規ディレクトリにブロック別のモノラルPCM16を書き，デバイスへは出力しない．読み上げは再認識と機械可読モードには使えない．
 
 ### 文字起こしと録音の保存
 
@@ -201,6 +220,7 @@ uv run --no-project python benchmarks/fixtures.py "$scratch/clips"
 uv run --no-project python benchmarks/asr.py "$scratch/clips/clips.json" --mode realtime --engine whispercpp
 uv run --no-project python benchmarks/asr.py "$scratch/clips/clips.json" --mode realtime --engine cohere --draft-model nano
 uv run --no-project python benchmarks/asr.py "$scratch/clips/clips.json" --mode offline --engine cohere
+uv run --no-project python benchmarks/asr.py "$scratch/clips/clips.json" --mode realtime --engine cohere --target auto --speak --trace-dir "$scratch/tts"
 ```
 
 - `--clips ja en` などで対象を絞り，`--repeat 3` で試行を増やせる．`--target auto` で翻訳完了まで計測する．録音は1ファイル1発話を想定し，入力SHA-256，言語，正解文，発話開始・終了秒をマニフェストに持つ．同じ音声を使って比較する．
@@ -209,6 +229,8 @@ uv run --no-project python benchmarks/asr.py "$scratch/clips/clips.json" --mode 
 - `firstMs` と `stableMs` は発話開始から初表示と最初の確定部分まで，`finalMs` と `translationMs` は発話終了から最後の原文確定と全ブロックの訳完了まで．実時間のみ集計し，検出できた件数と最近順位法の中央値・95パーセンタイルを返す．`rewrittenChars` は同一ブロックの更新で共通接頭辞以降から消えた文字数の合計．
 - 日本語CERと英語WERはNFKC，大小文字・句読点の正規化後の総編集距離を総正解長で割る．表記の違いも誤りになる．無音での誤認識，発話の全脱落，入力の明示的な未処理は別々に集計する．合成音声の結果は実会議での精度を示さない．
 - `sampledPeakBytes` は入力時にアプリと直接の認識・翻訳ワーカーの物理メモリ使用量を合計した標本最大値．`cpuSeconds` と `energyJoules` は同じプロセス群の入力開始前後のOSカウンタ差分．エネルギーはプロセスに帰属する推定値で，Mac全体の電力やGPUの電力は測っていない．取得できない値は省略する．
+
+- `--speak` の計測では再生を行わず，`--trace-dir` 指定時だけ合成音声も保存する．`ttsFirstMs` は最初の訳の確定からPCM到着まで（待ち時間込み），`ttsQueueMs` は最長の待ち時間，`ttsRtf` は合成処理にかかった秒数を出力音声の秒数で割った値．`endToAudioMs` は発話終了から最後の訳の最初のPCMまでを示す．デバイスやWeb会議で聞こえるまでの遅延は含まない．
 
 ### ビルドとテスト
 

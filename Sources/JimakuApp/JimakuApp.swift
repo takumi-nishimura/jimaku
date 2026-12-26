@@ -97,6 +97,10 @@ private struct LiveOptions {
     var translateFinalOnly = false
     var machineReadable = false
     var benchmark: ReplayMode?
+    var speak = false
+    var speechOutput: String?
+    var speechWAV: URL?
+    var interruptSpeech = false
 
     init(_ args: [String], defaults: SessionMetadata? = nil) throws {
         var index = 0
@@ -121,6 +125,20 @@ private struct LiveOptions {
             let option = args[index]
             index += 1
             switch option {
+            case "--speak": speak = true
+            case "--speech-interrupt": interruptSpeech = true
+            case "--speech-output", "--speech-wav":
+                guard index < args.count, !args[index].isEmpty, !args[index].hasPrefix("--") else {
+                    throw JimakuError("\(option) の値を指定する．")
+                }
+                if option == "--speech-output" {
+                    guard speechOutput == nil else { throw JimakuError("出力先の指定が重複している．") }
+                    speechOutput = args[index]
+                } else {
+                    guard speechWAV == nil else { throw JimakuError("音声保存先の指定が重複している．") }
+                    speechWAV = URL(fileURLWithPath: args[index], isDirectory: true)
+                }
+                index += 1
             case "--speech-stream", "--no-speech-stream":
                 guard streaming == nil else { throw JimakuError("逐次認識の指定が重複している．") }
                 streaming = option == "--speech-stream"
@@ -342,6 +360,21 @@ private struct LiveOptions {
         } else if source != "auto", source == target {
             target = nil
         }
+        if speak {
+            guard target != nil, defaults == nil, !machineReadable, !checkAudio else {
+                throw JimakuError("--speak にはライブまたはファイル入力と翻訳先が必要です．機械可読モードでは使用できない．")
+            }
+            guard speechWAV == nil || (file != nil && speechOutput == nil && !interruptSpeech) else {
+                throw JimakuError("--speech-wav は --file 専用です．デバイス出力・割り込みとは併用できない．")
+            }
+            guard benchmark == nil || (speechOutput == nil && !interruptSpeech) else {
+                throw JimakuError("--benchmark は音声デバイス出力・割り込みとは併用できない．")
+            }
+            // Do not carry draft translation commitments into spoken output.
+            translateFinalOnly = true
+        } else if speechOutput != nil || speechWAV != nil || interruptSpeech {
+            throw JimakuError("音声出力の指定には --speak が必要です．")
+        }
     }
 
     var enableDrafts: Bool {
@@ -410,7 +443,9 @@ struct Jimaku {
                    [--headless] [--drafts] [--no-drafts] [--low-power]
                    [--json] [--timing] [--check-audio] [--translate-final-only]
                    [--benchmark realtime|offline]
+                   [--speak [--speech-output UID | --speech-wav NEW_DIRECTORY] [--speech-interrupt]]
                    [--machine-readable] [--save [DIRECTORY] [--record] [--speakers]]
+            jimaku --list-output-devices
             jimaku reprocess DIRECTORY [--engine whispercpp|cohere|speechcpp] [--from auto|en|ja]
                    [--to auto|en|ja|off] [--speakers|--no-speakers] [--json] [--timing]
                    [--machine-readable] [--whole-file] [--cohere-transcript-mode verbatim|clean]
@@ -424,6 +459,12 @@ struct Jimaku {
             return
         }
         do {
+            if arguments == ["--list-output-devices"] {
+                var result = try JSONEncoder().encode(SpeechDevice.outputs())
+                result.append(10)
+                try FileHandle.standardOutput.write(contentsOf: result)
+                return
+            }
             var options: LiveOptions
             if arguments.first == "reprocess" {
                 guard arguments.count >= 2, !arguments[1].hasPrefix("--") else {
@@ -508,6 +549,7 @@ private final class LiveSession {
     private var wholeFileAudio: WholeFileAudio?
     private var diagnostics: BackendDiagnostics?
     private var benchmark: Benchmark?
+    private var speechQueue: SpeechQueue?
     private let machineReporter: MachineReadableReporter?
 
     init(options: LiveOptions, stateDirectory: URL, overlay: CaptionOverlay?) {
@@ -551,6 +593,7 @@ private final class LiveSession {
         if interrupted { exit(0) }
         userQuit = true
         interrupted = true
+        speechQueue?.stop()
         input?.stop()
         if input == nil || options.recordingPlan != nil {
             if let worker = mlx { Task { await worker.stop() } }
@@ -593,6 +636,7 @@ private final class LiveSession {
                 guard let self else { return }
                 if self.interrupted { exit(130) }
                 self.interrupted = true
+                self.speechQueue?.stop()
                 self.input?.stop()
                 self.wholeFileAudio?.stopSegmentation()
                 if self.input == nil || self.options.recordingPlan != nil {
@@ -612,7 +656,7 @@ private final class LiveSession {
         } else if options.mic {
             source = try MicrophoneAudio()
         } else {
-            source = try SystemAudio()
+            source = try SystemAudio(excludePlayback: options.speak)
         }
         input = source
         return source
@@ -693,6 +737,39 @@ private final class LiveSession {
     private func stream(storage: SessionStorage?) async throws {
         let state = stateDirectory
         let models = state.appendingPathComponent("models")
+        defer {
+            speechQueue?.stop()
+            speechQueue = nil
+        }
+        if options.speak {
+            let queue = SpeechQueue(interrupt: options.interruptSpeech, report: { [weak self] measurement in
+                self?.benchmark?.synthesized(measurement)
+                if self?.options.timing == true {
+                    let first = Int(measurement.firstChunkMs.rounded())
+                    let total = Int(measurement.synthesisMs.rounded())
+                    self?.diagnostic("[timing] synthesis block=\(measurement.block) first_ms=\(first) total_ms=\(total)")
+                }
+            }, cancelled: { [weak self] block in
+                if self?.options.timing == true {
+                    self?.diagnostic("[timing] speech interrupted block=\(block)")
+                }
+            }, fail: { [weak self] in self?.input?.stop() })
+            speechQueue = queue
+            let sources = [CaptionLanguage.english, .japanese].filter { language in
+                options.source == language.rawValue || (options.source == "auto" &&
+                    (options.speech?.model.japaneseOnly != true || language == .japanese))
+            }
+            let targets = Set(sources.compactMap { options.targetLanguage(for: $0) })
+            do {
+                try await queue.prepare(state: state, languages: targets, device: options.speechOutput,
+                                        wav: options.speechWAV, benchmark: options.benchmark != nil,
+                                        errorOutput: diagnostics?.processStandardError ?? .standardError)
+            } catch {
+                if interrupted { return }
+                throw error
+            }
+            if interrupted { return }
+        }
         if options.wholeFile || options.recordingPlan != nil {
             wholeFileAudio = try WholeFileAudio(
                 state: state, models: models, useSilero: options.wholeFile,
@@ -835,6 +912,7 @@ private final class LiveSession {
         if options.benchmark != nil {
             children = await recognizer.processIDs
             if let mlx { children.append(await mlx.processID) }
+            children.append(contentsOf: speechQueue?.processIDs ?? [])
         }
         let source: any AudioInput
         do {
@@ -919,6 +997,7 @@ private final class LiveSession {
         do {
             try await deliver(session, fixedLanguage: fixedLanguage, translators: translators, storage: storage, encoder: encoder)
             try await feed.value
+            try await speechQueue?.finish()
             if let benchmark, !interrupted {
                 try benchmark.finish(submittedSamples: await recognizer.submittedSamples)
             }
@@ -1024,6 +1103,10 @@ private final class LiveSession {
                     .map { translators[$0] != nil } ?? false
                 overlay?.update(caption, expectsTranslation: expectsTranslation)
                 try storage?.append(caption)
+                if let speechQueue {
+                    let language = (fixedLanguage ?? caption.sourceLanguage).flatMap { options.targetLanguage(for: $0) }
+                    try speechQueue.receive(caption, target: language)
+                }
                 if let benchmark {
                     try benchmark.emit(caption)
                 } else if options.machineReadable {

@@ -23,6 +23,7 @@ final class Benchmark {
         let cpuSeconds: Double?
         let energyJoules: Double?
         let sampledPeakBytes: UInt64?
+        let synthesis: [SynthesisTiming]?
     }
 
     private struct Usage {
@@ -53,6 +54,7 @@ final class Benchmark {
     private var peak: UInt64 = 0
     private var samples = 0
     private var unprocessed = 0
+    private var synthesis: [SynthesisTiming] = []
     private let encoder = JSONEncoder()
 
     init(mode: ReplayMode, start: ContinuousClock.Instant, children: [pid_t]) {
@@ -73,6 +75,7 @@ final class Benchmark {
     }
 
     func skipped(_ count: Int) { unprocessed += count }
+    func synthesized(_ timing: SynthesisTiming) { synthesis.append(timing) }
 
     func emit(_ caption: Caption) throws {
         try write(Update(at: elapsed, caption: caption))
@@ -98,7 +101,7 @@ final class Benchmark {
             mode: mode.rawValue, inputSamples: samples, submittedSamples: submittedSamples,
             unprocessedSamples: unprocessed,
             seconds: seconds, processCount: pids.count, cpuSeconds: cpu, energyJoules: energy,
-            sampledPeakBytes: peak > 0 ? peak : nil
+            sampledPeakBytes: peak > 0 ? peak : nil, synthesis: synthesis.isEmpty ? nil : synthesis
         ))
     }
 

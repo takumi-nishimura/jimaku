@@ -56,6 +56,35 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(item["translationMs"], 500)
         self.assertEqual(item["rtf"], 1.5)
 
+    def test_synthesis_matches_finals_and_includes_queue_delay_only_once(self):
+        update = self.update(
+            1.25, "はい", "final", translation="Yes", translationComplete=True
+        )
+        audio = dict(
+            block=1, firstChunkMs=100, queueMs=25, synthesisMs=200, audioSeconds=0.5
+        )
+        stats = {**self.stats, "synthesis": [audio]}
+        live = score(self.clip, [update, stats], speak=True)
+        self.assertEqual(live["ttsRtf"], 0.4)
+        self.assertEqual(live["ttsFirstMs"], 100)
+        self.assertEqual(live["ttsQueueMs"], 25)
+        self.assertEqual(live["endToAudioMs"], 600)
+        offline = score(self.clip, [update, {**stats, "mode": "offline"}], speak=True)
+        self.assertNotIn("endToAudioMs", offline)
+        for invalid in (
+            [],
+            [audio, audio],
+            [{**audio, "block": 2}],
+            [{**audio, "audioSeconds": 0}],
+            [{**audio, "queueMs": 125}],
+        ):
+            with self.assertRaises(ValueError):
+                score(self.clip, [update, {**stats, "synthesis": invalid}], speak=True)
+        update["caption"]["translation"] = "..."
+        score(self.clip, [update, self.stats], speak=True)
+        with self.assertRaises(ValueError):
+            score(self.clip, [update, stats], speak=True)
+
     def test_drops_and_silence_are_not_zero_latency_or_excluded_from_quality(self):
         miss = score(self.clip, [self.stats])
         false_alarm = score(

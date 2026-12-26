@@ -42,7 +42,7 @@ def errors(ref: list[str], hyp: list[str]) -> tuple[int, int, int]:
     return row[-1]
 
 
-def score(clip: dict, events: list[dict]) -> dict[str, Any]:
+def score(clip: dict, events: list[dict], *, speak: bool = False) -> dict[str, Any]:
     if not events or events[-1].get("mode") not in {"offline", "realtime"}:
         raise ValueError("missing replay summary")
     stats = events[-1]
@@ -52,6 +52,7 @@ def score(clip: dict, events: list[dict]) -> dict[str, Any]:
     stable: dict[int, str] = {}
     finals: dict[int, tuple[float, str]] = {}
     translated: dict[int, float] = {}
+    speakable: set[int] = set()
     rewrites = updates = 0
     first = committed = None
     last_at = 0.0
@@ -79,8 +80,11 @@ def score(clip: dict, events: list[dict]) -> dict[str, Any]:
                 raise ValueError("final changed")
             if source.strip():
                 finals.setdefault(block, (at, source))
-            if item.get("translationComplete") and item.get("translation", "").strip():
+            text = item.get("translation") or ""
+            if item.get("translationComplete") and text.strip():
                 translated.setdefault(block, at)
+                if any(c.isalnum() for c in text):
+                    speakable.add(block)
         if (stable.get(block) or block in finals) and committed is None:
             committed = at
     language = clip["language"]
@@ -106,6 +110,25 @@ def score(clip: dict, events: list[dict]) -> dict[str, Any]:
     }
     if "submittedSamples" in stats:
         result["submittedRatio"] = stats["submittedSamples"] / stats["inputSamples"]
+    speech = stats.get("synthesis", [])
+    if speak or speech:
+        if [item["block"] for item in speech] != sorted(speakable):
+            raise ValueError("synthesis must match completed translations exactly once")
+    if speech:
+        for item in speech:
+            if not (
+                0
+                <= item["queueMs"]
+                <= item["firstChunkMs"]
+                <= item["queueMs"] + item["synthesisMs"] + 0.001
+                and item["audioSeconds"] > 0
+            ):
+                raise ValueError("invalid synthesis timing")
+        result["ttsFirstMs"] = speech[0]["firstChunkMs"]
+        result["ttsQueueMs"] = max(item["queueMs"] for item in speech)
+        result["ttsRtf"] = sum(item["synthesisMs"] for item in speech) / (
+            1000 * sum(item["audioSeconds"] for item in speech)
+        )
     if ref and stats["mode"] == "realtime":
         if first is not None:
             result["firstMs"] = (first - clip["start"]) * 1000
@@ -117,6 +140,11 @@ def score(clip: dict, events: list[dict]) -> dict[str, Any]:
             ) * 1000
         if translated and translated.keys() == finals.keys():
             result["translationMs"] = (max(translated.values()) - clip["end"]) * 1000
+            if speech:
+                last = speech[-1]
+                result["endToAudioMs"] = (
+                    translated[last["block"]] - clip["end"]
+                ) * 1000 + last["firstChunkMs"]
     return result
 
 
@@ -134,6 +162,10 @@ def summarize(rows: list[dict]) -> dict:
         "stableMs",
         "finalMs",
         "translationMs",
+        "ttsFirstMs",
+        "ttsQueueMs",
+        "ttsRtf",
+        "endToAudioMs",
         "rtf",
         "submittedRatio",
         "sampledPeakBytes",
@@ -179,6 +211,7 @@ def main() -> None:
     parser.add_argument("--speech-stream", action="store_true")
     parser.add_argument("--speech-keywords", type=Path)
     parser.add_argument("--low-power", action="store_true")
+    parser.add_argument("--speak", action="store_true")
     parser.add_argument("--auto-language", action="store_true")
     parser.add_argument("--target", choices=["off", "auto", "en", "ja"], default="off")
     parser.add_argument("--clips", nargs="+")
@@ -229,12 +262,19 @@ def main() -> None:
                 command += ["--speech-keywords", str(args.speech_keywords)]
             if args.low_power:
                 command += ["--low-power"]
+            if args.speak:
+                command += ["--speak"]
+                if args.trace_dir:
+                    command += [
+                        "--speech-wav",
+                        str(args.trace_dir / f"{len(rows):04}-audio"),
+                    ]
             events, seconds = run(command, args.timeout)
             if args.trace_dir:
                 (args.trace_dir / f"{len(rows):04}.json").write_text(
                     json.dumps(events, ensure_ascii=False) + "\n"
                 )
-            row = score(clip, events)
+            row = score(clip, events, speak=args.speak)
             if row["mode"] != args.mode:
                 raise ValueError("wrong replay mode")
             row.update(
@@ -245,6 +285,7 @@ def main() -> None:
                 speechStreaming=args.speech_stream,
                 dictionary=args.speech_keywords is not None,
                 lowPower=args.low_power,
+                speak=args.speak,
                 autoLanguage=args.auto_language,
                 draft=args.draft_model,
                 target=args.target,

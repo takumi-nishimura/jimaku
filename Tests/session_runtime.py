@@ -346,7 +346,9 @@ for index, expected in enumerate([27, 12, 12, 6]):
                     for e in events
                     if e["kind"] == "recognition_review"
                 ],
-                [(12.5, 24)],  # Exclude the 0.5 s uncertainty margin of the preceding line.
+                [
+                    (12.5, 24)
+                ],  # Exclude the 0.5 s uncertainty margin of the preceding line.
             )
             self.assertFalse(any(e["kind"] == "input_unprocessed" for e in events))
             attempts = [
@@ -1068,14 +1070,12 @@ Path(os.environ["TEST_WAIT_EXPIRED"]).touch()
                 json.loads(result.stdout.splitlines()[-1])["status"], "failed"
             )
 
-    def test_machine_readable_mode_is_allowlisted_and_records_schema2_coverage(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            root = Path(scratch)
-            repo, state, binary, resources = self.make_app_bundle(root)
-            self.write_cohere_model(state)
-            self.write_translation_model(state)
-            (resources / "cohere_asr_worker.py").write_text(
-                """\
+    def make_translation_bundle(self, root):
+        repo, state, binary, resources = self.make_app_bundle(root)
+        self.write_cohere_model(state)
+        self.write_translation_model(state)
+        (resources / "cohere_asr_worker.py").write_text(
+            """\
 import argparse
 import sys
 from pathlib import Path
@@ -1094,9 +1094,9 @@ def generate(pcm, *, language, word_timestamps):
 
 serve(sys.stdin.buffer, sys.stdout, generate, args.language)
 """
-            )
-            (resources / "translate.py").write_text(
-                """\
+        )
+        (resources / "translate.py").write_text(
+            """\
 import json
 import sys
 
@@ -1111,7 +1111,116 @@ for line in sys.stdin:
         "translation": "TRANSLATION_SENTINEL",
     }), flush=True)
 """
+        )
+        return repo, state, binary, resources
+
+    def test_speech_requires_translation_and_does_not_mix_sinks(self):
+        for args, expected in (
+            (("--speak", "--to", "off"), "--speak"),
+            (("--speak", "--from", "ja", "--to", "ja"), "--speak"),
+            (("--speak", "--machine-readable"), "invalid_arguments"),
+            (("--speak", "--check-audio"), "--speak"),
+            (("--speech-output", "missing"), "--speak"),
+            (("--speech-interrupt",), "--speak"),
+            (("--speak", "--speech-wav", "out"), "--speech-wav"),
+            (
+                ("--speak", "--file", "a", "--speech-wav", "b", "--speech-output", "x"),
+                "--speech-wav",
+            ),
+            (
+                (
+                    "--speak",
+                    "--file",
+                    "a",
+                    "--benchmark",
+                    "offline",
+                    "--speech-interrupt",
+                ),
+                "--benchmark",
+            ),
+        ):
+            result = subprocess.run(
+                [str(APP_BINARY), "--headless", *args],
+                capture_output=True,
+                text=True,
+                timeout=10,
             )
+            self.assertNotEqual(result.returncode, 0, args)
+            if "--machine-readable" in args:
+                self.assertEqual(result.stderr, "")
+                self.assertEqual(json.loads(result.stdout)["reason"], expected)
+            else:
+                self.assertIn(expected, result.stderr, args)
+
+    def test_final_translation_is_synthesized_once_in_a_private_pipe(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            repo, state, binary, _ = self.make_translation_bundle(root)
+            runtime = state / "speech/0.20.1"
+            runtime.mkdir(parents=True)
+            (runtime / "qwen3-tts-0.6b.gguf").touch()
+            worker = runtime / "speech"
+            worker.write_text("""#!/usr/bin/env python3
+import json
+import sys
+from pathlib import Path
+assert sys.argv[1] == "worker"
+print(json.dumps(dict(type="ready", protocol=4, version="0.20.1",
+                      model=dict(task="synthesis", sample_rate=24000))), flush=True)
+for line in sys.stdin:
+    request = json.loads(line)
+    with Path(__file__).with_suffix(".jsonl").open("a") as stream:
+        stream.write(line)
+    assert request["language"] == "en" and request["voice"] == "ryan"
+    for seq in range(2):
+        print(json.dumps(dict(type="chunk", id=request["id"], seq=seq, pcm="AQI=")), flush=True)
+    print(json.dumps(dict(type="end", id=request["id"], samples=2, stop="complete")), flush=True)
+""")
+            worker.chmod(0o700)
+            audio = root / "speech.wav"
+            self.write_test_audio(audio)
+            output = root / "wav"
+            command = [
+                str(binary),
+                "--headless",
+                "--drafts",
+                "--file",
+                str(audio),
+                "--engine",
+                "cohere",
+                "--from",
+                "ja",
+                "--to",
+                "en",
+                "--json",
+                "--speak",
+                "--speech-wav",
+                str(output),
+            ]
+            env = {**os.environ, "JIMAKU_STATE": str(state), "PYTHONPATH": str(repo)}
+            result = subprocess.run(
+                command, env=env, capture_output=True, text=True, timeout=20
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("AQI=", result.stdout + result.stderr)
+            calls = worker.with_suffix(".jsonl").read_text().splitlines()
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(json.loads(calls[0])["text"], "TRANSLATION_SENTINEL")
+            wav = output / "000001-en.wav"
+            with wave.open(str(wav)) as stream:
+                self.assertEqual(stream.getframerate(), 24000)
+                self.assertEqual(stream.readframes(2), bytes([1, 2, 1, 2]))
+            previous = wav.read_bytes()
+            repeat = subprocess.run(
+                command, env=env, capture_output=True, text=True, timeout=20
+            )
+            self.assertNotEqual(repeat.returncode, 0)
+            self.assertEqual(wav.read_bytes(), previous)
+
+    def test_machine_readable_mode_is_allowlisted_and_records_schema2_coverage(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            repo, state, binary, resources = self.make_translation_bundle(root)
             audio = root / "speech.wav"
             self.write_test_audio(audio)
             session = root / "MEETING_NAME_SENTINEL session"
