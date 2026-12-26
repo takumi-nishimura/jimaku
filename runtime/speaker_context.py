@@ -66,6 +66,30 @@ def voiced_periods(audio, times):
     return period[best > 0.58]
 
 
+def pitch_agrees(enrollment, periods, weak_match):
+    """Check the middle and upper register without relying on a single peak."""
+    import numpy as np
+
+    low, first, center, third, high, top = enrollment
+    median, upper = np.percentile(RATE / periods, (50, 90))
+    semitone = 2 ** (1 / 12)
+    if weak_match and not low / semitone <= median <= high * semitone:
+        return False
+    # A flat enrollment cannot establish how far the speaker's pitch moves.
+    if third < first * semitone:
+        return True
+    # Low estimates can be subharmonics. Compare the upper register and
+    # require a shift in the same direction in the median. Allow two
+    # semitones at 500 ms of periodic frames, more for very short replies
+    # and at least one even on a long passage. This is a heuristic.
+    seconds = len(periods) * HOP / RATE
+    allowance = semitone ** max(1.0, 2 * (0.5 / seconds) ** 0.5)
+    return not (
+        (median < center and upper < third / allowance)
+        or (median > center and upper > top * allowance)
+    )
+
+
 class VoiceProfile:
     """Veto an attribution. A spectral match alone never accepts speech."""
 
@@ -74,7 +98,7 @@ class VoiceProfile:
 
         times, self.bank = spectral_detail(reference)
         self.minimum = float("inf")
-        self.period_range = None
+        self.pitch_range = None
         if len(self.bank) < 16:
             return
         scores = self.bank @ self.bank.T
@@ -86,7 +110,7 @@ class VoiceProfile:
         self.lower = min(lower, self.minimum)
         periods = voiced_periods(reference, times)
         if len(periods) >= max(32, len(times) / 4):
-            self.period_range = np.percentile(periods, (10, 90))
+            self.pitch_range = np.percentile(RATE / periods, (10, 25, 50, 75, 90, 95))
 
     def accepts(self, audio):
         import numpy as np
@@ -97,15 +121,12 @@ class VoiceProfile:
         nearest = (frames @ self.bank.T).max(axis=1)
         if np.percentile(nearest, 90) < self.minimum:
             return False
-        # A few similar peaks can survive a change of speaker. Veto only
-        # when the typical spectral match is weak AND the median period
-        # falls outside the enrollment range with a semitone of tolerance.
-        if self.period_range is not None and np.median(nearest) < self.lower:
+        if self.pitch_range is not None:
             periods = voiced_periods(audio, times)
             if len(periods) >= max(8, len(times) / 4):
-                low, high = self.period_range
-                margin = 2 ** (1 / 12)
-                return low / margin <= np.median(periods) <= high * margin
+                return pitch_agrees(
+                    self.pitch_range, periods, np.median(nearest) < self.lower
+                )
         return True
 
     def withheld(self, track):

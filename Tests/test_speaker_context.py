@@ -155,12 +155,29 @@ class ContextTests(unittest.TestCase):
             return np.r_[x[: RATE // 4], tone(hz)[RATE // 4 :]]
 
         # The initial quarter alone is enough to pass the peak check.
-        # Pitch alone cannot veto a strong match or classify aperiodic speech.
+        # A monotone reference has no evidence for a normal pitch excursion.
         self.assertTrue(profile.accepts(transition(230)))
         self.assertFalse(profile.accepts(transition(300)))
-        self.assertIsNone(sc.VoiceProfile(noise).period_range)
-        profile.period_range = None
+        self.assertIsNone(sc.VoiceProfile(noise).pitch_range)
+        profile.pitch_range = None
         self.assertTrue(profile.accepts(transition(300)))
+
+    def test_pitch_excursion_needs_duration_and_agreement_in_both_estimates(self):
+        np = self.np
+        enrollment = (100, 110, 120, 140, 150, 160)
+
+        def check(typical, high, n=50):
+            samples = np.full(n, RATE / typical)
+            samples[-(n // 4) :] = RATE / high
+            return sc.pitch_agrees(enrollment, samples, weak_match=False)
+
+        self.assertTrue(check(115, 122, n=16))
+        self.assertFalse(check(115, 122))
+        self.assertFalse(check(130, 195))
+        self.assertTrue(check(115, 195))
+        self.assertTrue(check(121, 122))
+        self.assertTrue(check(100, 150))
+        self.assertTrue(check(110, 135, n=400))
 
     def test_short_rejection_cannot_change_sides_or_erase_a_verified_leading_turn(self):
         np = self.np
