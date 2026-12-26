@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import cache, partial
 from pathlib import Path
 
 if __package__:
@@ -134,14 +135,16 @@ class VoiceProfile:
                 return pitch_agrees(self.pitch_range, periods, typical < self.lower)
         return True
 
-    def withheld(self, track):
+    def withheld(self, track, *, confirm=None):
         """Check each assignment and a short response attached after a pause."""
         import numpy as np
 
         active = np.flatnonzero(level(blocks(track)) > 0.002)
         if not len(active):
             return None
-        if not self.accepts(track):
+        if not self.accepts(track) and not (
+            len(active) >= 40 and confirm is not None and confirm()
+        ):
             return slice(None)
         if len(active) > 40:
             pauses = np.flatnonzero(np.diff(active) > 4)
@@ -395,6 +398,53 @@ class SpeakerContext:
             return None
         return np.stack((first, second[:, [1, 0, 2]]))
 
+    def matches_solo(self, voiced, side):
+        """Require an identified passage and independent support at both ends."""
+        scores = self.matcher.references @ self.matcher.vector(voiced)
+        if decide(scores, len(voiced)) != side:
+            return False
+        for edge in (voiced[:40], voiced[-40:]):
+            scores = self.matcher.references @ self.matcher.vector(edge)
+            if scores[side] < 0.4 or scores[side] - scores[1 - side] < 0.15:
+                return False
+        return True
+
+    def confirm_projection(self, audio, track, side, observe):
+        """Check possible mask distortion without copying the unseparated audio."""
+        import numpy as np
+
+        evidence = observe()
+        if evidence is None:
+            return False
+        support = evidence[:, :, side].min(axis=0)
+        others = evidence[:, :, [1 - side, 2]].max(axis=(0, 2))
+        solo = (support > 0.9) & (others < 0.1)
+        active = level(blocks(track)) > 0.002
+        mask = (
+            np.repeat(solo, HOP)[: len(audio)] & np.repeat(active, FRAME)[: len(audio)]
+        )
+        original = np.where(mask, audio, 0)
+        frames = blocks(original)
+        selected = level(frames) > 0.002
+        # A brief overlap can start earlier than the acoustic onset. Require
+        # a solo majority and also check support through the remaining audio.
+        present = np.maximum.reduceat(support, np.arange(0, len(support), 2)) >= 0.5
+        if (
+            selected.sum() < 40
+            or 3 * selected.sum() < 2 * active.sum()
+            or (active & ~present).sum() >= 3
+            or len(list(regions(selected))) != 1
+        ):
+            return False
+        projection = track[mask]
+        source = audio[mask]
+        scale = np.linalg.norm(projection) * np.linalg.norm(source)
+        if not scale > 0 or projection @ source < 0.9 * scale:
+            return False
+        return self.profiles[side].accepts(original) and self.matches_solo(
+            frames[selected], side
+        )
+
     def reply(self, audio, tracks, evidence):
         """Consider one brief residual only on a still empty side."""
         import numpy as np
@@ -525,21 +575,13 @@ class SpeakerContext:
             voiced = frames[active]
             if len(voiced) < 45 or len(list(regions(active))) != 1:
                 continue
-            scores = self.matcher.references @ self.matcher.vector(voiced)
-            if decide(scores, len(voiced)) != side:
+            if not self.matches_solo(voiced, side):
                 continue
-            # Confirm both ends on 800 ms of speech. A low score on either
-            # edge cannot be overruled by the rest of the sentence.
-            for edge in (voiced[:40], voiced[-40:]):
-                scores = self.matcher.references @ self.matcher.vector(edge)
-                if scores[side] < 0.4 or scores[side] - scores[1 - side] < 0.15:
-                    break
-            else:
-                result = tracks.copy()
-                result[side, section] = candidate[section]
-                if intrusion:
-                    complete_ending(audio, result[side], evidence, side, stop, retry)
-                return result
+            result = tracks.copy()
+            result[side, section] = candidate[section]
+            if intrusion:
+                complete_ending(audio, result[side], evidence, side, stop, retry)
+            return result
         return tracks
 
     def refine(self, audio, tracks, views, tails=(), retry=None):
@@ -548,9 +590,14 @@ class SpeakerContext:
 
         if np.count_nonzero(level(blocks(audio)) > 0.002) < 8:
             return tracks
+
+        @cache
+        def observe():
+            return self.observe(audio)
+
         adjusted = tracks
         if not all(part.any() for part in tracks):
-            evidence = self.observe(audio)
+            evidence = observe()
             if evidence is not None:
                 adjusted = reconcile(tracks, views, evidence, audio=audio, tails=tails)
                 if retry is not None:
@@ -561,7 +608,9 @@ class SpeakerContext:
                     adjusted = damp_intrusion(audio, adjusted, evidence)
         # A veto must not make the same samples available for re-attribution.
         for side, profile in enumerate(self.profiles):
-            cut = profile.withheld(adjusted[side])
+            track = adjusted[side]
+            confirm = partial(self.confirm_projection, audio, track, side, observe)
+            cut = profile.withheld(track, confirm=confirm)
             if cut is not None:
                 if adjusted is tracks:
                     adjusted = tracks.copy()

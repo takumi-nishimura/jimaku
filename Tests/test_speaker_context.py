@@ -223,6 +223,53 @@ class ContextTests(unittest.TestCase):
         cut = profile.withheld(track)
         self.assertEqual(cut, slice(RATE + 6 * FRAME, None))
 
+    def test_rechecking_a_distorted_projection_never_substitutes_input_audio(self):
+        np = self.np
+        context = self.context([], [])
+        t = np.arange(5 * RATE // 4 + 57) / RATE
+        audio = 0.2 * np.sin(2 * np.pi * 230 * t)
+        first = audio * 0.75
+        tracks = np.stack([first, first * 0])
+        scores = np.zeros((2, len(t) // sc.HOP + 1, 3))
+        scores[:, :, 0] = 1
+        self.matcher.vector = lambda x: np.array([0.7, 0.1])
+        profile = context.profiles[0]
+        with (
+            patch.object(profile, "accepts", side_effect=lambda x: x.max() > 0.18),
+            patch.object(context, "observe", return_value=scores) as observe,
+        ):
+            restored = context.refine(audio, tracks, [tracks])
+            np.testing.assert_array_equal(restored, tracks)
+            observe.assert_called_once()
+            # Overlap is allowed only while both orders still hear the owner.
+            scores[:, -28:, 2] = 1
+            np.testing.assert_array_equal(
+                context.refine(audio, tracks, [tracks]), tracks
+            )
+            scores[1, -12:, 0] = 0
+            self.assertFalse(context.refine(audio, tracks, [tracks]).any())
+            scores[1, -12:, 0] = 1
+            scores[:, -28:, 2] = 0
+            # Competition in either reference order rules out a solo check.
+            scores[0, :60, 2] = 1
+            self.assertFalse(context.refine(audio, tracks, [tracks]).any())
+            scores[0, :60, 2] = 0
+            self.assertFalse(context.refine(audio, -tracks, [-tracks]).any())
+            self.matcher.vector = lambda x: np.array([0.48, 0.1])
+            self.assertFalse(context.refine(audio, tracks, [tracks]).any())
+        np.testing.assert_array_equal(tracks[0], first)
+
+    def test_a_verified_core_cannot_vouch_for_an_appended_reply(self):
+        np = self.np
+        profile = sc.VoiceProfile(self.references[0])
+        reply = np.full(12 * FRAME, 0.1)
+        x = np.r_[np.full(RATE, 0.2), np.zeros(6 * FRAME), reply]
+        with patch.object(profile, "accepts", return_value=False):
+            self.assertEqual(
+                profile.withheld(x, confirm=lambda: True), slice(RATE + 6 * FRAME, None)
+            )
+            self.assertEqual(profile.withheld(reply, confirm=self.fail), slice(None))
+
     def test_short_rejection_cannot_change_sides_or_erase_a_verified_leading_turn(self):
         np = self.np
         t = np.arange(2 * RATE) / RATE
