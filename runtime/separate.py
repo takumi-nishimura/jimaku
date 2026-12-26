@@ -209,7 +209,7 @@ class Matcher:
                 break
         yield start, stop, side
 
-    def assign(self, mixture, slots):
+    def assign(self, mixture, slots, *, tails=None):
         import numpy as np
 
         output = np.zeros((2, len(mixture)), dtype=np.float32)
@@ -245,8 +245,15 @@ class Matcher:
                     # Both slots can contain the same person. Recombine them
                     # on the same timeline rather than emitting a second turn.
                     output[side, first:end] += track[first:end]
+                    if tails is not None:
+                        # The activity floor can trim a weak final consonant.
+                        # Keep its projection separate from the accepted PCM.
+                        tail = slice(end, end + RATE // 4)
+                        tails[side, tail] += track[tail]
         # An estimate cannot create energy during digitally silent input.
         output[:, mixture == 0] = 0
+        if tails is not None:
+            tails[:, mixture == 0] = 0
         return output, sorted(events, key=lambda e: e["start"])
 
 
@@ -264,7 +271,7 @@ class Separator:
         self.matcher = Matcher(encoder.encode, references)
         self.model = load(str(models / SIDON.directory))
 
-    def run(self, mixture):
+    def run(self, mixture, *, tails=None):
         import numpy as np
         from mlx_audio.utils import resample_audio
 
@@ -281,7 +288,7 @@ class Separator:
                 for y in split.speakers
             ]
         )
-        return self.matcher.assign(mixture, tracks)
+        return self.matcher.assign(mixture, tracks, tails=tails)
 
 
 def pcm16(audio):

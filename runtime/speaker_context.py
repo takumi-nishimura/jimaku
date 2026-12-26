@@ -87,7 +87,33 @@ def activity(predict, context, audio):
     return np.column_stack((current[:, slots], unknown))
 
 
-def reconcile(tracks, views, evidence):
+def weak_ending(audio, side, track, views, tails, certain, result):
+    """Restore a quiet ending only where two projections support it."""
+    import numpy as np
+
+    end = int(np.flatnonzero(track)[-1]) + 1
+    stop = min(end + RATE // 4, len(track))
+    if end >= stop or not certain[end - 1]:
+        return
+    # A prior turn in the history never qualifies a projection for this one.
+    section = slice(end, stop)
+    candidates = []
+    for view, tail in zip(views, tails, strict=True):
+        assigned = np.flatnonzero(view[side])
+        candidate = view[side, section].copy()
+        if assigned.size:
+            offset = max(0, int(assigned[-1]) + 1 - end)
+            candidate[offset:] = tail[side, section][offset:]
+        candidates.append(candidate)
+    rms = np.stack([level(blocks(part)) for part in candidates])
+    mixture = level(blocks(audio[section]))
+    quiet = (rms > 0.001) & (rms < 0.5 * mixture)
+    agreed = np.repeat(quiet.sum(axis=0) >= 2, FRAME)[: stop - end]
+    use = agreed & np.logical_and.accumulate(certain[section])
+    result[section][use] = np.median(candidates, axis=0)[use]
+
+
+def reconcile(tracks, views, evidence, *, audio=None, tails=()):
     """Extend only a sustained assignment with another verified projection."""
     import numpy as np
 
@@ -124,6 +150,8 @@ def reconcile(tracks, views, evidence):
                 take[start:end] = False
         best = np.repeat(available.argmax(axis=0), FRAME)[: len(track)]
         result[side, take] = estimates[best[take], np.flatnonzero(take)]
+        if tails and audio is not None:
+            weak_ending(audio, side, track, views, tails, certain, result[side])
     return result
 
 
@@ -202,7 +230,7 @@ class SpeakerContext:
         )
         return result
 
-    def refine(self, audio, tracks, views):
+    def refine(self, audio, tracks, views, tails=()):
         """Keep the existing estimate when either reference order is ambiguous."""
         import numpy as np
 
@@ -213,7 +241,7 @@ class SpeakerContext:
         evidence = self.observe(audio)
         if evidence is None:
             return tracks
-        adjusted = reconcile(tracks, views, evidence)
+        adjusted = reconcile(tracks, views, evidence, audio=audio, tails=tails)
         return self.reply(audio, adjusted, evidence)
 
 

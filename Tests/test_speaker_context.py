@@ -190,3 +190,32 @@ class ContextTests(unittest.TestCase):
         longer[0, 40 * FRAME :] = 0.1
         out = sc.reconcile(longer, [longer, longer, tracks], scores)
         np.testing.assert_array_equal(out, tracks)
+
+    def test_weak_tail_requires_two_estimates_and_stops_at_change_of_speaker(self):
+        np = self.np
+        x = np.full(2 * RATE + 19, 0.2)
+        t = np.stack((x.copy(), x * 0))
+        t[0, RATE:] = 0
+        p = np.zeros((2, (len(x) + sc.HOP - 1) // sc.HOP, 3))
+        p[:, :, 0] = 1
+        weak = np.stack((x * 0.1, x * 0))
+        silent = np.zeros_like(weak)
+        views = [t, t, t]
+
+        def join(tails):
+            return sc.reconcile(t, views, p, audio=x, tails=tails)
+
+        np.testing.assert_array_equal(join([weak, silent, silent]), t)
+        np.testing.assert_array_equal(join([weak, weak * 6, silent]), t)
+        # An estimate that only occurred in the prefix cannot qualify.
+        views[1] = silent
+        np.testing.assert_array_equal(join([weak, weak, silent]), t)
+        views[1] = t
+        result = join([weak, weak, silent])
+        np.testing.assert_array_equal(result[:, :RATE], t[:, :RATE])
+        np.testing.assert_allclose(result[0, RATE : RATE + 4000], 0.02)
+        self.assertFalse(result[:, RATE + 4000 :].any())
+        p[1, 104, 0] = 0
+        changed = join([weak, weak, weak])
+        self.assertTrue(changed[0, RATE : RATE + 640].any())
+        self.assertFalse(changed[:, RATE + 640 :].any())

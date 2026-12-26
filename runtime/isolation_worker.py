@@ -61,16 +61,23 @@ def resolve(separate, signal, prefix, count, *, refine=None):
     """Recheck long single-speaker assignments with two shorter histories."""
     import numpy as np
 
+    tails = []
+
     def view(skip):
-        result, _ = separate(signal[skip:])
+        first = prefix - skip
+        if refine is not None and count >= LONG_WINDOW:
+            candidate = np.zeros((2, len(signal) - skip), dtype=np.float32)
+            result, _ = separate(signal[skip:], tails=candidate)
+            tails.append(candidate[:, first : first + count])
+        else:
+            result, _ = separate(signal[skip:])
         if result.shape != (2, len(signal) - skip) or not np.isfinite(result).all():
             raise ValueError("bad output")
-        first = prefix - skip
         return result[:, first : first + count]
 
     def finish(tracks, views, disputed=None):
         if refine is not None:
-            tracks = refine(signal[prefix : prefix + count], tracks, views)
+            tracks = refine(signal[prefix : prefix + count], tracks, views, tails)
         return tracks, disputed
 
     primary = view(0)
@@ -127,10 +134,10 @@ class Utterances:
             if speech:
                 signal, prefix = aligned(self.context, data, ended=ended)
 
-                def refine(current, tracks, views):
+                def refine(current, tracks, views, tails):
                     if self.refine is None:
                         return tracks
-                    updated = self.refine(current, tracks, views)
+                    updated = self.refine(current, tracks, views, tails)
                     if (
                         updated.shape != tracks.shape
                         or not np.isfinite(updated).all()
@@ -155,7 +162,7 @@ class Utterances:
                     signal,
                     prefix,
                     count,
-                    refine=refine,
+                    refine=refine if self.refine is not None else None,
                 )
                 if disputed is not None:
                     checks.append(

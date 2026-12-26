@@ -258,9 +258,10 @@ class StreamingTests(unittest.TestCase):
         audio = b"\x00\x40" * 729
         observed = []
 
-        def refine(current, tracks, views):
+        def refine(current, tracks, views, tails):
             observed.append(current.tobytes())
             self.assertEqual(len(views), 1)
+            self.assertEqual(tails, [])
             updated = tracks.copy()
             updated[1, 17:] = current[17:]
             updated[0] = 1e-8

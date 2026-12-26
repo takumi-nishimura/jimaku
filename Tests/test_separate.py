@@ -126,6 +126,23 @@ class ProjectionTests(unittest.TestCase):
         self.assertTrue(events)
         self.assertTrue(all(event["side"] is None for event in events))
 
+    def test_optional_tail_is_separate_bounded_and_follows_the_assigned_side(self):
+        np = self.np
+        # Below the raw estimate threshold but still present in the mixture.
+        quiet = np.full(8000, 0.003, dtype=np.float32)
+        mixture = np.concatenate((self.a, quiet))
+        slots = np.stack((mixture * 0, mixture))
+        expected, events = self.match.assign(mixture, slots)
+        tails = np.zeros_like(slots)
+        output, actual = self.match.assign(mixture, slots, tails=tails)
+        np.testing.assert_array_equal(output, expected)
+        self.assertEqual(actual, events)
+        self.assertFalse(output[0, 32000:].any())
+        self.assertFalse(tails[1].any())
+        self.assertFalse(tails[0, :32000].any())
+        self.assertTrue(tails[0, 32000:36000].any())
+        self.assertFalse(tails[0, 36000:].any())
+
     def test_unmasked_evidence_requires_small_residual_and_agreement(self):
         np = self.np
 
