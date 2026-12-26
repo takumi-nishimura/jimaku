@@ -7,7 +7,7 @@ import json
 import os
 import sys
 from collections import deque
-from functools import cache
+from functools import cache, partial
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -188,7 +188,7 @@ def openings(run, pair, gaps, sdk=None):
         yield from rows
 
 
-def study(run, pair, gaps, sdk=None):
+def study(run, pair, gaps, sdk=None, *, all_offsets=False, quiet_replies=False):
     for side, (name, _, _, words, strangers) in enumerate(pair):
         language = ("ja", "en")[side]
         voice, _, sentence, _, _ = pair[1 - side]
@@ -201,11 +201,12 @@ def study(run, pair, gaps, sdk=None):
             for speaker in (name, *strangers):
                 known = speaker == name
                 reply = clip(side, speaker, word)
-                # Every outsider is tested in isolation. The first also
-                # interrupts the same sentence at all enrolled reply offsets.
-                for gap in (
-                    (None, *gaps) if speaker in (name, strangers[0]) else (None,)
-                ):
+                if quiet_replies:
+                    reply = reply * 0.5
+                # Keep the original fast sweep. Optionally test every
+                # outsider at all four offsets as well as in isolation.
+                interrupt = all_offsets or speaker in (name, strangers[0])
+                for gap in (None, *gaps) if interrupt else (None,):
                     audio, main, last, exclusive = trial(first, reply, gap)
                     tracks = run(audio)
                     row = dict(
@@ -287,6 +288,14 @@ def main():
     parser.set_defaults(pair="base")
     parser.add_argument("--openings", action="store_true")
     parser.add_argument(
+        "--all-offsets",
+        action="store_true",
+        help="test all outsiders at every reply offset",
+    )
+    parser.add_argument(
+        "--quiet-replies", action="store_true", help="halve only the reply amplitude"
+    )
+    parser.add_argument(
         "--paired", action="store_true", help="also score the same pre-refinement PCM"
     )
     parser.add_argument("--speaker-context", action="store_true")
@@ -294,6 +303,8 @@ def main():
     args = parser.parse_args()
     if args.paired and not args.speaker_context:
         parser.error("--paired requires --speaker-context")
+    if args.openings and (args.all_offsets or args.quiet_replies):
+        parser.error("--all-offsets and --quiet-replies apply only to reply trials")
     os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
     state = Path(
         os.environ.get(
@@ -309,13 +320,22 @@ def main():
         else None
     )
     sdk = state / "speech/0.20.1" if args.check_asr else None
-    evaluate = openings if args.openings else study
+    evaluate = (
+        openings
+        if args.openings
+        else partial(
+            study, all_offsets=args.all_offsets, quiet_replies=args.quiet_replies
+        )
+    )
     if args.paired:
         rows = compare(evaluate, model, refine, pair, gaps, sdk)
     else:
         rows = evaluate(lambda x: streaming(model, x, refine=refine), pair, gaps, sdk)
     for row in rows:
         row["set"] = args.pair
+        if not args.openings:
+            row["allOffsets"] = args.all_offsets
+            row["replyAmplitude"] = 0.5 if args.quiet_replies else 1.0
         print(json.dumps(row, ensure_ascii=False, allow_nan=False), flush=True)
 
 

@@ -187,6 +187,32 @@ class ReplyMeasurements(unittest.TestCase):
         self.assertIsNone(overlap_gains(first, second * 0, -0.2, output))
         self.assertIsNone(overlap_gains(first, first, -0.2, output))
 
+    def test_quiet_replies_change_only_the_reply_at_all_outsider_offsets(self):
+        import numpy as np
+
+        pair, gaps = SETS["base"]
+        signal = np.linspace(-0.2, 0.2, 9600, dtype=np.float32)
+        original = signal.copy()
+        inputs = []
+
+        def collect(audio):
+            inputs.append(audio)
+            return np.stack([audio, audio * 0])
+
+        with patch("benchmarks.replies.clip", return_value=signal):
+            rows = list(
+                study(collect, pair, gaps, all_offsets=True, quiet_replies=True)
+            )
+        self.assertEqual(len(rows), 200)
+        np.testing.assert_array_equal(signal, original)
+        for row, audio in zip(rows, inputs, strict=True):
+            expected = trial(original, original / 2, row["gap"])[0]
+            np.testing.assert_array_equal(audio, expected)
+            self.assertAlmostEqual(row["replyGain"] + row["otherGain"], 1, places=5)
+        for gap in (None, *gaps):
+            outsiders = [r for r in rows if not r["enrolled"] and r["gap"] == gap]
+            self.assertEqual(len(outsiders), 32)
+
     def test_overlapping_primary_cannot_earn_reply_credit(self):
         import numpy as np
 
