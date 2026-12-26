@@ -1,0 +1,192 @@
+"""Reference order, short reply and spill controls without recording or MLX."""
+
+import importlib.util
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from runtime import speaker_context as sc
+from runtime.separate import FRAME, RATE
+
+
+class ContextAssets(unittest.TestCase):
+    def test_missing_or_modified_assets_fail_before_model_load(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            models = Path(scratch)
+            with self.assertRaises(FileNotFoundError):
+                sc.load_context(models, None, [])
+            folder = models / "diarization"
+            folder.mkdir()
+            (folder / "config.json").write_text("{}")
+            with self.assertRaises(ValueError):
+                sc.load_context(models, None, [])
+
+
+@unittest.skipUnless(
+    importlib.util.find_spec("numpy"), "NumPy is part of the MLX runtime"
+)
+class ContextTests(unittest.TestCase):
+    def setUp(self):
+        import numpy as np
+
+        self.np = np
+        self.references = [np.full(2 * RATE, a, np.float32) for a in (0.2, -0.3)]
+        self.matcher = SimpleNamespace(
+            references=np.eye(2), vector=lambda x: np.array([0.32, 0.15])
+        )
+        self.audio = np.linspace(0.05, 0.15, 11 * FRAME + 7, dtype=np.float32)
+        self.blank = np.zeros((2, len(self.audio)), np.float32)
+
+    def context(self, slots, current, *, anchors=(0.99, 0.99)):
+        np = self.np
+        orders = iter(zip(slots, current, strict=True))
+
+        def predict(signal):
+            order, target = next(orders)
+            p = np.zeros((len(signal) // sc.HOP, 8))
+            index = int(signal[RATE // 2] < 0)
+            lead, regions = context.contexts[index]
+            np.testing.assert_array_equal(signal[: len(lead)], lead)
+            np.testing.assert_array_equal(
+                signal[len(lead) : len(lead) + len(self.audio)], self.audio
+            )
+            for region, speaker, strength in zip(regions, order, anchors, strict=True):
+                p[region, speaker] = strength
+            p[len(lead) // sc.HOP :, target] = 0.99
+            return p
+
+        context = sc.SpeakerContext(predict, self.matcher, self.references)
+        return context
+
+    def test_swapped_slots_and_nonzero_reference_audio_never_reach_the_output(self):
+        np = self.np
+        self.audio[102:247] = 0
+        context = self.context([(4, 3), (1, 6)], [4, 6])
+        y = context.refine(self.audio, self.blank, [self.blank])
+        np.testing.assert_array_equal(y[0], self.audio)
+        self.assertFalse(y[1].any())
+        self.assertFalse(self.blank.any())
+        self.matcher.vector = lambda x: np.array([0.2, 0.4])
+        context = self.context([(4, 3), (1, 6)], [3, 1])
+        y = context.refine(self.audio, self.blank, [self.blank])
+        np.testing.assert_array_equal(y[1], self.audio)
+        self.assertFalse(y[0].any())
+
+    def test_unknown_slot_order_conflict_and_ambiguous_enrollment_keep_silence(self):
+        for context in (
+            self.context([(0, 1), (1, 0)], [7, 7]),
+            self.context([(0, 1), (1, 0)], [0, 1]),
+            self.context([(0, 0)], [0]),
+            self.context([(0, 1)], [0], anchors=(0.99, 0.5)),
+            self.context([(0, 1), (2, 2)], [0, 2]),
+        ):
+            self.assertFalse(context.refine(self.audio, self.blank, [self.blank]).any())
+        for score in ([0.14, 0.01], [0.3, 0.35], [0.2, 0.2]):
+            self.matcher.vector = lambda x: self.np.asarray(score)
+            context = self.context([(0, 1), (1, 0)], [0, 0])
+            self.assertFalse(context.refine(self.audio, self.blank, [self.blank]).any())
+
+    def test_bad_scores_and_missing_final_hop_are_rejected(self):
+        np = self.np
+        context = self.context([], [])
+        for invalid in (
+            np.zeros(10),
+            np.ones((10, 8)),
+            np.ones((2000, 2)),
+            np.full((2000, 8), np.nan),
+            np.full((2000, 8), 1.01),
+        ):
+            with self.assertRaises(ValueError):
+                sc.activity(lambda _: invalid, context.contexts[0], self.audio)
+
+    def test_short_reply_uses_only_residual_and_vetoes_unresolved_overlap(self):
+        np = self.np
+        context = self.context([], [])
+        scores = np.zeros((2, (len(self.audio) + sc.HOP - 1) // sc.HOP, 3))
+        scores[:, :, 0:2] = 0.99
+        self.assertFalse(context.reply(self.audio, self.blank, scores).any())
+        separated = self.blank.copy()
+        separated[1] = self.audio * 0.4
+        out = context.reply(self.audio, separated, scores)
+        np.testing.assert_allclose(out[0], self.audio - separated[1])
+        np.testing.assert_array_equal(out[1], separated[1])
+        scores[1, :, 2] = 0.8
+        np.testing.assert_array_equal(
+            context.reply(self.audio, separated, scores), separated
+        )
+
+    def test_duration_limits_prevent_matching_fragments_and_bound_reference_work(self):
+        np = self.np
+        context = self.context([], [])
+        for n in (7, 36, 75):
+            x = np.full(n * FRAME, 0.15)
+            scores = np.zeros((2, n * 2, 3))
+            scores[:, :, 0] = 1
+            self.assertFalse(context.reply(x, np.zeros((2, len(x))), scores).any())
+        long = np.pad(self.references[0], (6 * RATE, 12 * RATE))
+        self.assertEqual(len(sc.reference(long)), 2 * RATE)
+        self.assertEqual(len(sc.reference(np.ones(30 * RATE))), 5 * RATE)
+        with self.assertRaises(ValueError):
+            sc.reference(np.zeros(2 * RATE))
+
+    def test_impostor_inside_a_brief_reply_cannot_borrow_surrounding_support(self):
+        np = self.np
+        context = self.context([], [])
+        scores = np.zeros((2, 23, 3))
+        scores[:, :, 0] = 0.99
+        scores[0, 10, 2] = 0.85
+        self.assertFalse(context.reply(self.audio, self.blank, scores).any())
+        scores[0, 10, 2] = 0
+        scores[0, 10, 0] = 0
+        output = context.reply(self.audio, self.blank, scores)
+        self.assertTrue(output[0].any())
+        self.assertFalse(output[0, 10 * sc.HOP : 11 * sc.HOP].any())
+
+    def test_near_tie_needs_a_second_match_without_padding_the_output(self):
+        np = self.np
+        scores = np.zeros((2, 23, 3))
+        scores[:, :, 0] = 0.99
+        context = self.context([], [])
+        self.matcher.vector = (
+            lambda x: np.array([0.24, 0.16]) if x.ndim == 1 else np.array([0.24, 0.26])
+        )
+        output = context.reply(self.audio, self.blank, scores)
+        np.testing.assert_array_equal(output[0], self.audio)
+        self.matcher.vector = (
+            lambda x: np.array([0.24, 0.16]) if x.ndim == 1 else np.array([0.24, 0.32])
+        )
+        self.assertFalse(context.reply(self.audio, self.blank, scores).any())
+
+    def test_long_extension_requires_existing_voice_and_independent_support(self):
+        np = self.np
+        full = np.ones((2, 80 * FRAME), dtype=np.float32) * 0.1
+        tracks = full.copy()
+        tracks[1] = 0
+        tracks[0, 40 * FRAME :] = 0
+        scores = np.zeros((2, 160, 3))
+        scores[:, :, 0] = 1
+        scores[0, 110:, 0] = 0.1
+        views = [full, tracks, tracks]
+        output = sc.reconcile(tracks, views, scores)
+        np.testing.assert_array_equal(output[0, : 55 * FRAME], full[0, : 55 * FRAME])
+        self.assertFalse(output[0, 55 * FRAME :].any())
+        self.assertFalse(output[1].any())
+        # A view that keeps an intruder after the boundary is unusable for recovery.
+        scores[:, 110:, 2] = 0.95
+        np.testing.assert_array_equal(sc.reconcile(tracks, views, scores), tracks)
+        # A second, detached span must establish its own identity.
+        scores[:, :, 2] = 0
+        scores[:, 80:84, 0] = 0
+        np.testing.assert_array_equal(sc.reconcile(tracks, views, scores), tracks)
+        # Unsupported speech shared by all histories is never cut by this rule.
+        scores[:] = 0
+        np.testing.assert_array_equal(sc.reconcile(tracks, views, scores), tracks)
+        # Only a disputed, unsupported tail can be suppressed.
+        longer = tracks.copy()
+        longer[0, 40 * FRAME :] = 0.1
+        out = sc.reconcile(longer, [longer, longer, tracks], scores)
+        np.testing.assert_array_equal(out, tracks)

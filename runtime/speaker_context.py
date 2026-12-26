@@ -1,0 +1,237 @@
+"""Use two enrolled references to check activity in the current mixture only."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+if __package__:
+    from .separate import FRAME, RATE, blocks, level, regions
+    from .setup_speakers import FILES, sha256
+else:
+    from separate import FRAME, RATE, blocks, level, regions
+    from setup_speakers import FILES, sha256
+
+HOP = FRAME // 2
+
+
+def reference(audio):
+    """Bound reference work and drop long silences before building the prefix."""
+    import numpy as np
+
+    frames = blocks(audio)
+    voiced = np.flatnonzero(level(frames) > 0.003)
+    if voiced.size < 75:
+        raise ValueError("Insufficient reference speech")
+    # Preserve short pauses. Never spend the whole prefix on leading silence.
+    if voiced[-1] - voiced[0] < 250:
+        trimmed = audio[int(voiced[0]) * FRAME : (int(voiced[-1]) + 1) * FRAME]
+    else:
+        trimmed = frames[voiced[:250]].reshape(-1)
+    return np.pad(trimmed, (0, -len(trimmed) % HOP))
+
+
+def prefix(first, second):
+    """Include brief simultaneous speech, but map slots on the solo portions."""
+    import numpy as np
+
+    pad = np.zeros(RATE // 2, np.float32)
+    overlap = min(len(first) // (3 * HOP), len(second) // (3 * HOP), 100) * HOP
+    signal = np.concatenate(
+        (
+            pad,
+            first[:-overlap],
+            first[-overlap:] + second[:overlap],
+            second[overlap:],
+            pad,
+        )
+    )
+    boundary = len(pad) + len(first)
+    solo = (
+        slice(len(pad) // HOP, (boundary - overlap) // HOP),
+        slice(boundary // HOP, (len(signal) - len(pad)) // HOP),
+    )
+    return signal, solo
+
+
+def activity(predict, context, audio):
+    """Return per-hop scores for the enrolled pair and the strongest other slot."""
+    import numpy as np
+
+    lead, anchors = context
+    signal = np.concatenate((lead, audio, np.zeros(RATE // 2, np.float32)))
+    values = predict(signal)
+    start = len(lead) // HOP
+    end = start + (len(audio) + HOP - 1) // HOP
+    if (
+        values.ndim != 2
+        or values.shape[1] < 3
+        or len(values) < end
+        or not np.isfinite(values).all()
+        or values.min() < 0
+        or values.max() > 1
+    ):
+        raise ValueError("Invalid diarization output")
+    slots = []
+    for region in anchors:
+        strength = values[region].mean(axis=0)
+        runner, best = np.argsort(strength)[-2:]
+        if (
+            strength[best] < 0.7
+            or strength[best] - strength[runner] < 0.4
+            or best in slots
+        ):
+            return None
+        slots.append(best)
+    current = values[start:end]
+    unknown = np.delete(current, slots, axis=1).max(axis=1)
+    return np.column_stack((current[:, slots], unknown))
+
+
+def reconcile(tracks, views, evidence):
+    """Extend only a sustained assignment with another verified projection."""
+    import numpy as np
+
+    if len(views) == 1:
+        return tracks
+    result = tracks.copy()
+    for side, track in enumerate(tracks):
+        if np.count_nonzero(level(blocks(track)) > 0.002) < 25:
+            continue
+        estimates = np.stack([view[side] for view in views])
+        power = np.stack([level(blocks(estimate)) for estimate in estimates])
+        votes = (power > 0.002).sum(axis=0)
+        disputed = (votes > 0) & (votes < len(views))
+        support = evidence[:, :, side].min(axis=0)
+        supported = support >= 0.9
+        certain = np.repeat(supported, HOP)[: len(track)]
+        # Suppress disputed spill at a speaker change. Do not gate speech
+        # on which all three separation histories agree.
+        result[side, ~certain & np.repeat(disputed, FRAME)[: len(track)]] = 0
+        # Do not bring back a view which follows an intruder past the
+        # speaker change, even just before the estimated boundary.
+        other = evidence[:, :, [1 - side, 2]].max(axis=(0, 2))
+        conflict = (support < 0.4) & (other > 0.5)
+        overlap = np.maximum.reduceat(conflict, np.arange(0, len(conflict), 2))
+        trusted = np.count_nonzero((power > 0.002) & overlap, axis=1) < 3
+        available = np.where(trusted[:, None], power, 0)
+        missing = ~blocks(track).any(axis=1) & (available.max(axis=0) > 0.002)
+        take = certain & np.repeat(missing & disputed, FRAME)[: len(track)]
+        # Only complete an existing turn. A separate voiced interval must
+        # pass its own identity check, even in the same processing window.
+        edges = np.flatnonzero(np.diff(np.r_[False, certain, False]))
+        for start, end in edges.reshape(-1, 2):
+            if not track[start:end].any():
+                take[start:end] = False
+        best = np.repeat(available.argmax(axis=0), FRAME)[: len(track)]
+        result[side, take] = estimates[best[take], np.flatnonzero(take)]
+    return result
+
+
+class SpeakerContext:
+    """Reference slots are local to each inference, including across input orders."""
+
+    def __init__(self, predict, matcher, references):
+        a, b = map(reference, references)
+        self.contexts = (prefix(a, b), prefix(b, a))
+        self.predict = predict
+        self.matcher = matcher
+
+    def observe(self, audio):
+        import numpy as np
+
+        first = activity(self.predict, self.contexts[0], audio)
+        if first is None:
+            return None
+        second = activity(self.predict, self.contexts[1], audio)
+        if second is None:
+            return None
+        return np.stack((first, second[:, [1, 0, 2]]))
+
+    def reply(self, audio, tracks, evidence):
+        """Consider one brief residual only on a still empty side."""
+        import numpy as np
+
+        residual = audio - tracks.sum(axis=0)
+        frames = blocks(residual)
+        power = level(frames)
+        active = (power > 0.002) & (power > 0.30 * level(blocks(audio)))
+        absent = [i for i in range(2) if not tracks[i].any()]
+        if not absent:
+            return tracks
+        support = evidence[:, :, absent].min(axis=0).max(axis=1)
+        active &= np.maximum.reduceat(support, np.arange(0, len(support), 2)) > 0.5
+        # A long rejected speech region must not sponsor a short fragment.
+        spans = list(regions(active))
+        if len(spans) != 1:
+            return tracks
+        a, b = spans[0]
+        voiced = frames[active]
+        if not 8 <= len(voiced) <= 35 or b - a > 40:
+            return tracks
+        sampled = np.repeat(active, 2)[: evidence.shape[1]]
+        scores = evidence[:, sampled].mean(axis=1)
+        side = max(absent, key=lambda i: scores[:, i].min())
+        section = evidence[:, 2 * a : 2 * b]
+        if (
+            scores[:, side].min() < 0.85
+            or scores[:, 2].max() > 0.10
+            or section[:, :, 2].max() > 0.3
+        ):
+            return tracks
+        # A simultaneous second voice must already have a separate track.
+        other = 1 - side
+        if scores[:, other].max() > 0.2 and not blocks(tracks[other])[active].any():
+            return tracks
+        cosine = self.matcher.references @ self.matcher.vector(voiced)
+        if cosine[side] < 0.15 or cosine[side] + 0.05 < cosine[other]:
+            return tracks
+        if cosine[side] <= cosine[other]:
+            # The frame phase affects very short embeddings. Require a
+            # second positive comparison with symmetric silence, without
+            # altering the signal returned to the caller.
+            padded = np.pad(residual[a * FRAME : b * FRAME], RATE // 10)
+            alternate = self.matcher.references @ self.matcher.vector(padded)
+            if not (alternate[side] >= 0.15 and alternate[side] > alternate[other]):
+                return tracks
+        result = tracks.copy()
+        # Never copy an unidentified voice between two supported fragments.
+        allowed = np.repeat(section[:, :, side].min(axis=0) >= 0.5, HOP)
+        segment = residual[a * FRAME : b * FRAME]
+        result[side, a * FRAME : b * FRAME] = np.where(
+            allowed[: len(segment)], segment, 0
+        )
+        return result
+
+    def refine(self, audio, tracks, views):
+        """Keep the existing estimate when either reference order is ambiguous."""
+        import numpy as np
+
+        if np.count_nonzero(level(blocks(audio)) > 0.002) < 8:
+            return tracks
+        if all(part.any() for part in tracks):
+            return tracks
+        evidence = self.observe(audio)
+        if evidence is None:
+            return tracks
+        adjusted = reconcile(tracks, views, evidence)
+        return self.reply(audio, adjusted, evidence)
+
+
+def load_context(models: Path, matcher, references):
+    directory = (models / "diarization").resolve()
+    for name, expected in FILES.items():
+        if sha256(directory / name) != expected:
+            raise ValueError("Invalid local diarization model")
+
+    import mlx.core as mx
+    import numpy as np
+    from mlx_audio.vad import load
+
+    model = load(str(directory), strict=True)
+
+    def predict(signal):
+        features = model.preprocessor(mx.array(signal, dtype=mx.float32))
+        lengths = mx.array([features.shape[2]])
+        return np.asarray(model(features, lengths)[0].astype(mx.float32))
+
+    return SpeakerContext(predict, matcher, references)
