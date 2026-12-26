@@ -30,6 +30,7 @@ from benchmarks.replies import (
     check_absent,
     compare,
     fingerprint,
+    long_overlap,
     measure,
     openings,
     recognition,
@@ -430,6 +431,35 @@ class ReplyMeasurements(unittest.TestCase):
             self.assertIsNone(overlap_gains(first, second, gap, output))
         self.assertIsNone(overlap_gains(first, second * 0, -0.2, output))
         self.assertIsNone(overlap_gains(first, first, -0.2, output))
+
+    def test_long_overlap_reuses_the_saved_sentences_with_both_speaker_roles(self):
+        import numpy as np
+
+        pair, _ = SETS["base"]
+        cast, gaps = long_overlap(pair)
+        self.assertEqual(gaps, (-0.5, -0.75, -1.0, -1.25))
+        for original, changed in zip(pair, cast, strict=True):
+            self.assertEqual(changed[:3], original[:3])
+            self.assertEqual(changed[3], (original[2],))
+            self.assertEqual(changed[4], original[4])
+
+        def sentence(side, name, text):
+            self.assertEqual(text, pair[side][2])
+            return np.full(24000, 0.2 if side else -0.1, np.float32)
+
+        rows = list(
+            study(
+                lambda x: np.zeros((2, len(x)), np.float32),
+                cast,
+                gaps,
+                all_offsets=True,
+                source=sentence,
+            )
+        )
+        for gap in (None, *gaps):
+            batch = [row for row in rows if row["gap"] == gap]
+            self.assertEqual(len(batch), 10)
+            self.assertEqual(sum(row["enrolled"] for row in batch), 2)
 
     def test_subframe_shift_moves_both_sources_and_the_exclusive_region_together(self):
         import numpy as np

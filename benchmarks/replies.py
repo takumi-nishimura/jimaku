@@ -231,6 +231,15 @@ def synthetic_source(pair, reply_wpm):
     return get
 
 
+def long_overlap(pair):
+    """Exercise sustained overlap using the same sentences and enrollment PCM."""
+    speakers = tuple(
+        (name, ref, sentence, (sentence,), others)
+        for name, ref, sentence, _, others in pair
+    )
+    return speakers, (-0.5, -0.75, -1.0, -1.25)
+
+
 def trial(first, reply, gap, *, lead_samples=0):
     """Return time-aligned clean components at the exact levels in the mix."""
     import numpy as np
@@ -558,6 +567,11 @@ def main():
     )
     parser.add_argument("--openings", action="store_true")
     parser.add_argument(
+        "--long-overlap",
+        action="store_true",
+        help="use two complete sentences with 0.5 to 1.25 seconds of overlap",
+    )
+    parser.add_argument(
         "--reply-wpm",
         type=int,
         help="request a macOS say rate in words per minute for replies only",
@@ -582,6 +596,8 @@ def main():
     parser.add_argument("--speaker-context", action="store_true")
     parser.add_argument("--check-asr", action="store_true")
     args = parser.parse_args()
+    if args.long_overlap and (args.openings or args.reply_wpm is not None):
+        parser.error("--long-overlap cannot be combined with --openings or --reply-wpm")
     if args.reply_wpm is not None and args.reply_wpm <= 0:
         parser.error("--reply-wpm must be positive")
     if not 0 <= args.lead_samples < FRAME:
@@ -602,6 +618,8 @@ def main():
         source = recorded_clips(
             path, pair, save=args.save_clips is not None, reply_wpm=args.reply_wpm
         )
+    if args.long_overlap:
+        pair, gaps = long_overlap(pair)
     refs = [source(i, voice, text) for i, (voice, text, *_) in enumerate(pair)]
     reference_ids = [fingerprint(x) for x in refs]
     model = Separator(state.resolve() / "models", refs)
@@ -629,6 +647,8 @@ def main():
     for row in rows:
         row["set"] = args.pair
         row["referenceSHA256"] = reference_ids
+        if args.long_overlap:
+            row["longOverlap"] = True
         if args.lead_samples:
             row["leadSamples"] = args.lead_samples
         if args.reply_wpm is not None:

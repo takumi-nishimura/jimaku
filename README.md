@@ -497,6 +497,8 @@ uv run --no-project --python "$python" python benchmarks/replies.py --check-asr 
 
 返事の速度を変えるには `--reply-wpm 140` や `--reply-wpm 210` を指定する．登録者と未登録者の返事だけに macOS の `say -r` を適用する．出力の `replyWPM` は合成時の指定値で，実際の長さは声や言語によって異なる．速度を指定して `--save-clips` した音声は，`--load-clips` でも同じ速度を指定する．
 
+`--long-overlap --all-offsets` では，同じ音声セットの先行文を返事にも使い，2人が文単位で重なる場合を調べる．後から話す人を登録者と未登録者4人で交代し，単独と，先行文の終了より0.5，0.75，1，1.25秒早く話し始める条件を両方向で試す（各組50件）．`word` に後から話す文，`longOverlap` に `true` を記録する．`--openings`，`--reply-wpm` とは併用できない．
+
 先行文を未登録者が話す条件は `--openings` で調べる．先行文は各言語で登録者1人と未登録者4人が読み，単独，返事と重なる，間を置いて返事が続く場合を比較する．`openerGain` と `openerOtherGain` は先行文の成分がそれぞれ先行文側と返事側に残った係数．`residualRatio` は未登録者だけが話す先行区間で測る．
 
 ### ビルドとテスト
