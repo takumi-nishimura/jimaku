@@ -81,6 +81,36 @@ int main() {
     const std::vector<Token> repeat{{0, "はい"}, {10000, "はい"}, {20000, "はい"}};
     boundary.remember(repeat, 1, 15000);
     assert(boundary.align(repeat, 2, 15000) == 2);
+
+    // Two cuts of the same synthetic sentence, offset by less than 20 ms.
+    // Both decodes contain the whole word but assign its middle token to
+    // the other window (omission), or both claim it (duplication).
+    const std::vector<Token> earlier{{7200000, "ゆ"}, {7480000, "っ"}, {7760000, "く"}, {7840000, "り"}};
+    const std::vector<Token> following{{7010000, "ゆ"}, {7210000, "っ"}, {7490000, "く"}, {7770000, "り"}};
+    boundary.remember(earlier, 1, 7450000, false);
+    assert(boundary.align(following, 2, 7450000) == 2);
+    boundary.remember(earlier, 1, 7450000);
+    assert(boundary.align(following, 2, 7450000) == 1);
+    auto no_match = following;
+    no_match.pop_back();
+    assert(boundary.align(no_match, 2, 7450000) == 2);
+    no_match = following;
+    no_match[3].text = "る";
+    assert(boundary.align(no_match, 2, 7450000) == 2);
+    no_match = following;
+    no_match[3].midpoint_us += 400000;
+    assert(boundary.align(no_match, 2, 7450000) == 2);
+    no_match = following;
+    no_match[1].midpoint_us -= 100000;
+    assert(boundary.align(no_match, 2, 7450000) == 2);
+    const std::vector<Token> previous{{7280000, "っ"}, {7520000, "く"}, {7760000, "り"}, {7840000, "と"}};
+    const std::vector<Token> next{{7070000, "ゆ"}, {7470000, "っ"}, {7750000, "く"}, {7830000, "り"}, {7990000, "と"}};
+    boundary.remember(previous, 1, 7430000);
+    assert(boundary.align(next, 1, 7430000) == 2);
+    const std::vector<Token> repeated_left{{7200000, "は"}, {7480000, "い"}, {7760000, "は"}, {7840000, "い"}};
+    const std::vector<Token> repeated_right{{7010000, "は"}, {7210000, "い"}, {7490000, "は"}, {7770000, "い"}};
+    boundary.remember(repeated_left, 1, 7450000);
+    assert(boundary.align(repeated_right, 2, 7450000) == 2);
     std::istringstream input(frame() + frame() + "OPAS" + std::string(20, 0));
     Window window;
     assert(read_window(input, window));

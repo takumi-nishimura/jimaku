@@ -135,7 +135,7 @@ std::string owned_text(const speech_result* result, const Window& window, Bounda
     auto first = trim ? lower_bound(tokens, from) : 0;
     const auto last = trim ? lower_bound(tokens, to) : tokens.size();
     if (window.meta.span_start_ms) first = boundary.align(tokens, first, from);
-    if (!window.meta.is_draft()) boundary.remember(tokens, last, to);
+    if (!window.meta.is_draft()) boundary.remember(tokens, last, to, !recorded);
     std::string selected;
     for (size_t i = first; i < last; ++i) {
         selected += tokens[i].text;

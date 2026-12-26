@@ -52,7 +52,7 @@ Cohere を試すには `./jimaku install --with-cohere`（アプリだけを準�
 
 - [speech.cpp v0.20.1](https://github.com/nyosegawa/speech.cpp/releases/tag/v0.20.1) のmacOS arm64版をSHA-256で照合し，C APIと接続するワーカーをビルドする．固定版に含まれるカタログを使い，GGUFファイルのサイズとSHA-256を検証する．`doctor` の `speechcpp.models` にモデルごとのリビジョンと検証結果が出る．起動時にモデルは取得しない．
 - `--speech-device auto` が既定．Metalを必須にする場合は `gpu`，CPUだけで動かす場合は `cpu`（2スレッド）を指定する．日本語専用モデルでは `--from auto` でも日本語を使う．CohereのGGUF版は `--cohere-transcript-mode` に対応し，FullとNanoの両方を追加するとFullで `--draft-model nano` を使える．
-- 強制区切りでは前後の文脈を含めて認識し，時刻付きトークンを担当区間に割り当てる．境界をまたぐ同じ3トークンが近い時刻で一意に一致した場合は，1トークン以内のずれを補正する．区切りが単語の途中に入ることがある．保存セッションの再認識ではモデルとデバイスを引き継ぎ，別のエンジンを明示すると切り替わる．
+- 強制区切りでは前後の文脈を含めて認識し，時刻付きトークンを担当区間に割り当てる．境界をまたぐ同じ3トークンが200ミリ秒以内のずれで一意に一致すれば，1トークン以内の重複や脱落を補正する．ライブ字幕では，異なる4トークンが同じ順序で一致し，両端が200ミリ秒以内なら，内側2つのずれを300ミリ秒まで許容する．区切りが単語の途中に入ることがある．保存セッションの再認識ではモデルとデバイスを引き継ぎ，別のエンジンを明示すると切り替わる．
 - speech.cpp は [MIT](https://github.com/nyosegawa/speech.cpp/blob/v0.20.1/LICENSE)．各モデルは配布元の条件に従う．[Haas](https://huggingface.co/third-intelligence/Haas-ja-v1.5)・[Kanaria](https://huggingface.co/Parakeet-Inc/kanaria)・[Nemotron](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b)・[Cohere](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)
 
 ### 字幕の安定性と負荷を調整する
