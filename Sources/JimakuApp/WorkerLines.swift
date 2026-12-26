@@ -6,6 +6,8 @@ enum WorkerLines {
     static func records(_ file: FileHandle) -> Replies {
         Replies { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
+                let limit = 1 << 20
+                let oversized = JimakuError("ワーカーの応答が長すぎる．")
                 var pending = Data()
                 defer { try? file.close() }
                 do {
@@ -19,11 +21,13 @@ enum WorkerLines {
                         if count == 0 { break }
                         pending.append(contentsOf: buffer.prefix(count))
                         while let lf = pending.firstIndex(of: 10) {
+                            guard pending.distance(from: pending.startIndex, to: lf) <= limit else { throw oversized }
                             if case .terminated = continuation.yield(Data(pending[..<lf])) { return }
                             pending.removeSubrange(...lf)
                         }
-                        guard pending.count <= 1 << 20 else { throw JimakuError("ワーカーの応答が長すぎる．") }
+                        guard pending.count <= limit else { throw oversized }
                     }
+                    guard pending.isEmpty else { throw JimakuError("ワーカーの応答が途中で終了した．") }
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)
