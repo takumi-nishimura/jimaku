@@ -176,9 +176,19 @@ def weak_ending(audio, side, track, views, tails, certain, result):
             offset = max(0, int(assigned[-1]) + 1 - end)
             candidate[offset:] = tail[side, section][offset:]
         candidates.append(candidate)
-    rms = np.stack([level(blocks(part)) for part in candidates])
+    estimates = [blocks(part) for part in candidates]
+    rms = np.stack([level(frames) for frames in estimates])
     mixture = level(blocks(audio[section]))
-    quiet = (rms > 0.001) & (rms < 0.5 * mixture)
+    # A quiet fricative can dominate the mix immediately before a reply.
+    # Require weak absolute energy and a large sample-to-sample difference.
+    change = np.stack([level(np.diff(frames, axis=1)) for frames in estimates])
+    # The final 10 ms of a 250 ms tail is half a frame. Padding must not
+    # lower the absolute energy used to qualify it as a quiet ending.
+    absolute = rms.copy()
+    if remaining := (stop - end) % FRAME:
+        absolute[:, -1] *= np.sqrt(FRAME / remaining)
+    fricative = (absolute < 0.015) & (change > 1.5 * rms)
+    quiet = (rms > 0.001) & ((rms < 0.5 * mixture) | fricative)
     agreed = np.repeat(quiet.sum(axis=0) >= 2, FRAME)[: stop - end]
     use = agreed & np.logical_and.accumulate(certain[section])
     result[section][use] = np.median(candidates, axis=0)[use]

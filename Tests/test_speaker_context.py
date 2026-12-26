@@ -298,6 +298,28 @@ class ContextTests(unittest.TestCase):
         self.assertTrue(changed[0, RATE : RATE + 640].any())
         self.assertFalse(changed[:, RATE + 640 :].any())
 
+    def test_only_two_quiet_high_frequency_estimates_can_dominate_a_tail(self):
+        np = self.np
+        x = np.full(RATE, 0.2)
+        t = np.stack([x.copy(), x * 0])
+        t[0, RATE // 2 :] = 0
+        certain = np.ones(len(x), dtype=bool)
+
+        def recover(strength, high=True, copies=2):
+            tail = np.full_like(t, strength)
+            tail[1] = 0
+            if high:
+                tail[0, 1::2] *= -1
+            tails = [tail] * copies + [t * 0] * (3 - copies)
+            result = t[0].copy()
+            sc.weak_ending(t[0] + tail[0], 0, t[0], [t] * 3, tails, certain, result)
+            return result[RATE // 2 :]
+
+        self.assertTrue(recover(0.01).any())
+        self.assertFalse(recover(0.01, copies=1).any())
+        self.assertFalse(recover(0.01, high=False).any())
+        self.assertFalse(recover(0.02).any())
+
     def test_retry_changes_only_a_contiguous_verified_overlap(self):
         np = self.np
         context = self.context([], [])
