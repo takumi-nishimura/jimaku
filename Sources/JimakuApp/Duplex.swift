@@ -7,8 +7,14 @@ struct DuplexOptions {
     jimaku duplex (--mic | --local-input UID) (--system | --peer-pid PID | --peer-input UID)
                   [--local-channel N] [--peer-channel N] (--pcm | --json) [--seconds N]
     jimaku duplex --local-file AUDIO --peer-file AUDIO (--pcm | --json) [--seconds N]
+    jimaku duplex (--shared-mic | --shared-input UID | --shared-file AUDIO)
+                  --local-reference WAV --peer-reference WAV (--pcm | --json) [--seconds N]
 
     --mic pins the current default input. Channels start at 1 (default 1).
+    --shared-mic pins one microphone for experimental, estimated speaker labels.
+    Use --shared-channel N with one microphone. Supply authorized 16 kHz mono PCM16
+    references of two different voices. Unassigned intervals are muted and reported
+    on stderr. Shared input does not support drafts, synthesis or bleed suppression.
     --system captures system playback. --peer-pid captures only one playing process.
     Use headphones to avoid acoustic echo.
     --pcm writes raw stereo PCM16LE at 16 kHz to stdout, local then peer.
@@ -30,6 +36,7 @@ struct DuplexOptions {
         case device(uid: String?, channel: Int)
         case system
         case process(pid_t)
+        case separated
     }
 
     let local: Source
@@ -37,6 +44,7 @@ struct DuplexOptions {
     let limit: Int?
     let suppressBleed: Bool
     let gain: PairGain
+    let references: IsolationReferences?
     let translation: DuplexTranslation?
     var live: Bool {
         if case .file = local { return false }
@@ -44,9 +52,11 @@ struct DuplexOptions {
     }
 
     init(_ arguments: [String]) throws {
-        let flags: Set<String> = ["--mic", "--system", "--pcm", "--suppress-bleed"]
+        let flags: Set<String> = ["--mic", "--system", "--pcm", "--suppress-bleed", "--shared-mic"]
         let values: Set<String> = ["--local-input", "--peer-input", "--local-file", "--peer-file",
                                    "--local-channel", "--peer-channel", "--seconds", "--peer-pid",
+                                   "--shared-input", "--shared-file", "--shared-channel",
+                                   "--local-reference", "--peer-reference",
                                    "--local-gain-db", "--peer-gain-db"]
         var options: [String: String] = [:]
         var iterator = arguments.makeIterator()
@@ -92,7 +102,40 @@ struct DuplexOptions {
             throw JimakuError("--suppress-bleed は2本のマイクまたはファイル専用です．")
         }
         let a = options["--local-input"], b = options["--peer-input"]
-        if options["--local-file"] != nil || options["--peer-file"] != nil {
+        let shared = ["--shared-mic", "--shared-input", "--shared-file"].filter { options[$0] != nil }
+        if !shared.isEmpty || options["--local-reference"] != nil || options["--peer-reference"] != nil ||
+            options["--shared-channel"] != nil {
+            let incompatible = ["--local-file", "--peer-file", "--mic", "--system", "--peer-pid",
+                                "--local-input", "--peer-input", "--local-channel", "--peer-channel",
+                                "--local-gain-db", "--peer-gain-db", "--suppress-bleed",
+                                "--speak", "--drafts", "--voice-reference", "--voice-transcript"]
+            guard shared.count == 1, incompatible.allSatisfy({ options[$0] == nil }),
+                  let first = options["--local-reference"], let second = options["--peer-reference"] else {
+                throw JimakuError("単一入力には2人の参照音声が必要です．読み上げ，暫定字幕，複数入力は併用できない．")
+            }
+            let x = URL(fileURLWithPath: first), y = URL(fileURLWithPath: second)
+            let source = options["--shared-file"].map { URL(fileURLWithPath: $0) }
+            let urls = [x, y] + [source].compactMap { $0 }
+            var ids: [NSObjectProtocol] = []
+            for url in urls {
+                let metadata = try url.resourceValues(forKeys: [.isRegularFileKey, .fileResourceIdentifierKey])
+                guard metadata.isRegularFile == true, let id = metadata.fileResourceIdentifier,
+                      !ids.contains(where: { $0.isEqual(id) }) else {
+                    throw JimakuError("混合音声と2人の参照音声は別々の通常ファイルを指定する．")
+                }
+                ids.append(id)
+            }
+            references = IsolationReferences(local: x, peer: y)
+            let channel = try number("--shared-channel", maximum: 65_535)
+            if let source {
+                guard channel == nil else { throw JimakuError("--shared-channel はマイク専用です．") }
+                local = .file(source)
+            } else {
+                local = .device(uid: options["--shared-input"], channel: channel ?? 1)
+            }
+            peer = .separated
+        } else if options["--local-file"] != nil || options["--peer-file"] != nil {
+            references = nil
             guard let first = options["--local-file"], let second = options["--peer-file"],
                   !mic, !system, pid == nil, a == nil, b == nil, localChannel == nil, peerChannel == nil else {
                 throw JimakuError("ファイル入力には --local-file と --peer-file だけを組み合わせる．")
@@ -106,6 +149,7 @@ struct DuplexOptions {
             local = .file(left)
             peer = .file(right)
         } else {
+            references = nil
             guard mic != (a != nil), [system, pid != nil, b != nil].filter({ $0 }).count == 1,
                   b != nil || peerChannel == nil else {
                 throw JimakuError("自分の入力と相手の入力を1つずつ指定する．jimaku duplex --help")
@@ -115,8 +159,8 @@ struct DuplexOptions {
             else { peer = system ? .system : .device(uid: b, channel: peerChannel ?? 1) }
             guard local != peer else { throw JimakuError("入力デバイスまたはチャンネルを分ける．") }
         }
-        translation = translating ? try DuplexTranslation(extra, files: options["--local-file"] != nil,
-                                                           inputUIDs: [a, b].compactMap { $0 }) : nil
+        translation = translating ? try DuplexTranslation(extra, files: options["--local-file"] != nil || options["--shared-file"] != nil,
+                                                           inputUIDs: [a, b].compactMap { $0 }, estimated: references != nil) : nil
     }
 
     struct Inputs {
@@ -153,7 +197,7 @@ struct DuplexOptions {
     }
 
     @MainActor
-    func open(_ devices: Inputs) throws -> PairedInput {
+    func open(_ devices: Inputs, isolation: IsolationWorker?) throws -> PairedInput {
         if case .process(let pid) = peer {
             guard let id = devices.process, SpeechDevice.processID(for: pid) == id else {
                 throw JimakuError("準備中に指定した再生プロセスが変わった．")
@@ -167,12 +211,14 @@ struct DuplexOptions {
                 else { throw JimakuError("音声入力が見つからない．") }
                 return try DeviceInput(device: device, channel: channel)
             case .system: return try SystemAudio(excludePlayback: translation?.local.speak == true)
+            case .separated: throw JimakuError("話者分離の準備が完了していない．")
             case .process:
                 guard let id = devices.process else { throw JimakuError("再生プロセスが見つからない．") }
                 return try SystemAudio(onlyProcess: id)
             }
         }
         let first = try make(local, devices.local)
+        if let isolation { return PairedInput(mixture: first, isolation: isolation, live: live) }
         do {
             return try PairedInput(local: first, peer: make(peer, devices.peer), live: live)
         } catch {
@@ -186,6 +232,7 @@ struct DuplexOptions {
 final class DuplexRun {
     private let options: DuplexOptions
     private var input: PairedInput?
+    private var isolation: IsolationWorker?
     private var interrupted = false
     private var channels: [TranslationChannel] = []
     private var failure: Error?
@@ -230,6 +277,7 @@ final class DuplexRun {
 
     private func stop() {
         input?.stop()
+        isolation?.stop()
         for channel in channels { channel.stop() }
     }
 
@@ -238,9 +286,19 @@ final class DuplexRun {
             throw JimakuError("--pcm の標準出力はパイプまたはファイルに接続する．")
         }
         let devices = try options.resolveInputs()
+        let state = RuntimePaths.resolveStateDirectory()
+        if let references = options.references {
+            let worker = try IsolationWorker(state: state)
+            isolation = worker
+            try await worker.prepare(references)
+            if interrupted { throw CancellationError() }
+        }
         guard let config = options.translation else {
-            let source = try options.open(devices)
+            let source = try options.open(devices, isolation: isolation)
             input = source
+            if isolation != nil {
+                try FileHandle.standardError.write(contentsOf: Data("{\"duplex\":\"ready\"}\n".utf8))
+            }
             return try await source.read(limit: options.limit, suppressBleed: options.suppressBleed, gain: options.gain) { pair in
                 try FileHandle.standardOutput.write(contentsOf: pair.pcm)
             }
@@ -251,7 +309,6 @@ final class DuplexRun {
         let local = try TranslationChannel(side: .local, config: config)
         let peer = try TranslationChannel(side: .peer, config: config)
         channels = [local, peer]
-        let state = RuntimePaths.resolveStateDirectory()
         for channel in channels {
             try await channel.prepare(state: state) { [weak self] error in
                 guard let self, self.failure == nil else { return }
@@ -263,7 +320,7 @@ final class DuplexRun {
         guard let left = local.session, let right = peer.session else {
             throw JimakuError("双方向通訳の準備が完了しなかった．")
         }
-        let source = try options.open(devices)
+        let source = try options.open(devices, isolation: isolation)
         input = source
         try FileHandle.standardError.write(contentsOf: Data("{\"duplex\":\"ready\"}\n".utf8))
         let start = ContinuousClock.now

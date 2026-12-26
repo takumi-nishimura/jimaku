@@ -1,0 +1,87 @@
+import XCTest
+@testable import JimakuApp
+
+final class IsolationTests: XCTestCase {
+    func testSharedModeRequiresExplicitVoicePairAndDoesNotSpeak() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let files = ["local", "peer", "mixed"].map { folder.appendingPathComponent($0) }
+        for file in files { try Data([0]).write(to: file) }
+        let options = ["--local-reference", files[0].path, "--peer-reference", files[1].path, "--json"]
+        let inputs = try DuplexOptions(["--shared-input", "mic", "--shared-channel", "3"] + options)
+        XCTAssertEqual(inputs.local, .device(uid: "mic", channel: 3))
+        XCTAssertEqual(inputs.peer, .separated)
+        XCTAssertEqual(inputs.references?.peer.path, files[1].path)
+        XCTAssertTrue(inputs.live)
+        XCTAssertTrue(inputs.translation?.estimated == true)
+        XCTAssertFalse(try DuplexOptions(["--shared-file", files[2].path] + options).live)
+        let alias = folder.appendingPathComponent("hardlink")
+        try FileManager.default.linkItem(at: files[1], to: alias)
+        for inputs in [
+            ["--shared-mic", "--shared-input", "mic"], ["--shared-mic", "--mic"], ["--shared-mic", "--system"],
+            ["--shared-mic", "--suppress-bleed"], ["--shared-mic", "--peer-input", "peer"],
+            ["--shared-mic", "--speak", "--local-output", "a", "--peer-output", "b"],
+            ["--shared-mic", "--voice-reference", "ref"], ["--shared-mic", "--drafts"],
+            ["--shared-mic", "--local-gain-db", "2"], ["--shared-file", files[0].path],
+            ["--shared-file", alias.path], ["--shared-file", files[2].path, "--shared-channel", "1"],
+            ["--mic", "--system"]
+        ] {
+            XCTAssertThrowsError(try DuplexOptions(inputs + options), "\(inputs)")
+        }
+        XCTAssertThrowsError(try DuplexOptions(["--shared-input", "mic", "--pcm"]))
+        XCTAssertThrowsError(try DuplexOptions(["--shared-mic", "--json", "--local-reference", files[0].path]))
+    }
+
+    private func record(_ values: [String: Any] = [:]) throws -> IsolationCursor.Message {
+        var message: [String: Any] = ["type": "audio", "seq": 0, "start": 0, "count": 0,
+                                      "pcm": "", "held": [], "windows": 0, "forced": 0]
+        message.merge(values) { _, new in new }
+        return try JSONDecoder().decode(IsolationCursor.Message.self, from: JSONSerialization.data(withJSONObject: message))
+    }
+
+    func testFlushKeepsInterleavingAndHeldPositions() throws {
+        var cursor = IsolationCursor()
+        XCTAssertNil(try cursor.accept(record(), inputCount: 2, final: false))
+        let bytes = Data([0, 64, 0, 128, 0, 0, 0, 0])
+        let end = try record(["seq": 1, "type": "end", "pcm": bytes.base64EncodedString(),
+                              "count": 2, "held": [[1, 2]], "windows": 1])
+        let pair = try XCTUnwrap(cursor.accept(end, inputCount: 0, final: true))
+        XCTAssertEqual(pair.start, 0)
+        XCTAssertEqual(pair.local, [0.5, 0])
+        XCTAssertEqual(pair.peer, [-1, 0])
+        XCTAssertEqual(pair.pcm, bytes)
+        let timing = try cursor.report(PairTiming(frames: 2))
+        XCTAssertEqual(timing.isolation?.heldFrames, 1)
+        XCTAssertEqual(timing.peer.peak, 1)
+        XCTAssertThrowsError(try cursor.report(PairTiming(frames: 3)))
+        XCTAssertThrowsError(try cursor.accept(end, inputCount: 0, final: true))
+    }
+
+    func testRejectsDriftSpuriousAudioAndInvalidHeldIntervals() throws {
+        for args: [String: Any] in [
+            ["seq": 1], ["start": 1], ["count": -1], ["count": 1], ["forced": 1],
+            ["count": 2, "pcm": Data(count: 8).base64EncodedString()],
+            ["count": 1, "pcm": Data(count: 4).base64EncodedString(), "held": [[1, 2]]],
+            ["count": 1, "pcm": Data([1, 0, 1, 0]).base64EncodedString(), "held": [[0, 1]]]
+        ] {
+            var cursor = IsolationCursor()
+            XCTAssertThrowsError(try cursor.accept(record(args), inputCount: 1, final: false))
+            XCTAssertEqual(cursor.sequence, 0)
+        }
+        var cursor = IsolationCursor()
+        XCTAssertNil(try cursor.accept(record(), inputCount: 2, final: false))
+        XCTAssertThrowsError(try cursor.accept(record(["type": "end", "seq": 1]), inputCount: 0, final: true))
+    }
+
+    func testMonoInputGapsArePaddedOnlyOnce() throws {
+        var input = try PairAligner(local: AudioPacket(samples: [1, 2], startSeconds: 1), peer: nil)
+        XCTAssertEqual(input.next()?.local, [1, 2])
+        try input.supplyLocal(AudioPacket(samples: [3], startSeconds: 1 + 5.0 / 16000))
+        XCTAssertEqual(input.next()?.local, [0, 0, 0, 3])
+        try input.supplyLocal(nil)
+        XCTAssertTrue(input.ended)
+        XCTAssertEqual(input.timing.local.gapFrames, 3)
+        XCTAssertEqual(input.timing.frames, 6)
+    }
+}

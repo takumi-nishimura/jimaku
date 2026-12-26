@@ -167,6 +167,19 @@ jimaku --translate-final-only       # Translate only finalized captions to reduc
 - 発声が0.5秒未満，照合のコサイン類似度が0.5未満，2人の候補の差が0.15未満などの場合は割り当てない．長い発話では冒頭と末尾でも照合し，不一致なら無音位置で再判定する．条件は合成音声を使った暫定値で，短い相づちの欠落や，割り込んだ第三者の音声の混入が起こる．
 - `--output` は新規ディレクトリだけを受け付ける．`--pcm` に置き換えると同期したステレオPCM16LEを標準出力に送る．標準エラーの `regions` は候補ごとの区間で，判定できなかった候補の `side` は `null`．参照の特徴量は保存しない．推定結果を使って本人の声で自動発話させない．
 
+#### 単一マイクで対面の通訳字幕を試す
+
+```sh
+./jimaku setup-separation
+./jimaku duplex --shared-file mix.wav --local-reference me.wav --peer-reference other.wav --json
+./jimaku duplex --shared-input "$ROOM_MIC" --local-reference me.wav --peer-reference other.wav --json
+```
+
+- 上と同じ条件の参照音声を用意する．`--shared-input UID` は1本のマイクの指定チャンネル（`--shared-channel N`，既定は1）を選ぶ．`--shared-mic` は開始時の既定入力を使う．`--shared-file` では将来の音を参照せず，ライブと同じ順序でファイルを処理する．
+- モデルを準備してから入力を開始し，無音が400ミリ秒続くか，連続した音が8秒に達した時点で分離を行う．直前2秒，長い区間では直前5秒を文脈に使う．無音を検出しにくい環境では，区切りを待つ分だけ字幕の表示が遅れる．
+- `--json` の字幕には `estimated: true` が付く．話者の推定に従って翻訳方向が決まる．`--pcm` では推定した2本を元と同じ長さのステレオ音声で受け取れる．入力の重複指定，`--speak`，`--drafts`，`--suppress-bleed` は併用できない．
+- 標準エラーの `unassignedSamples` は，入力に音があり両方の出力が無音になった区間を16 kHzの開始・終了サンプル番号で返す（終了は含まない）．終了時の `isolation` には元の入力の診断値，分離回数 `windows`，8秒での分割回数 `forced`，保留した合計サンプル数 `heldFrames` が入る．保留がゼロでも，短い返答や重なった語を正しく割り当てられた保証はない．
+
 ### 訳文を読み上げる
 
 入力と翻訳は従来のモデルを使える．読み上げは明示的に `--speak` を付けたときだけ有効になる．まずファイルで出力と内容を確かめる．
@@ -377,7 +390,7 @@ uv run --no-project --python "$python" python benchmarks/isolation.py "$scratch/
 uv run --no-project --python "$python" python benchmarks/isolation.py "$scratch/pair" --intruders short
 ```
 
-`nonSilentCues` は該当区間に音が残った件数で，認識の正しさを示す値ではない．割り込み試験では，不在の登録者側に音が入ったか，元の発話をほぼすべて失ったか，未登録者だけが話した区間の音がどの程度残ったかを分けて出す．`residualRatio` は出力2本と入力の波形のL2ノルム比で，未登録者単独の発声がない場合は `null`．発話が重なっている部分はこの比率に含めない．
+`nonSilentCues` は該当区間に音が残った件数で，認識の正しさを示す値ではない．割り込み試験では，不在の登録者側に音が入ったか，元の発話をほぼすべて失ったか，未登録者だけが話した区間の音がどの程度残ったかを分けて出す．`residualRatio` は出力2本と入力の波形のL2ノルム比で，未登録者単独の発声がない場合は `null`．発話が重なっている部分はこの比率に含めない．各コマンドに `--stream` を付けると，単一マイクと同じ区切り方で評価できる．
 
 ### ビルドとテスト
 

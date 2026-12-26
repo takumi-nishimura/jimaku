@@ -15,8 +15,10 @@ struct DuplexTranslation {
     let localOutput: String?
     let peerOutput: String?
     let directory: URL?
+    let estimated: Bool
 
-    init(_ options: [String: String], files: Bool, inputUIDs: [String]) throws {
+    init(_ options: [String: String], files: Bool, inputUIDs: [String], estimated: Bool = false) throws {
+        self.estimated = estimated
         let language = options["--local-language"] ?? "ja"
         guard language == "ja" || language == "en" else {
             throw JimakuError("--local-language に ja または en を指定する．")

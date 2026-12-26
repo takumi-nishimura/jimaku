@@ -1,0 +1,200 @@
+import Foundation
+
+struct IsolationReferences {
+    let local: URL
+    let peer: URL
+}
+
+struct IsolationTiming: Encodable {
+    var mixture = PairTiming.Track()
+    var windows = 0
+    var forced = 0
+    var heldFrames = 0
+}
+
+struct IsolationCursor {
+    struct Message: Decodable {
+        let type: String
+        let rate: Int?
+        let version: Int?
+        let seq: Int?
+        let start: Int?
+        let count: Int?
+        let pcm: Data?
+        let windows: Int?
+        let forced: Int?
+        let held: [[Int]]?
+    }
+
+    private(set) var sequence = 0
+    private(set) var submitted = 0
+    private(set) var received = 0
+    private(set) var ended = false
+    private(set) var timing = IsolationTiming()
+    private(set) var peakLocal = Float(0)
+    private(set) var peakPeer = Float(0)
+
+    mutating func accept(_ message: Message, inputCount: Int, final: Bool) throws -> AudioPair? {
+        let error = JimakuError("話者分離の応答が入力音声と一致しない．")
+        guard !ended, (final ? inputCount == 0 : (1...1_280).contains(inputCount)),
+              message.type == (final ? "end" : "audio"), message.seq == sequence,
+              message.start == received, let count = message.count, count >= 0,
+              count <= submitted + inputCount - received, let pcm = message.pcm,
+              pcm.count == count * 4, let windows = message.windows, (0...4).contains(windows),
+              let forced = message.forced, (0...windows).contains(forced), let held = message.held,
+              submitted + inputCount - received - count <= (final ? 0 : 8 * AudioPair.rate) else {
+            throw error
+        }
+        var last = received
+        var withheld = 0
+        for span in held {
+            guard span.count == 2, last <= span[0], span[0] < span[1], span[1] <= received + count else {
+                throw error
+            }
+            last = span[1]
+            withheld += span[1] - span[0]
+        }
+        var local = [Float](), peer = [Float]()
+        local.reserveCapacity(count)
+        peer.reserveCapacity(count)
+        pcm.withUnsafeBytes { bytes in
+            for i in 0..<count {
+                let a = Float(Int16(littleEndian: bytes.loadUnaligned(fromByteOffset: i * 4, as: Int16.self))) / 32768
+                let b = Float(Int16(littleEndian: bytes.loadUnaligned(fromByteOffset: i * 4 + 2, as: Int16.self))) / 32768
+                local.append(a)
+                peer.append(b)
+            }
+        }
+        for span in held {
+            for i in (span[0] - received)..<(span[1] - received) where local[i] != 0 || peer[i] != 0 {
+                throw error
+            }
+        }
+        submitted += inputCount
+        sequence += 1
+        ended = final
+        timing.windows += windows
+        timing.forced += forced
+        timing.heldFrames += withheld
+        guard count > 0 else { return nil }
+        for value in local { peakLocal = max(peakLocal, abs(value)) }
+        for value in peer { peakPeer = max(peakPeer, abs(value)) }
+        defer { received += count }
+        return AudioPair(start: received, local: local, peer: peer)
+    }
+
+    func report(_ input: PairTiming) throws -> PairTiming {
+        guard ended, received == submitted, received == input.frames else {
+            throw JimakuError("話者分離後の音声が入力の末尾まで届かなかった．")
+        }
+        var result = PairTiming()
+        result.frames = input.frames
+        result.local.peak = peakLocal
+        result.peer.peak = peakPeer
+        var summary = timing
+        summary.mixture = input.local
+        result.isolation = summary
+        return result
+    }
+}
+
+/// The worker receives reference paths and PCM over a private pipe.
+@MainActor
+final class IsolationWorker {
+    private let process = Process()
+    private let input: FileHandle
+    private var replies: WorkerLines.Replies.Iterator
+    private var stopped = false
+    private var cursor = IsolationCursor()
+    private var pending: [Float] = []
+
+    init(state: URL) throws {
+        let isolated = state.appendingPathComponent("voice-python/bin/python")
+        let files = FileManager.default
+        let python = files.isExecutableFile(atPath: isolated.path) ? isolated : state.appendingPathComponent("python/bin/python")
+        guard files.isExecutableFile(atPath: python.path),
+              let script = Bundle.main.url(forResource: "isolation_worker", withExtension: "py") else {
+            throw JimakuError("単一マイクでの通訳には ./jimaku setup-separation を実行する．")
+        }
+        let commands = Pipe(), responses = Pipe()
+        process.executableURL = python
+        process.arguments = ["-B", script.path]
+        var env = ProcessInfo.processInfo.environment
+        env["JIMAKU_STATE"] = state.path
+        process.environment = env
+        process.standardInput = commands
+        process.standardOutput = responses
+        process.standardError = FileHandle.nullDevice
+        input = commands.fileHandleForWriting
+        try process.run()
+        replies = WorkerLines.records(responses.fileHandleForReading).makeAsyncIterator()
+    }
+
+    private func request(_ command: [String: Any]) async throws -> IsolationCursor.Message {
+        if stopped { throw CancellationError() }
+        var data = try JSONSerialization.data(withJSONObject: command)
+        data.append(10)
+        try input.write(contentsOf: data)
+        let watchdog = Task { @MainActor [weak self] in
+            try await Task.sleep(for: .seconds(60))
+            self?.stop()
+        }
+        defer { watchdog.cancel() }
+        var iterator = replies
+        guard let body = try await iterator.next(), !stopped else {
+            throw JimakuError("話者分離ワーカーが停止した．")
+        }
+        replies = iterator
+        return try JSONDecoder().decode(IsolationCursor.Message.self, from: body)
+    }
+
+    func prepare(_ references: IsolationReferences) async throws {
+        let hello = try await request(["type": "configure", "local": references.local.path, "peer": references.peer.path])
+        guard hello.type == "ready", hello.version == 1, hello.rate == AudioPair.rate else {
+            throw JimakuError("話者分離の準備に失敗した．異なる2人の参照音声と jimaku doctor を確認する．")
+        }
+    }
+
+    private func exchange(_ samples: [Float], final: Bool, deliver: (AudioPair) async throws -> Void) async throws {
+        let pcm = samples.map { Int16(clamping: Int((min(1, max(-1, $0)) * 32768).rounded())).littleEndian }
+        let encoded = pcm.withUnsafeBytes { Data($0).base64EncodedString() }
+        let reply = try await request(["type": final ? "finish" : "pcm", "seq": cursor.sequence, "pcm": encoded])
+        if let pair = try cursor.accept(reply, inputCount: samples.count, final: final) {
+            for base in stride(from: 0, to: pair.local.count, by: 1_280) {
+                let range = base..<min(base + 1_280, pair.local.count)
+                try await deliver(AudioPair(start: pair.start + base,
+                                            local: Array(pair.local[range]), peer: Array(pair.peer[range])))
+            }
+        }
+        if let spans = reply.held, !spans.isEmpty {
+            var data = try JSONSerialization.data(withJSONObject: ["unassignedSamples": spans])
+            data.append(10)
+            try FileHandle.standardError.write(contentsOf: data)
+        }
+    }
+
+    func append(_ samples: [Float], deliver: (AudioPair) async throws -> Void) async throws {
+        pending.append(contentsOf: samples)
+        while pending.count >= 1_280 {
+            let frame = Array(pending.prefix(1_280))
+            pending.removeFirst(1_280)
+            try await exchange(frame, final: false, deliver: deliver)
+        }
+    }
+
+    func finish(_ input: PairTiming, deliver: (AudioPair) async throws -> Void) async throws -> PairTiming {
+        if !pending.isEmpty {
+            try await exchange(pending, final: false, deliver: deliver)
+            pending.removeAll()
+        }
+        try await exchange([], final: true, deliver: deliver)
+        return try cursor.report(input)
+    }
+
+    func stop() {
+        guard !stopped else { return }
+        stopped = true
+        try? input.close()
+        if process.isRunning { process.terminate() }
+    }
+}

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import sys
@@ -11,7 +12,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from benchmarks.fixtures import render
-from runtime.separate import RATE, Separator, read_pcm, samples
+from runtime.isolation_worker import PACKET, Utterances
+from runtime.separate import RATE, Separator, pcm16, read_pcm, samples
 
 INTRUDERS = [
     ("Daniel", "The meeting will take place at the station this afternoon"),
@@ -44,7 +46,20 @@ def interrupts(primary, unknown, gap):
     return mixed, slice(max(end, start), stop)
 
 
-def intrusion(model, source, cues, short):
+def streaming(model, x):
+    processor = Utterances(model.run)
+    raw = pcm16(x).tobytes()
+    out = bytearray()
+    for start in range(0, len(raw), 2 * PACKET):
+        event = processor.push(raw[start : start + 2 * PACKET])
+        out.extend(base64.b64decode(event["pcm"]))
+    out.extend(base64.b64decode(processor.push(b"", final=True)["pcm"]))
+    if len(out) != 2 * len(raw):
+        raise ValueError("output timeline drift")
+    return samples(out).reshape(-1, 2).T
+
+
+def intrusion(run, source, cues, short):
     import numpy as np
 
     if short:
@@ -63,7 +78,7 @@ def intrusion(model, source, cues, short):
             primary = source[key][first:last]
             for gap in gaps:
                 audio, exclusive = interrupts(primary, other, gap)
-                out, _ = model.run(audio)
+                out = run(audio)
                 reference = np.linalg.norm(audio[exclusive])
                 ratio = None
                 if reference > 0:
@@ -105,6 +120,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--intruders", choices=("varied", "short"))
+    parser.add_argument("--stream", action="store_true")
     args = parser.parse_args()
     directory = args.directory
     os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
@@ -115,6 +131,10 @@ def main() -> None:
     )
     refs = [samples(read_pcm(directory / f"ref-{s}.wav", 30)) for s in "ab"]
     model = Separator(state.resolve() / "models", refs)
+
+    def run(x):
+        return streaming(model, x) if args.stream else model.run(x)[0]
+
     cues = json.loads((directory / "turns.json").read_text())
     source = {
         key: samples(read_pcm(directory / f"{key}.wav", 60))
@@ -125,11 +145,11 @@ def main() -> None:
     if args.intruders:
         if "unknown" not in source:
             parser.error("--intruders requires the bilingual fixture")
-        intrusion(model, source, cues, args.intruders == "short")
+        intrusion(run, source, cues, args.intruders == "short")
         return
 
     for key, x in source.items():
-        out, _ = model.run(x)
+        out = run(x)
         if out.shape != (2, len(x)):
             raise ValueError("output timeline drift")
         for i, speaker in enumerate("ab"):

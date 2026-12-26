@@ -1,0 +1,187 @@
+"""Bounded utterance-based separation for a private duplex worker pipe."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import sys
+from contextlib import redirect_stdout
+from pathlib import Path
+
+if __package__:
+    from .separate import FRAME, RATE, Separator, pcm16, read_pcm, samples
+else:
+    from separate import FRAME, RATE, Separator, pcm16, read_pcm, samples
+
+QUIET = 20
+# The separator needs more than a single silent pause to distinguish
+# anonymous slots. This is past audio only and is never emitted twice.
+CONTEXT = 2 * RATE
+LONG_CONTEXT = 5 * RATE
+LIMIT = 8 * RATE
+PACKET = 4 * FRAME
+
+
+def aligned(context: bytes, data: bytes, *, ended: bool):
+    """Align the first 20 ms energy crossing independently of callback phase."""
+    import numpy as np
+
+    # A long segment can contain simultaneous speech. Give the separator
+    # more past speaker context while keeping short replies inexpensive.
+    history = LONG_CONTEXT if len(data) // 2 >= 2 * RATE else CONTEXT
+    prior = samples(context)[-history:]
+    current = samples(data)
+    signal = np.concatenate((np.pad(prior, (history - len(prior), 0)), current))
+    power = signal[history - FRAME :] ** 2
+    total = np.cumsum(np.concatenate(([0.0], power)), dtype=np.float64)
+    onsets = np.flatnonzero(total[FRAME:] - total[:-FRAME] > FRAME * 0.002**2)
+    onset = min(int(onsets[0]), FRAME) if onsets.size else 0
+    prefix = history - onset
+    signal = signal[onset:]
+    if ended and onsets.size:
+        # Normalize the last, silent frame too. Never drop captured samples.
+        length = prefix + int(onsets[-1]) + (QUIET + 1) * FRAME
+        length = ((length + FRAME - 1) // FRAME) * FRAME
+        signal = np.pad(signal, (0, max(0, length - len(signal))))
+    return signal, prefix
+
+
+class Utterances:
+    """Commit each input sample once and bound latency during continuous speech."""
+
+    def __init__(self, separate):
+        self.separate = separate
+        self.context = b""
+        self.pending = bytearray()
+        self.scanned = 0
+        self.quiet = 0
+        self.start = 0
+
+    def push(self, audio: bytes, final=False):
+        if len(audio) % 2 or len(audio) > PACKET * 2:
+            raise ValueError("bad chunk")
+        import numpy as np
+
+        self.pending.extend(audio)
+        start = self.start
+        output = bytearray()
+        held = []
+        windows = forced = 0
+
+        def commit(count, speech, *, ended=False):
+            nonlocal windows
+            data = bytes(self.pending[: count * 2])
+            del self.pending[: count * 2]
+            self.scanned = 0
+            self.quiet = 0
+            if speech:
+                signal, prefix = aligned(self.context, data, ended=ended)
+                result, _ = self.separate(signal)
+                if result.shape != (2, len(signal)) or not np.isfinite(result).all():
+                    raise ValueError("bad output")
+                tracks = pcm16(result[:, prefix : prefix + count])
+                output.extend(tracks.T.tobytes())
+                windows += 1
+                # Report intervals with activity in the mixture but no assignment.
+                block = np.pad(samples(data), (0, -count % FRAME)).reshape(-1, FRAME)
+                activity = np.mean(block**2, axis=1) > 0.002**2
+                for i in np.flatnonzero(activity):
+                    first, end = int(i) * FRAME, min((int(i) + 1) * FRAME, count)
+                    if not tracks[:, first:end].any():
+                        if held and held[-1][1] == self.start + first:
+                            held[-1][1] = self.start + end
+                        else:
+                            held.append([self.start + first, self.start + end])
+            else:
+                output.extend(bytes(count * 4))
+            self.context = (self.context + data)[-LONG_CONTEXT * 2 :]
+            self.start += count
+
+        while len(self.pending) >= (self.scanned + FRAME) * 2:
+            frame = samples(self.pending[2 * self.scanned : 2 * (self.scanned + FRAME)])
+            self.scanned += FRAME
+            if np.mean(frame**2) > 0.002**2:
+                self.quiet = QUIET
+            elif self.quiet:
+                self.quiet -= 1
+            if not self.quiet or self.scanned == LIMIT:
+                forced += int(self.quiet > 0)
+                commit(self.scanned, self.scanned > FRAME, ended=not self.quiet)
+        if final and self.pending:
+            speech = self.quiet > 0 or np.mean(samples(self.pending) ** 2) > 0.002**2
+            commit(len(self.pending) // 2, speech)
+        return dict(
+            start=start,
+            count=self.start - start,
+            pcm=base64.b64encode(output).decode("ascii"),
+            held=held,
+            windows=windows,
+            forced=forced,
+        )
+
+
+def load(config):
+    refs = [read_pcm(Path(config[key]), 30) for key in ("local", "peer")]
+    if refs[0] == refs[1]:
+        raise ValueError("duplicate references")
+    models = Path(os.environ["JIMAKU_STATE"]).resolve() / "models"
+    model = Separator(models, [samples(raw) for raw in refs])
+    # Initialize the MLX kernels before starting a bounded live audio queue.
+    import numpy as np
+
+    model.run(np.random.default_rng(0).normal(0, 0.01, RATE).astype(np.float32))
+    return model.run
+
+
+def serve(stream, emit, initialize=load):
+    def read():
+        line = stream.readline(16385)
+        if not line:
+            raise EOFError
+        if len(line) > 16384 or not line.endswith(b"\n"):
+            raise ValueError("bad command")
+        return json.loads(line)
+
+    config = read()
+    if config.get("type") != "configure":
+        raise ValueError("missing configuration")
+    processor = Utterances(initialize(config))
+    emit(dict(type="ready", version=1, rate=RATE))
+    seq = 0
+    while True:
+        message = read()
+        kind = message.get("type")
+        if message.get("seq") != seq or kind not in ("pcm", "finish"):
+            raise ValueError("unexpected sequence")
+        final = kind == "finish"
+        data = base64.b64decode(message["pcm"], validate=True)
+        if bool(data) == final:
+            raise ValueError("invalid payload")
+        result = processor.push(data, final=final)
+        emit(dict(type="end" if final else "audio", seq=seq, **result))
+        if final:
+            return
+        seq += 1
+
+
+def main():
+    output = sys.stdout
+
+    def emit(item):
+        print(json.dumps(item, separators=(",", ":")), file=output, flush=True)
+
+    os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
+    with redirect_stdout(sys.stderr):
+        try:
+            serve(sys.stdin.buffer, emit)
+        except (EOFError, BrokenPipeError):
+            return
+        except Exception:
+            # Do not disclose reference paths, private audio or model exceptions.
+            emit(dict(type="error"))
+            raise SystemExit(1) from None
+
+
+if __name__ == "__main__":
+    main()

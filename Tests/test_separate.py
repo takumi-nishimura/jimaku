@@ -126,6 +126,30 @@ class ProjectionTests(unittest.TestCase):
         self.assertTrue(events)
         self.assertTrue(all(event["side"] is None for event in events))
 
+    def test_unmasked_evidence_requires_small_residual_and_agreement(self):
+        np = self.np
+
+        def test(mask, projected, original):
+            def encode(x):
+                if len(x) >= 32000:
+                    return np.array([*self.encode(x), 0.0])
+                a, b = original if x.mean() >= 0.199 else projected
+                return np.array([a, b, np.sqrt(1 - a * a - b * b)])
+
+            match = separate.Matcher(encode, [self.a, self.b])
+            clean = separate.blocks(self.a[:8640])
+            active = np.ones(27, dtype=bool)
+            return list(match.identify(clean * mask, active, 0, 27, original=clean))
+
+        self.assertEqual(test(0.97, (0.49, 0.2), (0.51, 0.2)), [(0, 27, 0)])
+        for mask, projected, original in (
+            (0.9, (0.49, 0.2), (0.65, 0.2)),
+            (0.97, (0.49, 0.2), (0.49, 0.1)),
+            (0.97, (0.48, 0.46), (0.6, 0.2)),
+            (0.97, (0.7, 0.2), (0.1, 0.7)),
+        ):
+            self.assertEqual(test(mask, projected, original), [(0, 27, None)])
+
     def test_conflicting_short_reply_cannot_inherit_the_longer_speakers_match(self):
         np = self.np
         for pause in (0, 3):

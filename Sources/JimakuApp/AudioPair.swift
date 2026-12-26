@@ -51,6 +51,7 @@ struct PairTiming: Encodable {
     var local = Track()
     var peer = Track()
     var bleed: MicrophoneBleed.Counts?
+    var isolation: IsolationTiming?
 }
 
 /// Read only when the previous packet has drained. The bounded input queues
@@ -122,8 +123,9 @@ struct PairAligner {
         return time
     }
 
-    init(local: AudioPacket, peer: AudioPacket) throws {
-        origin = try min(Self.time(local), Self.time(peer))
+    init(local: AudioPacket, peer: AudioPacket?) throws {
+        let first = try Self.time(local)
+        origin = try min(first, peer.map(Self.time) ?? first)
         try supplyLocal(local)
         try supplyPeer(peer)
     }
@@ -149,7 +151,8 @@ struct PairAligner {
 @MainActor
 final class PairedInput {
     private let local: any AudioInput
-    private let peer: any AudioInput
+    private let peer: (any AudioInput)?
+    private let isolation: IsolationWorker?
     private let live: Bool
     private var lastPacket = ContinuousClock.now
     private var stalled = false
@@ -158,6 +161,14 @@ final class PairedInput {
     init(local: any AudioInput, peer: any AudioInput, live: Bool) {
         self.local = local
         self.peer = peer
+        self.isolation = nil
+        self.live = live
+    }
+
+    init(mixture: any AudioInput, isolation: IsolationWorker, live: Bool) {
+        self.local = mixture
+        self.peer = nil
+        self.isolation = isolation
         self.live = live
     }
 
@@ -165,7 +176,8 @@ final class PairedInput {
         guard !stopped else { return }
         stopped = true
         local.stop()
-        peer.stop()
+        peer?.stop()
+        isolation?.stop()
     }
 
     func read(limit: Int? = nil, suppressBleed: Bool = false, gain: PairGain = PairGain(),
@@ -185,8 +197,12 @@ final class PairedInput {
             stop()
         }
         var left = local.samples.makeAsyncIterator()
-        var right = peer.samples.makeAsyncIterator()
-        guard let first = try await left.next(), let second = try await right.next() else {
+        var right = peer?.samples.makeAsyncIterator()
+        guard let first = try await left.next() else {
+            throw JimakuError("音声入力からデータを受信できなかった．")
+        }
+        let second = try await right?.next()
+        guard second != nil || isolation != nil else {
             throw JimakuError("両方の音声入力からデータを受信できなかった．")
         }
         var aligner = try PairAligner(local: first, peer: second)
@@ -194,16 +210,22 @@ final class PairedInput {
         while !aligner.ended {
             try Task.checkCancellation()
             if aligner.needsLocal { try aligner.supplyLocal(await left.next()) }
-            if aligner.needsPeer { try aligner.supplyPeer(await right.next()) }
+            if aligner.needsPeer { try aligner.supplyPeer(await right?.next()) }
             if stalled { throw JimakuError("音声入力が5秒以上停止した．") }
             lastPacket = .now
             let remaining = (limit ?? .max) - aligner.timing.frames
             if let raw = aligner.next(limit: min(remaining, 1_280)) {
-                let pair = gain.apply(raw)
-                for output in filter?.append(pair) ?? [pair] { try await deliver(output) }
+                if let isolation {
+                    try await isolation.append(raw.local, deliver: deliver)
+                } else {
+                    let pair = gain.apply(raw)
+                    for output in filter?.append(pair) ?? [pair] { try await deliver(output) }
+                }
                 if aligner.timing.frames == limit { break }
             }
         }
+        if stalled { throw JimakuError("音声入力が5秒以上停止した．") }
+        if let isolation { return try await isolation.finish(aligner.timing, deliver: deliver) }
         for output in filter?.finish() ?? [] { try await deliver(output) }
         var timing = aligner.timing
         timing.bleed = filter?.counts

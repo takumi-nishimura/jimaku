@@ -11,6 +11,7 @@ final class TranslationChannel {
 
     private struct Update: Encodable {
         let side: Side
+        let estimated: Bool?
         let from: CaptionLanguage
         let to: CaptionLanguage
         let caption: Caption
@@ -22,6 +23,7 @@ final class TranslationChannel {
     }
 
     private let side: Side
+    private let estimated: Bool
     private let options: LiveOptions
     private let from: CaptionLanguage
     private let to: CaptionLanguage
@@ -36,6 +38,7 @@ final class TranslationChannel {
 
     init(side: Side, config: DuplexTranslation) throws {
         self.side = side
+        estimated = config.estimated
         options = side == .local ? config.local : config.peer
         output = side == .local ? config.peerOutput : config.localOutput
         wav = config.directory?.appendingPathComponent(side == .local ? "to-peer" : "to-local", isDirectory: true)
@@ -87,7 +90,8 @@ final class TranslationChannel {
                 do {
                     switch event {
                     case .caption(let caption):
-                        try Self.emit(Update(side: self.side, from: self.from, to: self.to, caption: caption), to: .standardOutput)
+                        try Self.emit(Update(side: self.side, estimated: self.estimated ? true : nil,
+                                             from: self.from, to: self.to, caption: caption), to: .standardOutput)
                         try self.queue?.receive(caption, target: self.to)
                     case .failure(let failure):
                         throw JimakuError("\(self.side.rawValue) の通訳に失敗した．\(failure.message)")

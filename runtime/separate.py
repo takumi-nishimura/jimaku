@@ -36,7 +36,7 @@ def read_pcm(path: Path, limit: int) -> bytes:
         return data
 
 
-def samples(data: bytes):
+def samples(data: bytes | bytearray):
     import numpy as np
 
     return np.frombuffer(data, dtype="<i2").astype(np.float32) / 32768
@@ -144,12 +144,31 @@ class Matcher:
             raise ValueError("Invalid speaker embedding")
         return v / size
 
-    def identify(self, frames, active, start, stop, *, split=True):
+    def identify(self, frames, active, start, stop, *, original=None, split=True):
         """A confident long passage must not vouch for an unrelated short reply."""
+        import numpy as np
+
         voiced = frames[start:stop][active[start:stop]]
         side = None
         if len(voiced) >= 25:
-            side = decide(self.references @ self.vector(voiced), len(voiced))
+            scores = self.references @ self.vector(voiced)
+            # A near-identity mask can distort weak consonants enough to change
+            # the embedding. Use the unmodified recording for verification only
+            # when the residual over the entire region is small.
+            if original is not None:
+                section = original[start:stop]
+                if np.linalg.norm(section - frames[start:stop]) < 0.05 * np.linalg.norm(
+                    section
+                ):
+                    raw = self.references @ self.vector(section[active[start:stop]])
+                    if (
+                        np.argmax(raw) != np.argmax(scores)
+                        or abs(scores[0] - scores[1]) < 0.15
+                    ):
+                        yield start, stop, None
+                        return
+                    scores = raw
+            side = decide(scores, len(voiced))
         if side is not None and len(voiced) > 30:
             for leading, edge in ((True, voiced[:30]), (False, voiced[-30:])):
                 scores = self.references @ self.vector(edge)
@@ -170,10 +189,20 @@ class Matcher:
                             right += 1
                         if start < left < right < stop:
                             yield from self.identify(
-                                frames, active, start, left, split=False
+                                frames,
+                                active,
+                                start,
+                                left,
+                                original=original,
+                                split=False,
                             )
                             yield from self.identify(
-                                frames, active, right, stop, split=False
+                                frames,
+                                active,
+                                right,
+                                stop,
+                                original=original,
+                                split=False,
                             )
                             return
                 side = None
@@ -184,7 +213,8 @@ class Matcher:
         import numpy as np
 
         output = np.zeros((2, len(mixture)), dtype=np.float32)
-        energy = level(blocks(mixture))
+        original = blocks(mixture)
+        energy = level(original)
         events = []
         for track, estimate in zip(project(mixture, slots), slots, strict=True):
             frames = blocks(track)
@@ -197,7 +227,9 @@ class Matcher:
             decisions = (
                 result
                 for first, last in regions(active)
-                for result in self.identify(frames, active, first, last)
+                for result in self.identify(
+                    frames, active, first, last, original=original
+                )
             )
             for start, stop, side in decisions:
                 first = start * FRAME

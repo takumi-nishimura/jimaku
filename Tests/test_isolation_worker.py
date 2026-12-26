@@ -1,0 +1,142 @@
+"""Exercise the bounded shared-microphone worker without any model or recording."""
+
+import base64
+import importlib.util
+import io
+import json
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from runtime import isolation_worker as iso
+
+
+def commands(*messages):
+    return io.BytesIO(b"".join(json.dumps(item).encode() + b"\n" for item in messages))
+
+
+class IsolationProtocolTests(unittest.TestCase):
+    def test_malformed_requests_fail_before_any_recognition(self):
+        for message in (
+            dict(type="pcm", seq=0, pcm=""),
+            dict(type="finish", seq=0, pcm="AAAA"),
+            dict(type="pcm", seq=1, pcm="AAE="),
+            dict(type="pcm", seq=0, pcm="%%%bad"),
+            dict(type="pcm", seq=0, pcm="AA=="),
+            dict(type="pcm", seq=0, pcm="A" * 20000),
+        ):
+            emitted = []
+            with self.assertRaises(ValueError):
+                iso.serve(
+                    commands(dict(type="configure"), message),
+                    emitted.append,
+                    lambda _: None,
+                )
+            self.assertEqual(emitted, [dict(type="ready", version=1, rate=16000)])
+
+    def test_failed_enrollment_never_discloses_reference_path(self):
+        result = subprocess.run(
+            [sys.executable, "-B", str(iso.__file__)],
+            input=commands(
+                dict(
+                    type="configure", local="PRIVATE_REFERENCE", peer="OTHER_REFERENCE"
+                )
+            ).read(),
+            capture_output=True,
+            timeout=5,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr, b"")
+        self.assertEqual(json.loads(result.stdout), dict(type="error"))
+
+
+@unittest.skipUnless(
+    importlib.util.find_spec("numpy"), "NumPy is part of the MLX runtime"
+)
+class StreamingTests(unittest.TestCase):
+    def setUp(self):
+        import numpy as np
+
+        self.np = np
+
+    def process(self, data, size, reject=False):
+        calls = []
+
+        def mock(x):
+            calls.append(len(x))
+            return self.np.stack((x * 0 if reject else x, x * 0)), []
+
+        pipe = iso.Utterances(mock)
+        result = []
+        for offset in range(0, len(data), size * 2):
+            result.append(pipe.push(data[offset : offset + size * 2]))
+            self.assertLessEqual(len(pipe.pending), 2 * iso.LIMIT)
+            self.assertLessEqual(len(pipe.context), 2 * iso.LONG_CONTEXT)
+        result.append(pipe.push(b"", final=True))
+        count = 0
+        pcm = bytearray()
+        for record in result:
+            part = base64.b64decode(record["pcm"])
+            self.assertEqual(record["start"], count)
+            self.assertEqual(len(part), 4 * record["count"])
+            pcm.extend(part)
+            count += record["count"]
+        self.assertEqual(2 * count, len(data))
+        decoded = self.np.frombuffer(pcm, "<i2").reshape(-1, 2)
+        self.assertFalse(decoded[:, 1].any())
+        self.assertEqual(decoded[:, 0].tobytes(), bytes(len(data)) if reject else data)
+        return result, calls
+
+    def test_packet_splits_and_forced_continuations_never_duplicate_context_or_lose_the_tail(
+        self,
+    ):
+        rng = self.np.random.default_rng(3)
+        voice = rng.integers(
+            -10000, 10000, size=iso.LIMIT + 23417, dtype="<i2"
+        ).tobytes()
+        pcm = bytes(6000) + voice + bytes(14000) + voice[:18000]
+        for packet in (113, 320, 995, 1280):
+            result, calls = self.process(pcm, packet)
+            self.assertEqual(sum(item["forced"] for item in result), 1)
+            self.assertEqual(len(calls), 3)
+            self.assertTrue(
+                all(n <= iso.LIMIT + iso.LONG_CONTEXT + 2 * iso.FRAME for n in calls)
+            )
+
+    def test_unassigned_offsets_and_silence_skip(self):
+        voice = b"\x00\x40" * (iso.FRAME * 34 + 31)
+        lead = 50 * iso.FRAME
+        records, calls = self.process(bytes(2 * lead) + voice, 640, reject=True)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(records[-1]["held"], [[lead, lead + len(voice) // 2]])
+        _, calls = self.process(bytes(64048), 1280)
+        self.assertEqual(calls, [])
+
+    def test_onset_is_independent_of_audio_callback_phase(self):
+        np = self.np
+        reference = None
+        for offset in (0, 7, 51, 92, 155, 272, 314):
+            voice = b"\x00\x20" * 16532
+            data = bytes(2 * offset) + voice + bytes(2 * iso.QUIET * iso.FRAME)
+            signal, prefix = iso.aligned(b"", data, ended=True)
+            if reference is None:
+                reference = signal
+            np.testing.assert_array_equal(signal, reference)
+            np.testing.assert_array_equal(
+                signal[prefix : prefix + len(data) // 2], iso.samples(data)
+            )
+
+    def test_end_message_flushes_once_after_any_partial_packet(self):
+        out = []
+        proc = commands(
+            dict(type="configure"),
+            dict(type="pcm", seq=0, pcm=base64.b64encode(b"\x00\x40" * 13).decode()),
+            dict(type="finish", seq=1, pcm=""),
+        )
+        iso.serve(proc, out.append, lambda _: lambda x: (self.np.stack([x, x * 0]), []))
+        self.assertEqual([m["type"] for m in out], ["ready", "audio", "end"])
+        self.assertEqual(out[-1]["count"], 13)
+        self.assertEqual(out[-1]["start"], 0)
