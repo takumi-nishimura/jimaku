@@ -118,6 +118,38 @@ TRANSFER = (
         ("Karen", "Moira", "Daniel", "Samantha"),
     ),
 )
+CAFE = (
+    (
+        "Flo",
+        "こんにちは，これから短い声の見本を録音します",
+        "窓際に二人分の席を取ってあります",
+        ("いいよ", "まだ", "もう一度", "そうなの"),
+        ("Shelley", "Grandma", "Sandy", "Kyoko"),
+    ),
+    (
+        "Daniel",
+        "This is a separate sample to help you recognize me when I speak.",
+        "Could we have some water with our coffee",
+        ("Please.", "No thanks.", "Two.", "All set."),
+        ("Aman", "Rishi", "Samantha", "Eddy"),
+    ),
+)
+WORKSHOP = (
+    (
+        "Rocko",
+        "声の記録を使って二人の話を聞き分けてください",
+        "工具を元の場所に戻してください",
+        ("わかる", "確認します", "はいどうぞ", "だめです"),
+        ("Reed", "Eddy", "Sandy", "Kyoko"),
+    ),
+    (
+        "Grandpa",
+        "I am speaking normally so you can hear what my voice sounds like.",
+        "I will put the box on the shelf",
+        ("Got it.", "Wait.", "Me too.", "Is that so?"),
+        ("Eddy", "Aman", "Daniel", "Grandma"),
+    ),
+)
 SETS = {
     "base": (BASE, (-0.16, -0.04, 0.16, 0.5)),
     "alternate": (ALTERNATE, (-0.23, -0.07, 0.09, 0.58)),
@@ -125,6 +157,8 @@ SETS = {
     "challenge": (CHALLENGE, (-0.2, -0.09, 0.14, 0.53)),
     "reserve": (RESERVE, (-0.25, -0.06, 0.18, 0.56)),
     "transfer": (TRANSFER, (-0.19, -0.08, 0.11, 0.61)),
+    "cafe": (CAFE, (-0.21, -0.05, 0.19, 0.55)),
+    "workshop": (WORKSHOP, (-0.26, -0.10, 0.13, 0.59)),
 }
 
 
