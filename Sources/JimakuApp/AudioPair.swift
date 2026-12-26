@@ -23,6 +23,20 @@ struct AudioPair {
     }
 }
 
+struct PairGain {
+    var localDB: Float = 0
+    var peerDB: Float = 0
+
+    func apply(_ pair: AudioPair) -> AudioPair {
+        func scale(_ input: [Float], db: Float) -> [Float] {
+            guard db != 0 else { return input }
+            let gain = pow(10, db / 20)
+            return input.map { min(1, max(-1, $0 * gain)) }
+        }
+        return AudioPair(start: pair.start, local: scale(pair.local, db: localDB), peer: scale(pair.peer, db: peerDB))
+    }
+}
+
 struct PairTiming: Encodable {
     struct Track: Encodable {
         var leadFrames = 0
@@ -36,6 +50,7 @@ struct PairTiming: Encodable {
     var frames = 0
     var local = Track()
     var peer = Track()
+    var bleed: MicrophoneBleed.Counts?
 }
 
 /// Read only when the previous packet has drained. The bounded input queues
@@ -153,7 +168,8 @@ final class PairedInput {
         peer.stop()
     }
 
-    func read(limit: Int? = nil, deliver: (AudioPair) async throws -> Void) async throws -> PairTiming {
+    func read(limit: Int? = nil, suppressBleed: Bool = false, gain: PairGain = PairGain(),
+              deliver: (AudioPair) async throws -> Void) async throws -> PairTiming {
         let watchdog = Task { @MainActor [weak self] in
             while let self, self.live, !self.stopped {
                 try await Task.sleep(for: .seconds(1))
@@ -174,6 +190,7 @@ final class PairedInput {
             throw JimakuError("両方の音声入力からデータを受信できなかった．")
         }
         var aligner = try PairAligner(local: first, peer: second)
+        var filter = suppressBleed ? MicrophoneBleed() : nil
         while !aligner.ended {
             try Task.checkCancellation()
             if aligner.needsLocal { try aligner.supplyLocal(await left.next()) }
@@ -181,11 +198,15 @@ final class PairedInput {
             if stalled { throw JimakuError("音声入力が5秒以上停止した．") }
             lastPacket = .now
             let remaining = (limit ?? .max) - aligner.timing.frames
-            if let pair = aligner.next(limit: min(remaining, 1_280)) {
-                try await deliver(pair)
+            if let raw = aligner.next(limit: min(remaining, 1_280)) {
+                let pair = gain.apply(raw)
+                for output in filter?.append(pair) ?? [pair] { try await deliver(output) }
                 if aligner.timing.frames == limit { break }
             }
         }
-        return aligner.timing
+        for output in filter?.finish() ?? [] { try await deliver(output) }
+        var timing = aligner.timing
+        timing.bleed = filter?.counts
+        return timing
     }
 }

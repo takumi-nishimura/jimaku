@@ -142,6 +142,18 @@ jimaku --translate-final-only       # Translate only finalized captions to reduc
 - ライブでは会議アプリの入力に `$VIRTUAL_MIC` に対応する仮想デバイスを選び，アプリの再生先をヘッドホンにする．`--local-output` は自分が聞く出力，`--peer-output` は相手が聞く出力．2つの出力UIDは互いに異なり，入力デバイスとも重ならないようにする．`--system` で読み上げる際はJimaku自身の再生を取得から除く．スピーカーからマイクへの音響的な回り込みは残る．
 - `--speech-interrupt` は同じ方向の古い読み上げだけを打ち切る．`--voice-reference` と `--voice-transcript` はローカル側が日本語のときだけ使える．入力を話者本人の声に限定できる場合に使用する．
 
+#### 対面で2本のマイクを使う
+
+```sh
+./jimaku duplex --local-input "$MY_MIC" --peer-input "$OTHER_MIC" --seconds 5 --pcm >/dev/null
+./jimaku duplex --local-input "$MY_MIC" --peer-input "$OTHER_MIC" --suppress-bleed --json
+```
+
+- 最初に両マイクを同じ距離に置き，同じテスト音に対する左右の `peak` を比べる．入力レベルが大きく異なる場合は `--local-gain-db` または `--peer-gain-db` に −24〜24 dBを指定する．たとえば自分側が相手側の約2倍なら `--local-gain-db -6` が目安．補正はJimaku内だけで行い，過大な振幅は切り詰める．診断値の `peak` は補正前の値．
+- 各話者の近くに1本ずつ設置し，最初は片方ずつ話す．`--suppress-bleed` は2本のマイクとペアのファイルで選択できる．80 msごとに前後12 msのずれを考慮し，強く相関して音量差がある区間では弱い側を無音にする．同等の強さでほぼ同一の波形なら両方を無音にする．
+- 繰り返し観測した遅れと振幅比から，発話の重なる区間で漏れた成分を引く．終了時の `bleed` は無音化した `localMuted` と `peerMuted`，両方を抑えた `ambiguous`，漏れを引いた `localCorrected` と `peerCorrected` をフレーム数で返す．推定はセッションごとに破棄する．
+- 近接したマイク向けの実験機能で，話者本人は確認しない．遠いマイク，強い反響，途中で変わる入力ゲイン，同じ声が同程度に入る場合は，重複訳や発話の欠落が起こり得る．まず字幕だけで確認し，読み上げる場合は各自のイヤホンなど別の出力先を使う．
+
 ### 訳文を読み上げる
 
 入力と翻訳は従来のモデルを使える．読み上げは明示的に `--speak` を付けたときだけ有効になる．まずファイルで出力と内容を確かめる．
@@ -310,6 +322,18 @@ uv run --no-project python benchmarks/asr.py "$scratch/clips/clips.json" --mode 
 - `sampledPeakBytes` は入力時にアプリと直接の認識・翻訳ワーカーの物理メモリ使用量を合計した標本最大値．`cpuSeconds` と `energyJoules` は同じプロセス群の入力開始前後のOSカウンタ差分．エネルギーはプロセスに帰属する推定値で，Mac全体の電力やGPUの電力は測っていない．取得できない値は省略する．
 
 - `--speak` の計測では再生を行わず，`--trace-dir` 指定時だけ合成音声も保存する．`ttsFirstMs` は最初の訳の確定からPCM到着まで（待ち時間込み），`ttsQueueMs` は最長の待ち時間，`ttsRtf` は合成処理にかかった秒数を出力音声の秒数で割った値．`endToAudioMs` は発話終了から最後の訳の最初のPCMまでを示す．デバイスやWeb会議で聞こえるまでの遅延は含まない．
+
+### 2本のマイクの音漏れを検証する
+
+```sh
+scratch=$(mktemp -d)
+uv run --no-project python benchmarks/fixtures.py "$scratch/clips"
+./jimaku setup-speech cohere-transcribe-2.0-nano
+uv run --no-project python benchmarks/duplex.py "$scratch/clips" --conditions mild strong
+uv run --no-project python benchmarks/duplex.py "$scratch/clips" --suppress-bleed
+```
+
+単独発話と同時発話を組み合わせた日英の音声を使い，音漏れなし，2段階の音漏れ，混合音声の複製を比較する．確定訳の余分な件数，欠落件数，方向・原文の不一致や空の訳を個別に数える．複製条件では話者を割り当てられないため，訳を出さないことを期待する．訳文の意味や実際の部屋での性能は評価しない．
 
 ### 話者の混入を検証する
 

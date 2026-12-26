@@ -5,6 +5,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from benchmarks.asr import errors, score, summarize, units
+from benchmarks.duplex import score as duplex_score
 from benchmarks.focus import score as focus_score
 
 
@@ -29,6 +30,41 @@ class BenchmarkTests(unittest.TestCase):
             "at": at,
             "caption": {"block": 1, "source": text, "stage": stage, **fields},
         }
+
+    def test_duplex_score_counts_cross_channel_and_overlap_errors_even_if_totals_match(
+        self,
+    ):
+        reference = {"ja": "はい", "en": "Yes"}
+
+        def reply(side, start, text):
+            source, target = ("ja", "en") if side == "local" else ("en", "ja")
+            return {
+                "side": side,
+                "from": source,
+                "to": target,
+                "caption": {
+                    "source": text,
+                    "start": start,
+                    "end": start + 1,
+                    "stage": "final",
+                    "translationComplete": True,
+                    "translation": "translated",
+                },
+            }
+
+        events = [
+            reply("local", 0, "はい"),
+            reply("peer", 0, "はい"),
+            reply("peer", 5, "yes."),
+            reply("local", 10, "はい，Yes"),
+        ]
+        self.assertEqual(
+            duplex_score(events, reference, duplicate=False),
+            {"translations": 4, "unexpected": 1, "missing": 1, "mismatched": 1},
+        )
+        self.assertEqual(
+            duplex_score(events, reference, duplicate=True)["unexpected"], 4
+        )
 
     def test_language_metrics_retain_omissions_and_repetitions(self):
         self.assertEqual(units(" Ａ，b. ", "en"), ["a", "b"])

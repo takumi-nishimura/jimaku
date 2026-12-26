@@ -12,6 +12,8 @@ struct DuplexOptions {
     --system captures system playback. --peer-pid captures only one playing process.
     Use headphones to avoid acoustic echo.
     --pcm writes raw stereo PCM16LE at 16 kHz to stdout, local then peer.
+    --suppress-bleed masks delayed copies in two microphone inputs or paired files.
+    --local-gain-db DB and --peer-gain-db DB adjust input levels before filtering (-24 to 24).
     --json translates both directions and emits JSON lines with a source side.
       [--local-language ja|en] [--engine whispercpp|cohere|speechcpp] [--drafts] [--no-vad]
       [--speech-model MODEL | --local-model MODEL --peer-model MODEL]
@@ -33,6 +35,8 @@ struct DuplexOptions {
     let local: Source
     let peer: Source
     let limit: Int?
+    let suppressBleed: Bool
+    let gain: PairGain
     let translation: DuplexTranslation?
     var live: Bool {
         if case .file = local { return false }
@@ -40,16 +44,17 @@ struct DuplexOptions {
     }
 
     init(_ arguments: [String]) throws {
-        let flags: Set<String> = ["--mic", "--system", "--pcm"]
+        let flags: Set<String> = ["--mic", "--system", "--pcm", "--suppress-bleed"]
         let values: Set<String> = ["--local-input", "--peer-input", "--local-file", "--peer-file",
-                                   "--local-channel", "--peer-channel", "--seconds"]
+                                   "--local-channel", "--peer-channel", "--seconds", "--peer-pid",
+                                   "--local-gain-db", "--peer-gain-db"]
         var options: [String: String] = [:]
         var iterator = arguments.makeIterator()
         while let key = iterator.next() {
             guard options[key] == nil else { throw JimakuError("\(key) が重複している．") }
             if flags.contains(key) || DuplexTranslation.flags.contains(key) {
                 options[key] = ""
-            } else if values.contains(key) || key == "--peer-pid" || DuplexTranslation.values.contains(key),
+            } else if values.contains(key) || DuplexTranslation.values.contains(key),
                       let value = iterator.next(), !value.isEmpty, !value.hasPrefix("--") {
                 options[key] = value
             } else {
@@ -64,6 +69,14 @@ struct DuplexOptions {
             return value
         }
         let translating = options["--json"] != nil
+        func decibels(_ name: String) throws -> Float {
+            guard let raw = options[name] else { return 0 }
+            guard let value = Float(raw), value.isFinite, (-24...24).contains(value) else {
+                throw JimakuError("\(name) には−24〜24の範囲のdB値を指定する．")
+            }
+            return value
+        }
+        gain = try PairGain(localDB: decibels("--local-gain-db"), peerDB: decibels("--peer-gain-db"))
         guard (options["--pcm"] != nil) != translating else {
             throw JimakuError("--pcm または --json を指定する．")
         }
@@ -74,6 +87,10 @@ struct DuplexOptions {
         let peerChannel = try number("--peer-channel", maximum: 65_535)
         let mic = options["--mic"] != nil, system = options["--system"] != nil
         let pid = try number("--peer-pid", maximum: Int(pid_t.max)).map { pid_t($0) }
+        suppressBleed = options["--suppress-bleed"] != nil
+        if suppressBleed && (system || pid != nil) {
+            throw JimakuError("--suppress-bleed は2本のマイクまたはファイル専用です．")
+        }
         let a = options["--local-input"], b = options["--peer-input"]
         if options["--local-file"] != nil || options["--peer-file"] != nil {
             guard let first = options["--local-file"], let second = options["--peer-file"],
@@ -224,7 +241,7 @@ final class DuplexRun {
         guard let config = options.translation else {
             let source = try options.open(devices)
             input = source
-            return try await source.read(limit: options.limit) { pair in
+            return try await source.read(limit: options.limit, suppressBleed: options.suppressBleed, gain: options.gain) { pair in
                 try FileHandle.standardOutput.write(contentsOf: pair.pcm)
             }
         }
@@ -251,7 +268,7 @@ final class DuplexRun {
         try FileHandle.standardError.write(contentsOf: Data("{\"duplex\":\"ready\"}\n".utf8))
         let start = ContinuousClock.now
         let realtime = options.live || config.local.enableDrafts
-        let timing = try await source.read(limit: options.limit) { pair in
+        let timing = try await source.read(limit: options.limit, suppressBleed: options.suppressBleed, gain: options.gain) { pair in
             if let failure { throw failure }
             if interrupted { throw CancellationError() }
             if !options.live && realtime {
