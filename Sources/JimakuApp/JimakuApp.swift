@@ -101,6 +101,7 @@ private struct LiveOptions {
     var speechOutput: String?
     var speechWAV: URL?
     var interruptSpeech = false
+    var reference: ReferenceVoice?
 
     init(_ args: [String], defaults: SessionMetadata? = nil) throws {
         var index = 0
@@ -108,6 +109,8 @@ private struct LiveOptions {
         var speechDevice: String?
         var streaming: Bool?
         var keywords: URL?
+        var voiceAudio: URL?
+        var voiceText: URL?
         var lowPower = false
         var segmentation: String?
         var window: Int?
@@ -195,6 +198,7 @@ private struct LiveOptions {
                     save = .automatic(RuntimePaths.resolveSessionsDirectory())
                 }
             case "--from", "--to", "--file", "--engine", "--draft-model", "--cohere-transcript-mode",
+                 "--voice-reference", "--voice-transcript",
                  "--speech-model", "--speech-device", "--speech-keywords", "--segmentation", "--window", "--context":
                 guard index < args.count, !args[index].hasPrefix("--") else {
                     throw JimakuError("\(option) の値を指定する．")
@@ -214,6 +218,12 @@ private struct LiveOptions {
                 case "--speech-model": speechName = value
                 case "--speech-device": speechDevice = value
                 case "--speech-keywords": keywords = URL(fileURLWithPath: value)
+                case "--voice-reference":
+                    guard voiceAudio == nil, !value.isEmpty else { throw JimakuError("--voice-reference を一度指定する．") }
+                    voiceAudio = URL(fileURLWithPath: value)
+                case "--voice-transcript":
+                    guard voiceText == nil, !value.isEmpty else { throw JimakuError("--voice-transcript を一度指定する．") }
+                    voiceText = URL(fileURLWithPath: value)
                 case "--segmentation":
                     guard segmentation == nil else { throw JimakuError("--segmentation の指定が重複している．") }
                     segmentation = value
@@ -360,6 +370,12 @@ private struct LiveOptions {
         } else if source != "auto", source == target {
             target = nil
         }
+        if voiceAudio != nil || voiceText != nil {
+            guard speak, source == "ja", target == "en", let voiceAudio, let voiceText else {
+                throw JimakuError("--voice-reference WAV と --voice-transcript FILE には --speak --from ja --to en を指定する．")
+            }
+            reference = ReferenceVoice(audio: voiceAudio, transcript: voiceText)
+        }
         if speak {
             guard target != nil, defaults == nil, !machineReadable, !checkAudio else {
                 throw JimakuError("--speak にはライブまたはファイル入力と翻訳先が必要です．機械可読モードでは使用できない．")
@@ -444,6 +460,7 @@ struct Jimaku {
                    [--json] [--timing] [--check-audio] [--translate-final-only]
                    [--benchmark realtime|offline]
                    [--speak [--speech-output UID | --speech-wav NEW_DIRECTORY] [--speech-interrupt]]
+                   [--voice-reference WAV --voice-transcript TEXT_FILE]
                    [--machine-readable] [--save [DIRECTORY] [--record] [--speakers]]
             jimaku --list-output-devices
             jimaku reprocess DIRECTORY [--engine whispercpp|cohere|speechcpp] [--from auto|en|ja]
@@ -763,6 +780,7 @@ private final class LiveSession {
             do {
                 try await queue.prepare(state: state, languages: targets, device: options.speechOutput,
                                         wav: options.speechWAV, benchmark: options.benchmark != nil,
+                                        reference: options.reference,
                                         errorOutput: diagnostics?.processStandardError ?? .standardError)
             } catch {
                 if interrupted { return }

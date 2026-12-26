@@ -1122,6 +1122,25 @@ for line in sys.stdin:
             (("--speak", "--check-audio"), "--speak"),
             (("--speech-output", "missing"), "--speak"),
             (("--speech-interrupt",), "--speak"),
+            (("--voice-reference", "a", "--voice-transcript", "b"), "--speak"),
+            (
+                ("--speak", "--from", "ja", "--to", "en", "--voice-reference", "a"),
+                "--voice-transcript",
+            ),
+            (
+                (
+                    "--speak",
+                    "--from",
+                    "en",
+                    "--to",
+                    "ja",
+                    "--voice-reference",
+                    "a",
+                    "--voice-transcript",
+                    "b",
+                ),
+                "--from ja",
+            ),
             (("--speak", "--speech-wav", "out"), "--speech-wav"),
             (
                 ("--speak", "--file", "a", "--speech-wav", "b", "--speech-output", "x"),

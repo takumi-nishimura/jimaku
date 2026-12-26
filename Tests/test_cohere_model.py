@@ -13,6 +13,24 @@ from runtime import cohere_model
 
 
 class CohereModelTests(unittest.TestCase):
+    def test_voice_tokenizer_digest_is_checked_even_if_size_matches(self):
+        spec = replace(
+            cohere_model.NANO,
+            files={"model.safetensors": 1, "tokenizer": 1},
+            weights_sha256=hashlib.sha256(b"a").hexdigest(),
+            additional_sha256={"tokenizer": hashlib.sha256(b"b").hexdigest()},
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            snapshot = Path(directory)
+            (snapshot / "model.safetensors").write_bytes(b"a")
+            (snapshot / "tokenizer").write_bytes(b"a")
+            self.assertIn(
+                "SHA-256 mismatch for tokenizer",
+                cohere_model.verify(snapshot, spec)[1] or "",
+            )
+            (snapshot / "tokenizer").write_bytes(b"b")
+            self.assertIsNone(cohere_model.verify(snapshot, spec)[1])
+
     def test_incomplete_wrong_size_and_wrong_digest_are_distinct(self):
         weights = b"weights"
         expected = hashlib.sha256(weights).hexdigest()

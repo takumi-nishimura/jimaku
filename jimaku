@@ -47,6 +47,7 @@ jimaku [--mic] [--from auto|en|ja] [--to auto|en|ja|off] [--no-vad]
        [--json] [--timing] [--check-audio] [--translate-final-only]
        [--benchmark realtime|offline]
        [--speak [--speech-output UID | --speech-wav NEW_DIRECTORY] [--speech-interrupt]]
+       [--voice-reference WAV --voice-transcript TEXT_FILE]
        [--machine-readable] [--save [DIRECTORY] [--record] [--speakers]]
 
 jimaku open     Open the default session directory in Finder
@@ -58,6 +59,7 @@ jimaku reprocess DIRECTORY [--engine whispercpp|cohere|speechcpp] [--from auto|e
        [--segmentation fixed|long-form] [--window SECONDS] [--context SECONDS]
 jimaku setup-speakers  Prepare optional local speaker diarization
 jimaku setup-speech MODEL...  Prepare the optional speech.cpp runtime and selected models
+jimaku setup-voice            Prepare Qwen3-TTS Base for Japanese reference audio
 
 jimaku setup [--with-cohere] [--with-speakers]
        Download models and build jimaku.app on this Mac
@@ -287,6 +289,21 @@ prepare_runtime() (
     "$state_dir/python/bin/python" "$script_dir/runtime/models.py" "$state_dir/models" "$plamo_required_files" "$@"
 )
 
+prepare_voice() (
+    voice_model="$script_dir/runtime/voice_model.py"
+    python="$JIMAKU_STATE/voice-python/bin/python"
+    if ! python3 -B "$voice_model" "$JIMAKU_STATE" runtime; then
+        require_command uv
+        export UV_CACHE_DIR="$cache_dir/uv-cache" UV_PYTHON_INSTALL_DIR="$cache_dir/python"
+        uv venv --allow-existing --python 3.12 "$JIMAKU_STATE/voice-python"
+        uv pip install --python "$python" -r "$script_dir/runtime/requirements-cohere.txt"
+    elif [ ! -x "$python" ]; then
+        python="$JIMAKU_STATE/python/bin/python"
+    fi
+    export HF_HOME="${HF_HOME:-$cache_dir/huggingface}" HF_HUB_DISABLE_XET="${HF_HUB_DISABLE_XET:-1}"
+    "$python" -B "$voice_model" "$JIMAKU_STATE" setup
+)
+
 prepare_speakers() (
     require_command uv
     state_dir=$1
@@ -444,6 +461,14 @@ case "${1:-}" in
         shift
         exec python3 -B "$speech_runtime" --cache "$cache_dir/speech" setup "$JIMAKU_STATE" "$@"
         ;;
+    setup-voice)
+        require_source_repo setup-voice
+        if [ "$#" -ne 1 ]; then
+            printf '%s\n' 'Usage: ./jimaku setup-voice' >&2
+            exit 2
+        fi
+        prepare_voice
+        ;;
     setup-speakers)
         require_source_repo setup-speakers
         prepare_speakers "$JIMAKU_STATE" "$cache_dir"
@@ -469,8 +494,13 @@ case "${1:-}" in
         if [ -r "$speech_runtime" ]; then
             speech_status=$(python3 -B "$speech_runtime" status "$JIMAKU_STATE")
         fi
+        voice_status='{}'
+        voice_model="$(dirname "$cohere_metadata")/voice_model.py"
+        if [ -r "$voice_model" ]; then
+            voice_status=$(python3 -B "$voice_model" "$JIMAKU_STATE" status)
+        fi
         python3 - "$JIMAKU_STATE" "$app_bin" "$(missing_plamo_files "$JIMAKU_STATE")" \
-            "$(cohere_status "$JIMAKU_STATE")" "$cohere_worker" "$speech_status" <<'PY'
+            "$(cohere_status "$JIMAKU_STATE")" "$cohere_worker" "$speech_status" "$voice_status" <<'PY'
 import json
 import os
 import sys
@@ -495,6 +525,7 @@ cohere_worker = Path(sys.argv[5])
 cohere_model_ready = bool(cohere) and cohere["model_error"] is None
 cohere_ready = cohere_model_ready and cohere["runtime_ready"] and cohere_worker.is_file()
 cohere_nano_model_ready = bool(cohere_nano) and cohere_nano["model_error"] is None
+voice = json.loads(sys.argv[7])
 report = {
     "ready": app_bin.is_file() and os.access(app_bin, os.X_OK) and whispercpp_ready,
     "default_engine": "whispercpp",
@@ -505,6 +536,9 @@ report = {
     "cohere": cohere,
     "cohere_nano": cohere_nano,
     "speechcpp": json.loads(sys.argv[6]),
+    "reference_voice": voice,
+    "reference_voice_ready": bool(voice) and voice["runtime_ready"] and voice["model_error"] is None
+        and (app_bin.parent.parent / "Resources" / "reference_voice.py").is_file(),
     "silero_vad_ready": vad_ready,
     "translation_ready": plamo_ready and python_ready,
     "speakers_ready": os.access(state / "speaker-python/bin/python", os.X_OK)

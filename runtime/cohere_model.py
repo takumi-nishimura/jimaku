@@ -1,4 +1,4 @@
-"""Install and verify the pinned Cohere Transcribe 2.0 MLX snapshots."""
+"""Verify pinned MLX snapshots and manage the Cohere Transcribe models."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import hashlib
 import json
 import shutil
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -31,6 +31,7 @@ class Snapshot:
     revision: str
     weights_sha256: str
     files: dict[str, int]
+    additional_sha256: dict[str, str] = field(default_factory=dict)
 
 
 FULL = Snapshot(
@@ -67,22 +68,24 @@ def verify(snapshot: Path, spec: Snapshot) -> tuple[str | None, str | None]:
                 return None, f"Missing {name}"
             if path.stat().st_size != size:
                 return None, f"Unexpected size for {name} (expected {size} bytes)"
-        digest = hashlib.sha256()
-        with (snapshot / "model.safetensors").open("rb") as weights:
-            for block in iter(lambda: weights.read(1 << 20), b""):
-                digest.update(block)
+        hashes = {"model.safetensors": spec.weights_sha256, **spec.additional_sha256}
+        primary = None
+        for name, expected in hashes.items():
+            digest = hashlib.sha256()
+            with (snapshot / name).open("rb") as data:
+                for block in iter(lambda: data.read(1 << 20), b""):
+                    digest.update(block)
+            actual = digest.hexdigest()
+            if name == "model.safetensors":
+                primary = actual
+            if actual != expected:
+                return primary, f"SHA-256 mismatch for {name} (expected {expected})"
     except OSError as error:
         return None, str(error)
-    actual = digest.hexdigest()
-    if actual != spec.weights_sha256:
-        return (
-            actual,
-            f"SHA-256 mismatch for model.safetensors (expected {spec.weights_sha256})",
-        )
-    return actual, None
+    return primary, None
 
 
-def install_cohere(models: Path, spec: Snapshot) -> None:
+def install_snapshot(models: Path, spec: Snapshot) -> None:
     from huggingface_hub import snapshot_download
 
     destination = models / spec.directory

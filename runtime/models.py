@@ -6,7 +6,7 @@ import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from cohere_model import FULL, NANO, install_cohere
+from cohere_model import FULL, NANO, install_snapshot
 from huggingface_hub import hf_hub_download, snapshot_download
 
 GGML_MODELS = (
@@ -100,8 +100,8 @@ def main() -> None:
         if not path.is_file() or path.stat().st_size == 0:
             raise RuntimeError(f"PLaMo asset is missing or empty: {filename}")
     if args.with_cohere:
-        install_cohere(models, FULL)
-        install_cohere(models, NANO)
+        install_snapshot(models, FULL)
+        install_snapshot(models, NANO)
 
 
 if __name__ == "__main__":

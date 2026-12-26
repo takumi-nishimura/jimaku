@@ -1,6 +1,11 @@
 import Foundation
 import JimakuCore
 
+struct ReferenceVoice {
+    let audio: URL
+    let transcript: URL
+}
+
 struct SpeechRequest: Equatable {
     let block: Int
     let language: CaptionLanguage
@@ -38,6 +43,7 @@ struct SpeechResponse {
         let pcm: String?
         let samples: Int?
         let stop: String?
+        let reason: String?
         let model: Model?
         let version: String?
         let `protocol`: Int?
@@ -79,7 +85,7 @@ struct SpeechResponse {
     }
 }
 
-/// One warmed speech.cpp process per requested translation language. PCM
+/// One warmed process per requested translation language. PCM
 /// travels through a private pipe and never appears in caption stdout.
 @MainActor
 final class SpeechSynthesizer {
@@ -88,29 +94,45 @@ final class SpeechSynthesizer {
     private let input: FileHandle
     private var replies: Replies.Iterator
     private let language: CaptionLanguage
+    private let reference: ReferenceVoice?
     private var active: String?
     private(set) var stopped = false
     var pid: pid_t { process.processIdentifier }
     var rate: Int { language == .english ? 24_000 : 48_000 }
 
-    init(state: URL, language: CaptionLanguage, errorOutput: FileHandle) throws {
+    init(state: URL, language: CaptionLanguage, reference: ReferenceVoice?, errorOutput: FileHandle) throws {
         self.language = language
-        let name = language == .english ? "qwen3-tts-0.6b" : "irodori-tts-v5-pdd4"
-        let root = state.appendingPathComponent("speech/0.20.1")
-        let binary = root.appendingPathComponent("speech")
-        let weights = root.appendingPathComponent(name + ".gguf")
-        guard FileManager.default.isExecutableFile(atPath: binary.path),
-              FileManager.default.isReadableFile(atPath: weights.path) else {
-            throw JimakuError("読み上げ用モデルが見つからない．./jimaku setup-speech \(name) を実行する．")
+        self.reference = reference
+        let child = Process()
+        let files = FileManager.default
+        if reference != nil {
+            let isolated = state.appendingPathComponent("voice-python/bin/python")
+            let python = files.isExecutableFile(atPath: isolated.path) ? isolated : state.appendingPathComponent("python/bin/python")
+            let model = state.appendingPathComponent("models/qwen3-tts-base")
+            guard language == .english, files.isExecutableFile(atPath: python.path),
+                  files.isReadableFile(atPath: model.appendingPathComponent("model.safetensors").path),
+                  let script = Bundle.main.url(forResource: "reference_voice", withExtension: "py") else {
+                throw JimakuError("参照音声を使うには ./jimaku setup-voice を実行する．")
+            }
+            child.executableURL = python
+            child.arguments = ["-B", script.path, model.path]
+            child.standardError = FileHandle.nullDevice
+        } else {
+            let name = language == .english ? "qwen3-tts-0.6b" : "irodori-tts-v5-pdd4"
+            let root = state.appendingPathComponent("speech/0.20.1")
+            let binary = root.appendingPathComponent("speech")
+            let weights = root.appendingPathComponent(name + ".gguf")
+            guard files.isExecutableFile(atPath: binary.path), files.isReadableFile(atPath: weights.path) else {
+                throw JimakuError("読み上げ用モデルが見つからない．./jimaku setup-speech \(name) を実行する．")
+            }
+            child.executableURL = binary
+            child.arguments = ["worker", weights.path, "--device", "auto"]
+            child.standardError = errorOutput
         }
         let requests = Pipe()
         let responses = Pipe()
-        let child = Process()
-        child.executableURL = binary
-        child.arguments = ["worker", weights.path, "--device", "auto"]
         child.standardInput = requests
         child.standardOutput = responses
-        child.standardError = errorOutput
         try child.run()
         process = child
         input = requests.fileHandleForWriting
@@ -159,10 +181,17 @@ final class SpeechSynthesizer {
     }
 
     func ready() async throws {
+        if let reference {
+            try send(["type": "configure", "audio": reference.audio.path, "transcript": reference.transcript.path])
+        }
         let hello = try await read()
-        guard hello.type == "ready", hello.protocol == 4, hello.version == "0.20.1",
+        if reference != nil && hello.reason == "invalid_reference" {
+            throw JimakuError("参照音声は1～30秒のモノラルPCM16 WAV，書き起こしはUTF-8のテキストファイルを指定する．")
+        }
+        guard hello.type == "ready", hello.protocol == (reference == nil ? 4 : 1),
+              hello.version == (reference == nil ? "0.20.1" : "jimaku-mlx-1"),
               hello.model?.task == "synthesis", hello.model?.sample_rate == rate else {
-            throw JimakuError("speech.cpp の音声合成ワーカーを初期化できなかった．")
+            throw JimakuError("音声合成ワーカーを初期化できなかった．jimaku doctor でモデルを確認する．")
         }
     }
 
@@ -180,9 +209,12 @@ final class SpeechSynthesizer {
         defer { active = nil }
         var message: [String: Any] = [
             "type": "synthesize", "id": id, "text": request.text, "language": language.rawValue,
-            "voice": language == .english ? "ryan" : "none", "seed": 42,
         ]
-        if language == .english { message["max_seconds"] = 60 }
+        if reference == nil {
+            message["voice"] = language == .english ? "ryan" : "none"
+            message["seed"] = 42
+            if language == .english { message["max_seconds"] = 60 }
+        }
         try send(message)
         while !stopped {
             switch try response.accept(await read()) {

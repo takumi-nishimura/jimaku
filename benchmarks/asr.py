@@ -212,6 +212,8 @@ def main() -> None:
     parser.add_argument("--speech-keywords", type=Path)
     parser.add_argument("--low-power", action="store_true")
     parser.add_argument("--speak", action="store_true")
+    parser.add_argument("--voice-reference", type=Path)
+    parser.add_argument("--voice-transcript", type=Path)
     parser.add_argument("--auto-language", action="store_true")
     parser.add_argument("--target", choices=["off", "auto", "en", "ja"], default="off")
     parser.add_argument("--clips", nargs="+")
@@ -226,6 +228,18 @@ def main() -> None:
             parser.error("unknown clip")
     if not clips or args.repeat < 1 or args.timeout <= 0:
         parser.error("empty selection or invalid repeat/timeout")
+    if args.voice_reference or args.voice_transcript:
+        if not (
+            args.voice_reference
+            and args.voice_transcript
+            and args.speak
+            and not args.auto_language
+            and args.target == "en"
+            and all(c["language"] == "ja" for c in clips)
+        ):
+            parser.error(
+                "reference synthesis requires both files, --speak, --target en and Japanese clips"
+            )
     if args.trace_dir:
         args.trace_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
     rows = []
@@ -264,6 +278,13 @@ def main() -> None:
                 command += ["--low-power"]
             if args.speak:
                 command += ["--speak"]
+                if args.voice_reference:
+                    command += [
+                        "--voice-reference",
+                        str(args.voice_reference),
+                        "--voice-transcript",
+                        str(args.voice_transcript),
+                    ]
                 if args.trace_dir:
                     command += [
                         "--speech-wav",
@@ -286,6 +307,7 @@ def main() -> None:
                 dictionary=args.speech_keywords is not None,
                 lowPower=args.low_power,
                 speak=args.speak,
+                referenceVoice=args.voice_reference is not None,
                 autoLanguage=args.auto_language,
                 draft=args.draft_model,
                 target=args.target,

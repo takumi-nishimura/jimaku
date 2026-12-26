@@ -41,10 +41,11 @@ final class SpeechQueue {
     }
 
     func prepare(state: URL, languages: Set<CaptionLanguage>, device: String?, wav: URL?,
-                 benchmark: Bool, errorOutput: FileHandle) async throws {
+                 benchmark: Bool, reference: ReferenceVoice?, errorOutput: FileHandle) async throws {
         guard !languages.isEmpty else { throw JimakuError("読み上げる翻訳先がない．") }
         for language in languages {
-            workers[language] = try SpeechSynthesizer(state: state, language: language, errorOutput: errorOutput)
+            workers[language] = try SpeechSynthesizer(state: state, language: language, reference: reference,
+                                                      errorOutput: errorOutput)
         }
         for worker in workers.values { try await worker.ready() }
         if let wav {

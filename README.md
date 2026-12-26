@@ -110,6 +110,22 @@ jimaku --translate-final-only       # Translate only finalized captions to reduc
 - 出力先の指定を省くと起動時の既定出力を使う．`--speech-output` は一覧の `uid` を指定する．仮想デバイスを使う場合，Web会議側のマイクにも同じデバイスを指定する．jimakuはドライバーの導入やシステムの既定出力の変更を行わない．実際の会議に参加する前に，会議アプリのマイクテストで確認する．
 - システム音声の取得対象から自分の再生プロセスを除く．マイクがスピーカーの音を拾う場合はヘッドホンを使う．`--speech-wav` はファイル入力専用で，新規ディレクトリにブロック別のモノラルPCM16を書き，デバイスへは出力しない．読み上げは再認識と機械可読モードには使えない．
 
+#### 日本語の声を参照して英語を合成する（実験用）
+
+自分の声または合成への許可を得た声だけを使う．日本語音声とその正確な書き起こしを用意する．通常のセットアップとビルドを済ませてから，参照音声用の[Qwen3-TTS Base](https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-0.6B-Base-bf16/tree/1eccf1cb2519b5a4e8a95b5f0544f3303568164f)（約2.5 GB）を追加する．
+
+```sh
+./jimaku setup-voice
+./jimaku doctor
+./jimaku --from ja --to en --file example.wav --headless --speak \
+  --voice-reference my-reference.wav --voice-transcript my-reference.txt \
+  --speech-wav ./reference-output
+```
+
+- `reference_voice_ready` でモデルとランタイムの準備状況を確認できる．MLX Audio 0.6.10があれば再利用し，なければ専用のPython環境を作る．この経路ではCustomVoiceの取得は不要．
+- 参照は1～30秒のモノラルPCM16 WAV（8～48 kHz，4 MiB以内）とUTF-8テキスト（4096バイト以内）で，両方とも通常のファイルを指定する．シンボリックリンクは受け付けない．`--speak --from ja --to en` だけで利用できる．
+- 入力開始前にローカルでモデルと参照音声を準備する．参照ファイルやそのパスをセッションに転記せず，録音を自動選択しない．シェルの履歴・プロセス一覧には引数のパスが残り得る．合成結果にも声の特徴が含まれるため，保存先や出力先を確認する．
+
 ### 文字起こしと録音の保存
 
 ```sh
