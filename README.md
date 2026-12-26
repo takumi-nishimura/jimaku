@@ -154,6 +154,19 @@ jimaku --translate-final-only       # Translate only finalized captions to reduc
 - 繰り返し観測した遅れと振幅比から，発話の重なる区間で漏れた成分を引く．終了時の `bleed` は無音化した `localMuted` と `peerMuted`，両方を抑えた `ambiguous`，漏れを引いた `localCorrected` と `peerCorrected` をフレーム数で返す．推定はセッションごとに破棄する．
 - 近接したマイク向けの実験機能で，話者本人は確認しない．遠いマイク，強い反響，途中で変わる入力ゲイン，同じ声が同程度に入る場合は，重複訳や発話の欠落が起こり得る．まず字幕だけで確認し，読み上げる場合は各自のイヤホンなど別の出力先を使う．
 
+#### 1本の録音から2人の発話を推定する（評価用）
+
+```sh
+./jimaku setup-separation
+./jimaku separate mix.wav --local-reference me.wav --peer-reference other.wav --output split
+./jimaku duplex --local-file split/local.wav --peer-file split/peer.wav --json
+```
+
+- 参照には利用許可のある，一人だけが話す別録り音声を各1本用意する．すべてモノラル16 kHzのPCM16 WAV．混合音声は60秒以内，参照は各30秒以内で少なくとも1.5秒の発声を含める．本人の認証には使えない．
+- [FastDialogueSidon](https://huggingface.co/higurashi-ai/FastDialogueSidon) で2本の周波数ごとの強さを推定し，その比率で元の音声を分ける．各区間の [ECAPA-TDNN](https://huggingface.co/aufklarer/SpeechBrain-ECAPA-VoxCeleb-20M-MLX) の特徴を参照と照合する．モデルの出力順は話者に固定しない．どちらも任意の追加モデルで，準備状態は `doctor` の `separation_ready` で確認できる．
+- 発声が0.5秒未満，照合のコサイン類似度が0.5未満，2人の候補の差が0.15未満などの場合は割り当てない．長い発話では冒頭と末尾でも照合し，不一致なら無音位置で再判定する．条件は合成音声を使った暫定値で，短い相づちの欠落や，割り込んだ第三者の音声の混入が起こる．
+- `--output` は新規ディレクトリだけを受け付ける．`--pcm` に置き換えると同期したステレオPCM16LEを標準出力に送る．標準エラーの `regions` は候補ごとの区間で，判定できなかった候補の `side` は `null`．参照の特徴量は保存しない．推定結果を使って本人の声で自動発話させない．
+
 ### 訳文を読み上げる
 
 入力と翻訳は従来のモデルを使える．読み上げは明示的に `--speak` を付けたときだけ有効になる．まずファイルで出力と内容を確かめる．
@@ -349,6 +362,22 @@ uv run --no-project python benchmarks/focus.py "$scratch/dialogue" --right-conte
 macOSのKyokoとReedの日本語音声を使い，参照用の別文，単独音声，重複を含む混合音声を作る．Reedのローカライズ名が異なる場合は `say -v '?'` で確認して `--voice-b` で指定する．
 
 [Haasの話者指定](https://github.com/nyosegawa/speech.cpp/blob/v0.20.1/docs/models/haas.md)について，対象者が話すときのCERと，対象者がいないときに他者の音声から文字が出た件数を分けて調べる．`--show-text` を明示した場合だけ認識文を出力する．対象者が不在でも他者の返答が文字になることがあるため，話者指定は評価用に限り，発言者の本人確認や参照音声での自動読み上げには使っていない．
+
+照合と音声抽出の評価には分離モデルを準備し，日英の混合音声と単独音声，未登録話者を比較する．
+
+```sh
+scratch=$(mktemp -d)
+uv run --no-project python benchmarks/fixtures.py --bilingual "$scratch/pair"
+./jimaku setup-separation
+state="${JIMAKU_STATE:-$HOME/Library/Application Support/jimaku}"
+python="$state/voice-python/bin/python"
+[ -x "$python" ] || python="$state/python/bin/python"
+uv run --no-project --python "$python" python benchmarks/isolation.py "$scratch/pair"
+uv run --no-project --python "$python" python benchmarks/isolation.py "$scratch/pair" --intruders varied
+uv run --no-project --python "$python" python benchmarks/isolation.py "$scratch/pair" --intruders short
+```
+
+`nonSilentCues` は該当区間に音が残った件数で，認識の正しさを示す値ではない．割り込み試験では，不在の登録者側に音が入ったか，元の発話をほぼすべて失ったか，未登録者だけが話した区間の音がどの程度残ったかを分けて出す．`residualRatio` は出力2本と入力の波形のL2ノルム比で，未登録者単独の発声がない場合は `null`．発話が重なっている部分はこの比率に含めない．
 
 ### ビルドとテスト
 

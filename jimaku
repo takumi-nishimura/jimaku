@@ -62,6 +62,8 @@ jimaku reprocess DIRECTORY [--engine whispercpp|cohere|speechcpp] [--from auto|e
 jimaku setup-speakers  Prepare optional local speaker diarization
 jimaku setup-speech MODEL...  Prepare the optional speech.cpp runtime and selected models
 jimaku setup-voice            Prepare Qwen3-TTS Base for Japanese reference audio
+jimaku setup-separation       Prepare offline two-speaker isolation and matching
+jimaku separate --help        Estimate two tracks from a mono WAV and reference clips
 jimaku turns A.wav B.wav [--device auto|cpu|gpu]  Predict turns on synchronized tracks
 jimaku turns --stdin          Read 16 kHz PCM16LE stereo, A then B
 
@@ -293,7 +295,7 @@ prepare_runtime() (
     "$state_dir/python/bin/python" "$script_dir/runtime/models.py" "$state_dir/models" "$plamo_required_files" "$@"
 )
 
-prepare_voice() (
+prepare_audio_model() (
     voice_model="$script_dir/runtime/voice_model.py"
     python="$JIMAKU_STATE/voice-python/bin/python"
     if ! python3 -B "$voice_model" "$JIMAKU_STATE" runtime; then
@@ -305,7 +307,7 @@ prepare_voice() (
         python="$JIMAKU_STATE/python/bin/python"
     fi
     export HF_HOME="${HF_HOME:-$cache_dir/huggingface}" HF_HUB_DISABLE_XET="${HF_HUB_DISABLE_XET:-1}"
-    "$python" -B "$voice_model" "$JIMAKU_STATE" setup
+    "$python" -B "$script_dir/runtime/$1" "$JIMAKU_STATE" setup
 )
 
 prepare_speakers() (
@@ -465,13 +467,16 @@ case "${1:-}" in
         shift
         exec python3 -B "$speech_runtime" --cache "$cache_dir/speech" setup "$JIMAKU_STATE" "$@"
         ;;
-    setup-voice)
-        require_source_repo setup-voice
+    setup-voice|setup-separation)
+        require_source_repo "$1"
         if [ "$#" -ne 1 ]; then
-            printf '%s\n' 'Usage: ./jimaku setup-voice' >&2
+            printf 'Usage: ./jimaku %s\n' "$1" >&2
             exit 2
         fi
-        prepare_voice
+        case "$1" in
+            setup-voice) prepare_audio_model voice_model.py ;;
+            setup-separation) prepare_audio_model separation_model.py ;;
+        esac
         ;;
     setup-speakers)
         require_source_repo setup-speakers
@@ -490,6 +495,14 @@ case "${1:-}" in
         shift
         exec python3 -B "$(dirname "$cohere_metadata")/turn_taking.py" "$@"
         ;;
+    separate)
+        shift
+        python="$JIMAKU_STATE/voice-python/bin/python"
+        if [ ! -x "$python" ]; then python="$JIMAKU_STATE/python/bin/python"; fi
+        if [ ! -x "$python" ]; then python=python3; fi
+        export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+        exec "$python" -B "$(dirname "$cohere_metadata")/separate.py" "$@"
+        ;;
     watch)
         shift
         exec python3 "$app/Contents/Resources/session_watch.py" "$@"
@@ -507,8 +520,13 @@ case "${1:-}" in
         if [ -r "$voice_model" ]; then
             voice_status=$(python3 -B "$voice_model" "$JIMAKU_STATE" status)
         fi
+        separation_status='{}'
+        separation_model="$(dirname "$cohere_metadata")/separation_model.py"
+        if [ -r "$separation_model" ]; then
+            separation_status=$(python3 -B "$separation_model" "$JIMAKU_STATE" status)
+        fi
         python3 - "$JIMAKU_STATE" "$app_bin" "$(missing_plamo_files "$JIMAKU_STATE")" \
-            "$(cohere_status "$JIMAKU_STATE")" "$cohere_worker" "$speech_status" "$voice_status" <<'PY'
+            "$(cohere_status "$JIMAKU_STATE")" "$cohere_worker" "$speech_status" "$voice_status" "$separation_status" <<'PY'
 import json
 import os
 import sys
@@ -534,6 +552,7 @@ cohere_model_ready = bool(cohere) and cohere["model_error"] is None
 cohere_ready = cohere_model_ready and cohere["runtime_ready"] and cohere_worker.is_file()
 cohere_nano_model_ready = bool(cohere_nano) and cohere_nano["model_error"] is None
 voice = json.loads(sys.argv[7])
+separation = json.loads(sys.argv[8])
 report = {
     "ready": app_bin.is_file() and os.access(app_bin, os.X_OK) and whispercpp_ready,
     "default_engine": "whispercpp",
@@ -547,6 +566,9 @@ report = {
     "reference_voice": voice,
     "reference_voice_ready": bool(voice) and voice["runtime_ready"] and voice["model_error"] is None
         and (app_bin.parent.parent / "Resources" / "reference_voice.py").is_file(),
+    "separation": separation,
+    "separation_ready": bool(separation) and all(v["runtime_ready"] and v["model_error"] is None
+        for v in separation.values()) and (app_bin.parent.parent / "Resources" / "separate.py").is_file(),
     "silero_vad_ready": vad_ready,
     "translation_ready": plamo_ready and python_ready,
     "speakers_ready": os.access(state / "speaker-python/bin/python", os.X_OK)

@@ -131,7 +131,7 @@ def meeting(directory: Path) -> None:
     )
 
 
-def dialogue(directory: Path, other_voice: str) -> None:
+def dialogue(directory: Path, other_voice: str, *, bilingual: bool = False) -> None:
     """Synchronized mono tracks, enrollment audio and a mixture with overlap."""
     directory.mkdir(parents=True, exist_ok=False)
     voices = {"a": "Kyoko", "b": other_voice}
@@ -143,6 +143,15 @@ def dialogue(directory: Path, other_voice: str) -> None:
         ("a", 1.60, "青い箱を右の棚に移してください"),
         ("b", 0.28, "わかりました"),
     ]
+    if bilingual:
+        lines = [
+            ("a", 0.5, "午前中に実験結果を確認しましょう"),
+            ("b", 0.6, "Could you also check the measurements from last week"),
+            ("a", 0.6, "資料は机の上に置いておきました"),
+            ("b", -1.4, "Please send me a copy of the notes"),
+            ("a", 0.6, "はい"),
+            ("b", 0.6, "Thank you"),
+        ]
 
     def write(name, samples):
         with wave.open(str(directory / f"{name}.wav"), "wb") as wav:
@@ -152,9 +161,22 @@ def dialogue(directory: Path, other_voice: str) -> None:
     tracks = {speaker: array.array("h") for speaker in voices}
     cues = []
     for speaker, voice in voices.items():
+        english = bilingual and speaker == "b"
         write(
             f"ref-{speaker}",
-            render(voice, "これは研究用に用意した日本語の読み上げ音声です"),
+            render(
+                voice,
+                "This is an independent voice sample for a conversation test"
+                if english
+                else "これは研究用に用意した日本語の読み上げ音声です",
+            ),
+        )
+    if bilingual:
+        write(
+            "unknown",
+            render(
+                "Daniel", "The meeting will take place at the station this afternoon"
+            ),
         )
     position = 0
     for speaker, gap, text in lines:
@@ -184,10 +206,15 @@ def dialogue(directory: Path, other_voice: str) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    parser.add_argument("--dialogue", action="store_true")
-    parser.add_argument("--voice-b", default="Reed (日本語（日本）)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dialogue", action="store_true")
+    mode.add_argument("--bilingual", action="store_true")
+    parser.add_argument("--voice-b")
     args = parser.parse_args()
-    if args.dialogue:
-        dialogue(args.directory, args.voice_b)
+    if args.dialogue or args.bilingual:
+        voice = args.voice_b or (
+            "Samantha" if args.bilingual else "Reed (日本語（日本）)"
+        )
+        dialogue(args.directory, voice, bilingual=args.bilingual)
     else:
         generate(args.directory)

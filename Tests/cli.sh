@@ -73,6 +73,8 @@ expect "$(printf 'launched\n<--list-input-devices>')" --list-input-devices
 "$cli" --help | grep -Fq -- '[--cohere-transcript-mode verbatim|clean]'
 "$cli" --help | grep -Fq -- '--with-cohere'
 "$cli" --help | grep -Fq -- '--with-speakers'
+"$cli" --help | grep -Fq -- 'setup-separation'
+"$cli" separate --help | grep -Fq -- '--peer-reference'
 "$cli" --help | grep -Fq -- 'jimaku install [--with-cohere] [--with-speakers]'
 "$cli" --help | grep -Fq -- '[--whole-file]'
 "$cli" --help | grep -Fq -- '[--machine-readable]'
@@ -137,6 +139,8 @@ if report["cohere_ready"] or report["models"]["cohere"]:
     raise SystemExit(f"Expected the missing Cohere snapshot to be reported, got {report}")
 if report["cohere_nano_ready"] or report["models"]["cohere_nano"]:
     raise SystemExit(f"Expected the missing Nano snapshot to be reported, got {report}")
+if report["separation_ready"] or set(report["separation"]) != {"ecapa-voxceleb", "fast-dialogue-sidon"}:
+    raise SystemExit("Separation must remain optional and report both missing models")
 if report["cohere_nano"]["revision"] != "a672c2ff33b580749bd81473b4526a1a0b021e9f":
     raise SystemExit(f"Expected the pinned Nano revision, got {report}")
 ' "$@"
