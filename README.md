@@ -94,6 +94,24 @@ jimaku --translate-final-only       # Translate only finalized captions to reduc
 - `--timing` で認識・翻訳の所要時間（ms）を標準エラーに出力する．Cohere の認識時間には使用モデルも表示する．
 - 暫定翻訳は電力消費を抑えるため，前回開始から 0.8 秒未満の更新を間引き，12 文字以上の変化または句読点区切りがある場合だけ再実行する．新しい暫定本文へ切り替えるときは実行中の古い翻訳をキャンセルする．`--translate-final-only` を指定すると確定字幕だけを翻訳する．
 
+### 2系統の音声を同期する
+
+`duplex` は自分の入力を左，相手の入力を右に配置する．`--pcm` は16 kHzのステレオPCM16LEを標準出力に流す．そのまま `turns --stdin` に渡せる．ファイルには自動保存しない．
+
+```sh
+./jimaku --list-input-devices
+./jimaku duplex --mic --system --pcm --seconds 30 | ./jimaku turns --stdin
+./jimaku duplex --local-input "$MY_MIC" --peer-input "$OTHER_MIC" --pcm | ./jimaku turns --stdin
+./jimaku duplex --local-input "$USB" --peer-input "$USB" --peer-channel 2 --pcm | ./jimaku turns --stdin
+./jimaku duplex --local-file a.wav --peer-file b.wav --pcm | ./jimaku turns --stdin
+```
+
+- `--mic` は開始時の既定入力，`--local-input` と `--peer-input` は一覧にあるUIDを使う．チャンネル番号は1から始まり，省略時は1．同じ入力機器なら異なるチャンネルを指定する．システムの既定機器は変更しない．
+- `--system` はほかのアプリや通知も含む再生音声を取得する．オンライン会議ではヘッドホンを使い，対面では各話者に独立したマイクを近づける．2本の入力に同じ声が入る場合，この処理だけでは分離できない．
+- ライブ入力は両機器の取得時刻を基準にする．先に取得した音から開始し，足りない区間には無音を挿入する．機器間の物理的な音の到達時間や内部遅延は補正しない．時刻の逆行，5秒を超えるずれ，入力停止やバッファ超過はエラーになる．
+- ファイルはそれぞれの先頭を時刻0としてモノラルに変換し，短い側の末尾を無音で埋める．録音時刻が異なるファイルはあらかじめ先頭を揃える．
+- 終了時に標準エラーへ出力するJSONで，総フレーム数 `frames` と，左右別の先頭補完 `leadFrames`，欠落補完 `gapFrames`，重複除去 `trimmedFrames`，1サンプルの補正 `repeatedFrames`，末尾補完 `tailFrames`，最大振幅 `peak` を確認できる．
+
 ### 訳文を読み上げる
 
 入力と翻訳は従来のモデルを使える．読み上げは明示的に `--speak` を付けたときだけ有効になる．まずファイルで出力と内容を確かめる．

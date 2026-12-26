@@ -15,20 +15,29 @@ struct JimakuError: LocalizedError {
 struct AudioPacket: Sendable {
     let samples: [Float]
     var missingSeconds: Double? = nil
+    var startSeconds: Double? = nil
 }
 
-private final class CaptureClock {
+final class CaptureClock {
     private var expected: Double?
+    private var inputFrames: Int64 = 0
+    private var outputFrames: Int64 = 0
 
-    func missingSeconds(hostTime: UInt64?, frames: Int, rate: Double) -> Double? {
+    func packet(_ samples: [Float], hostTime: UInt64?, frames: Int, rate: Double) -> AudioPacket {
+        // Converters can retain part of a buffer for the next call. Advance both
+        // counters even when no samples were returned by this call.
+        let pending = Double(inputFrames) / rate - Double(outputFrames) / 16_000
+        inputFrames += Int64(frames)
+        outputFrames += Int64(samples.count)
         guard let hostTime else {
             expected = nil
-            return nil
+            return AudioPacket(samples: samples)
         }
         let now = Double(AudioConvertHostTimeToNanos(hostTime)) / 1_000_000_000
         let gap = expected.map { now - $0 }
         expected = now + Double(frames) / rate
-        return gap.flatMap { $0 >= 0.25 ? $0 : nil }
+        return AudioPacket(samples: samples, missingSeconds: gap.flatMap { $0 >= 0.25 ? $0 : nil },
+                           startSeconds: now - pending)
     }
 }
 
@@ -103,11 +112,11 @@ final class SystemAudio: AudioInput {
                 )
                 let converted = try resampler.convert(pcm)
                 let stamp = inputTime.pointee
-                let gap = clock.missingSeconds(
-                    hostTime: stamp.mFlags.contains(.hostTimeValid) ? stamp.mHostTime : nil,
+                let packet = clock.packet(
+                    converted, hostTime: stamp.mFlags.contains(.hostTimeValid) ? stamp.mHostTime : nil,
                     frames: pcm.count, rate: rate
                 )
-                if !converted.isEmpty, case .dropped = continuation.yield(AudioPacket(samples: converted, missingSeconds: gap)) {
+                if !converted.isEmpty, case .dropped = continuation.yield(packet) {
                     continuation.finish(throwing: JimakuError("再生音声の入力バッファが上限に達した．"))
                 }
             } catch {
@@ -144,7 +153,7 @@ final class SystemAudio: AudioInput {
     }
 }
 
-private final class MonoResampler {
+final class MonoResampler {
     private let source: AVAudioFormat
     private let target: AVAudioFormat
     private let converter: AVAudioConverter?
@@ -166,7 +175,7 @@ private final class MonoResampler {
         }
     }
 
-    func convert(_ samples: UnsafeBufferPointer<Float>) throws -> [Float] {
+    func convert(_ samples: UnsafeBufferPointer<Float>, final: Bool = false) throws -> [Float] {
         guard let converter, let address = samples.baseAddress else { return Array(samples) }
         let frameCount = AVAudioFrameCount(samples.count)
         let capacity = AVAudioFrameCount(ceil(Double(frameCount) * target.sampleRate / source.sampleRate)) + 64
@@ -181,7 +190,7 @@ private final class MonoResampler {
         var error: NSError?
         let status = converter.convert(to: output, error: &error) { _, disposition in
             if suppliedInput {
-                disposition.pointee = .noDataNow
+                disposition.pointee = final ? .endOfStream : .noDataNow
                 return nil
             }
             suppliedInput = true
@@ -203,7 +212,7 @@ final class FileAudio: AudioInput {
     private let sink: AsyncThrowingStream<AudioPacket, Error>.Continuation
     private var playback: Task<Void, Never>?
 
-    init(url: URL, realtime: Bool = true) throws {
+    init(url: URL, realtime: Bool = true, alignEnd: Bool = false) throws {
         let file = try AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false)
         let format = file.processingFormat
         guard format.channelCount >= 1, format.sampleRate > 0 else {
@@ -222,6 +231,7 @@ final class FileAudio: AudioInput {
             }
             do {
                 let clock = ContinuousClock()
+                var position = 0
                 while !Task.isCancelled, file.framePosition < file.length {
                     try file.read(into: buffer)
                     let count = Int(buffer.frameLength)
@@ -235,9 +245,17 @@ final class FileAudio: AudioInput {
                     if realtime {
                         try await clock.sleep(until: start.advanced(by: .seconds(Double(file.framePosition) / format.sampleRate)))
                     }
-                    let pcm = try mono.withUnsafeBufferPointer { try resampler.convert($0) }
+                    let final = alignEnd && file.framePosition == file.length
+                    var pcm = try mono.withUnsafeBufferPointer { try resampler.convert($0, final: final) }
+                    if final {
+                        let remaining = Int((Double(file.length) * 16_000 / format.sampleRate).rounded()) - position
+                        if pcm.count > remaining { pcm.removeLast(pcm.count - max(remaining, 0)) }
+                    }
+                    guard !pcm.isEmpty else { continue }
+                    let packet = AudioPacket(samples: pcm, startSeconds: Double(position) / 16_000)
+                    position += pcm.count
                     while !Task.isCancelled {
-                        switch continuation.yield(AudioPacket(samples: pcm)) {
+                        switch continuation.yield(packet) {
                         case .enqueued: break
                         case .terminated: return
                         case .dropped:
@@ -342,11 +360,11 @@ final class MicrophoneAudio: AudioInput {
                     }
                     converted = try mono.withUnsafeBufferPointer { try resampler.convert($0) }
                 }
-                let gap = clock.missingSeconds(
-                    hostTime: time.isHostTimeValid ? time.hostTime : nil,
+                let packet = clock.packet(
+                    converted, hostTime: time.isHostTimeValid ? time.hostTime : nil,
                     frames: frameCount, rate: rate
                 )
-                if !converted.isEmpty, case .dropped = continuation.yield(AudioPacket(samples: converted, missingSeconds: gap)) {
+                if !converted.isEmpty, case .dropped = continuation.yield(packet) {
                     continuation.finish(throwing: JimakuError("マイク音声の入力バッファが上限に達した．"))
                 }
             } catch {

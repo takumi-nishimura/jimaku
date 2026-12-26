@@ -10,6 +10,7 @@ struct SpeechDevice: Encodable {
     let name: String
     let isDefault: Bool
     let running: Bool
+    var channels: Int?
 
     private static func address(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
         AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
@@ -34,6 +35,14 @@ struct SpeechDevice: Encodable {
     }
 
     static func outputs() throws -> [Self] {
+        try devices(input: false)
+    }
+
+    static func inputs() throws -> [Self] {
+        try devices(input: true)
+    }
+
+    private static func devices(input: Bool) throws -> [Self] {
         let system = AudioObjectID(kAudioObjectSystemObject)
         var devices = address(kAudioHardwarePropertyDevices)
         var size: UInt32 = 0
@@ -45,16 +54,35 @@ struct SpeechDevice: Encodable {
         guard AudioObjectGetPropertyData(system, &devices, 0, nil, &size, &ids) == noErr else {
             throw JimakuError("音声デバイスの一覧が変わった．もう一度確認する．")
         }
-        let current = value(system, kAudioHardwarePropertyDefaultOutputDevice)
+        let current = value(system, input ? kAudioHardwarePropertyDefaultInputDevice : kAudioHardwarePropertyDefaultOutputDevice)
         return ids.compactMap { id in
             var streams = address(kAudioDevicePropertyStreams)
-            streams.mScope = kAudioDevicePropertyScopeOutput
+            streams.mScope = input ? kAudioDevicePropertyScopeInput : kAudioDevicePropertyScopeOutput
             var length: UInt32 = 0
             guard AudioObjectGetPropertyDataSize(id, &streams, 0, nil, &length) == noErr, length > 0,
                   let uid = label(id, kAudioDevicePropertyDeviceUID), let name = label(id, kAudioObjectPropertyName)
             else { return nil }
+            let channels = input ? try? inputFormats(id).reduce(0) { $0 + Int($1.mChannelsPerFrame) } : nil
             return Self(id: id, uid: uid, name: name, isDefault: current == id,
-                        running: value(id, kAudioDevicePropertyDeviceIsRunningSomewhere) != 0)
+                        running: value(id, kAudioDevicePropertyDeviceIsRunningSomewhere) != 0,
+                        channels: channels)
+        }
+    }
+
+    static func inputFormats(_ id: AudioObjectID) throws -> [AudioStreamBasicDescription] {
+        var streams = address(kAudioDevicePropertyStreams)
+        streams.mScope = kAudioDevicePropertyScopeInput
+        var size: UInt32 = 0
+        let error = JimakuError("入力デバイスの音声形式を取得できなかった．")
+        guard AudioObjectGetPropertyDataSize(id, &streams, 0, nil, &size) == noErr, size > 0 else { throw error }
+        var ids = [AudioStreamID](repeating: 0, count: Int(size) / MemoryLayout<AudioStreamID>.size)
+        guard AudioObjectGetPropertyData(id, &streams, 0, nil, &size, &ids) == noErr else { throw error }
+        return try ids.map { stream in
+            var property = address(kAudioStreamPropertyVirtualFormat)
+            var format = AudioStreamBasicDescription()
+            var length = UInt32(MemoryLayout.size(ofValue: format))
+            guard AudioObjectGetPropertyData(stream, &property, 0, nil, &length, &format) == noErr else { throw error }
+            return format
         }
     }
 

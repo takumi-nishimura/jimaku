@@ -462,7 +462,8 @@ struct Jimaku {
                    [--speak [--speech-output UID | --speech-wav NEW_DIRECTORY] [--speech-interrupt]]
                    [--voice-reference WAV --voice-transcript TEXT_FILE]
                    [--machine-readable] [--save [DIRECTORY] [--record] [--speakers]]
-            jimaku --list-output-devices
+            jimaku --list-input-devices | --list-output-devices
+            jimaku duplex --help
             jimaku reprocess DIRECTORY [--engine whispercpp|cohere|speechcpp] [--from auto|en|ja]
                    [--to auto|en|ja|off] [--speakers|--no-speakers] [--json] [--timing]
                    [--machine-readable] [--whole-file] [--cohere-transcript-mode verbatim|clean]
@@ -476,11 +477,21 @@ struct Jimaku {
             return
         }
         do {
-            if arguments == ["--list-output-devices"] {
-                var result = try JSONEncoder().encode(SpeechDevice.outputs())
+            if arguments == ["--list-output-devices"] || arguments == ["--list-input-devices"] {
+                let devices = try arguments[0] == "--list-input-devices" ? SpeechDevice.inputs() : SpeechDevice.outputs()
+                var result = try JSONEncoder().encode(devices)
                 result.append(10)
                 try FileHandle.standardOutput.write(contentsOf: result)
                 return
+            }
+            if arguments.first == "duplex" {
+                if arguments == ["duplex", "--help"] || arguments == ["duplex", "-h"] {
+                    print(DuplexOptions.help)
+                    return
+                }
+                let runner = try DuplexRun(DuplexOptions(Array(arguments.dropFirst())))
+                Task { @MainActor in exit(await runner.run()) }
+                dispatchMain()
             }
             var options: LiveOptions
             if arguments.first == "reprocess" {

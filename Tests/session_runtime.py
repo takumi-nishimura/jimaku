@@ -51,6 +51,57 @@ class SessionRuntimeTests(unittest.TestCase):
             samples = array.array("h", [0] * 3200 + [4000, -4000] * 8000 + [0] * 9600)
             stream.writeframes(samples.tobytes())
 
+    def test_duplex_pcm_preserves_order_duration_and_resampler_tails(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            local, peer = Path(scratch) / "local.wav", Path(scratch) / "peer.wav"
+
+            def write(path, rate, samples):
+                with wave.open(str(path), "wb") as out:
+                    out.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+                    out.writeframes(array.array("h", samples).tobytes())
+
+            def run(*extra):
+                return subprocess.run(
+                    [
+                        APP_BINARY,
+                        "duplex",
+                        "--local-file",
+                        local,
+                        "--peer-file",
+                        peer,
+                        "--pcm",
+                        *extra,
+                    ],
+                    capture_output=True,
+                    timeout=10,
+                )
+
+            a = [-32768, 32767, 6060, 0] * 8000
+            b = [12000, -4000] * 7000
+            write(local, 16000, a)
+            write(peer, 16000, b)
+            result = run()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            stereo = array.array("h", result.stdout)
+            self.assertEqual(list(stereo[::2]), a)
+            self.assertEqual(list(stereo[1::2]), b + [0] * (len(a) - len(b)))
+            self.assertEqual(
+                json.loads(result.stderr)["peer"]["tailFrames"], len(a) - len(b)
+            )
+            for rate in (22050, 44100, 48000):
+                write(peer, rate, [9000] * (rate * 2))
+                result = run()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(len(result.stdout), 4 * len(a))
+                self.assertEqual(json.loads(result.stderr)["peer"]["tailFrames"], 0)
+                self.assertGreater(array.array("h", result.stdout)[-1], 1000)
+            self.assertEqual(len(run("--seconds", "1").stdout), 4 * 16000)
+            peer.unlink()
+            os.link(local, peer)
+            same = run()
+            self.assertNotEqual(same.returncode, 0)
+            self.assertEqual(same.stdout, b"")
+
     def test_whole_file_rejects_incompatible_options_before_starting(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
