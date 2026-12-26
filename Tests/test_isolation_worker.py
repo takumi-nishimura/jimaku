@@ -362,7 +362,7 @@ class StreamingTests(unittest.TestCase):
         self.assertEqual(disagreement, [0, 0])
         np.testing.assert_array_equal(tracks[1], signal[prefix : prefix + count])
 
-    def test_both_sustained_projections_still_allow_a_veto_without_history_retries(
+    def test_both_sustained_projections_still_allow_a_veto_without_running_retries(
         self,
     ):
         np = self.np
@@ -375,7 +375,7 @@ class StreamingTests(unittest.TestCase):
 
         def veto(current, tracks, views, tails, retry):
             self.assertEqual(len(views), 1)
-            self.assertIsNone(retry)
+            self.assertTrue(callable(retry))
             return np.stack([tracks[0], tracks[1] * 0])
 
         tracks, disputed = iso.resolve(
@@ -385,6 +385,37 @@ class StreamingTests(unittest.TestCase):
         self.assertEqual(calls, [len(signal)])
         self.assertTrue(tracks[0].any())
         self.assertFalse(tracks[1].any())
+
+    def test_overlap_retries_are_lazy_aligned_and_bounded_to_two_histories(self):
+        np = self.np
+        prefix = iso.LONG_CONTEXT - 17
+        count = iso.LONG_WINDOW + 73
+        signal = np.linspace(0.05, 0.15, prefix + count + 215, dtype=np.float32)
+        calls = []
+
+        def split(x, *, tails=None):
+            calls.append(len(x))
+            assert tails is not None
+            tails[:] = np.stack([x * 0, x])
+            return np.stack([x, x]), []
+
+        def complete(current, tracks, views, tails, retry):
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(views), 1)
+            self.assertIs(retry(), retry(short=False))
+            self.assertIs(retry(short=True), retry(short=True))
+            for alternative, endings in (retry(), retry(short=True)):
+                np.testing.assert_array_equal(alternative, tracks)
+                np.testing.assert_array_equal(
+                    endings[1], signal[prefix : prefix + count]
+                )
+            return tracks
+
+        result, disputed = iso.resolve(split, signal, prefix, count, refine=complete)
+        self.assertIsNone(disputed)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[1] - calls[2], iso.RATE // 2)
+        np.testing.assert_array_equal(result[0], signal[prefix : prefix + count])
 
     def test_malformed_refinement_does_not_emit_audio(self):
         np = self.np

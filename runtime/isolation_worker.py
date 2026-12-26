@@ -59,7 +59,7 @@ def aligned(context: bytes, data: bytes, *, ended: bool):
 
 
 def resolve(separate, signal, prefix, count, *, refine=None):
-    """Recheck long single-speaker assignments with two shorter histories."""
+    """Recheck disputed assignments and offer two lazy, aligned boundary retries."""
     import numpy as np
 
     tails = []
@@ -86,18 +86,21 @@ def resolve(separate, signal, prefix, count, *, refine=None):
         if refine is not None:
             # Change only the boundary condition. No future samples are read.
             @cache
-            def retry(short=False):
+            def alternative(short):
                 extra = []
                 history = RATE // 2 if short else RATE
                 verified = view(LONG_CONTEXT - history, QUIET * FRAME, endings=extra)
                 return verified, extra[0]
+
+            def retry(short=False):
+                return alternative(short)
 
             tracks = refine(
                 signal[prefix : prefix + count],
                 tracks,
                 views,
                 tails,
-                retry if disputed is not None else None,
+                retry if count >= LONG_WINDOW else None,
             )
         return tracks, disputed
 
