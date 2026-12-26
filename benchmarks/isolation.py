@@ -53,14 +53,19 @@ def interrupts(primary, unknown, gap):
     return mixed, slice(max(end, start), stop)
 
 
-def streaming(model, x):
+def streaming(model, x, *, checks=None):
     processor = Utterances(model.run)
     raw = pcm16(x).tobytes()
     out = bytearray()
-    for start in range(0, len(raw), 2 * PACKET):
-        event = processor.push(raw[start : start + 2 * PACKET])
+
+    def collect(event):
         out.extend(base64.b64decode(event["pcm"]))
-    out.extend(base64.b64decode(processor.push(b"", final=True)["pcm"]))
+        if checks is not None:
+            checks.extend(event["checks"])
+
+    for start in range(0, len(raw), 2 * PACKET):
+        collect(processor.push(raw[start : start + 2 * PACKET]))
+    collect(processor.push(b"", final=True))
     if len(out) != 2 * len(raw):
         raise ValueError("output timeline drift")
     return samples(out).reshape(-1, 2).T
@@ -92,7 +97,7 @@ def intrusion(run, source, cues, kind, sdk=None):
             windows = []
             for gap in gaps:
                 audio, exclusive = interrupts(primary, other, gap)
-                out = run(audio)
+                out, checks = run(audio)
                 reference = np.linalg.norm(audio[exclusive])
                 ratio = None
                 if reference > 0:
@@ -112,6 +117,7 @@ def intrusion(run, source, cues, kind, sdk=None):
                         absentAudio=absent,
                         missing=bool(missing),
                         residualRatio=ratio,
+                        **({"isolationChecks": checks} if checks is not None else {}),
                     )
                 )
                 if sdk is not None:
@@ -176,7 +182,10 @@ def main() -> None:
     model = Separator(state.resolve() / "models", refs)
 
     def run(x):
-        return streaming(model, x) if args.stream else model.run(x)[0]
+        if args.stream:
+            checks = []
+            return streaming(model, x, checks=checks), checks
+        return model.run(x)[0], None
 
     cues = json.loads((directory / "turns.json").read_text())
     source = {
@@ -193,7 +202,7 @@ def main() -> None:
         return
 
     for key, x in source.items():
-        out = run(x)
+        out, _ = run(x)
         if out.shape != (2, len(x)):
             raise ValueError("output timeline drift")
         for i, speaker in enumerate("ab"):

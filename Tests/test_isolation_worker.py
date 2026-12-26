@@ -11,6 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from benchmarks.isolation import streaming
 from runtime import isolation_worker as iso
 
 
@@ -155,6 +156,30 @@ class StreamingTests(unittest.TestCase):
         )
         self.assertEqual(final["held"], [[lead, lead + count]])
         self.assertEqual(base64.b64decode(final["pcm"]), bytes(count * 4))
+
+    def test_benchmark_collects_regular_and_final_rechecks_once(self):
+        np = self.np
+
+        class Model:
+            def run(self, x):
+                return np.stack([x, x * 0]), []
+
+        first = iso.LONG_WINDOW
+        pause = iso.QUIET * iso.FRAME
+        second = first + 57
+        audio = np.full(first + pause + second, 0.125, dtype=np.float32)
+        audio[first : first + pause] = 0
+        checks = []
+        tracks = streaming(Model(), audio, checks=checks)
+        self.assertEqual(
+            checks,
+            [
+                dict(start=0, end=first + pause, local=0, peer=0),
+                dict(start=first + pause, end=len(audio), local=0, peer=0),
+            ],
+        )
+        np.testing.assert_array_equal(tracks[0], audio)
+        self.assertFalse(tracks[1].any())
 
     def test_verified_pair_keeps_long_history_and_malformed_fallback_fails(self):
         np = self.np

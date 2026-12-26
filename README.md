@@ -413,7 +413,7 @@ uv run --no-project --python "$python" python benchmarks/isolation.py "$scratch/
 
 `nonSilentCues` は該当区間に音が残った件数で，認識の正しさを示す値ではない．割り込み試験では，不在の登録者側に音が入ったか，元の発話をほぼすべて失ったか，未登録者だけが話した区間の音がどの程度残ったかを分けて出す．`residualRatio` は出力2本と入力の波形のL2ノルム比で，未登録者単独の発声がない場合は `null`．発話が重なっている部分はこの比率に含めない．各コマンドに `--stream` を付けると，単一マイクと同じ区切り方で評価できる．
 
-認識文への影響は `--check-asr` で確認する．
+`--stream --intruders` の各試行には字幕と同じ `isolationChecks` を含める．空配列なら再判定なし，区間の `local` と `peer` がともにゼロなら音の有無について全判定が一致した．認識文への影響は `--check-asr` で確認する．
 
 ```sh
 ./jimaku setup-speech cohere-transcribe-2.0-nano haas-ja-v1.5
