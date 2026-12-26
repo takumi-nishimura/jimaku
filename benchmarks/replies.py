@@ -200,6 +200,49 @@ RECOMBINED = {
     "train": (TRAIN, (-0.24, -0.03, 0.15, 0.52)),
 }
 
+# Additional phrases recorded after the speaker checks were fixed. These
+# casts reuse voices and specifically include confusable outsiders.
+NEW_LINES = {
+    "studio": (
+        (
+            (
+                "Kyoko",
+                "日差しが強くなってきたので帽子をかぶって出かけます",
+                "午後から装置の動作を確かめます",
+                ("おや", "お願いします", "できた", "本当ですか"),
+                ("Grandpa", "Shelley", "Flo", "Eddy"),
+            ),
+            (
+                "Rocko",
+                "There is a small green chair next to my window.",
+                "Remember to close the door behind you",
+                ("Oh.", "On it.", "Looks good.", "After you."),
+                ("Sandy", "Daniel", "Rishi", "Karen"),
+            ),
+        ),
+        (-0.18, -0.07, 0.12, 0.41),
+    ),
+    "lobby": (
+        (
+            (
+                "Eddy",
+                "今日届いた荷物の中身をゆっくり確かめています",
+                "建物の入り口に地図があります",
+                ("ですよね", "ちょっと", "いえ", "わかります"),
+                ("Reed", "Sandy", "Grandma", "Kyoko"),
+            ),
+            (
+                "Moira",
+                "After a quiet morning we went to the coast for a walk.",
+                "Would you like to take a seat by the stairs",
+                ("I have.", "One more.", "Please wait.", "You can."),
+                ("Samantha", "Tessa", "Karen", "Daniel"),
+            ),
+        ),
+        (-0.23, -0.08, 0.21, 0.46),
+    ),
+}
+
 
 @cache
 def clip(side, name, text, *, wpm=None):
@@ -550,7 +593,7 @@ def compare(evaluate, model, refine, pair, gaps, sdk=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group()
-    casts = SETS | RECOMBINED
+    casts = SETS | RECOMBINED | NEW_LINES
     for name in sorted(casts.keys() - {"base"}):
         group.add_argument(f"--{name}", dest="pair", action="store_const", const=name)
     parser.set_defaults(pair="base")

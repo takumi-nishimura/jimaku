@@ -25,6 +25,7 @@ from benchmarks.isolation import (
 )
 from benchmarks.isolation_asr import HAAS, NANO, responses, scores
 from benchmarks.replies import (
+    NEW_LINES,
     RECOMBINED,
     SETS,
     check_absent,
@@ -390,7 +391,7 @@ class ReplyMeasurements(unittest.TestCase):
             for _, ref, sentence, words, _ in pair
             for text in (ref, sentence, *words)
         }
-        for pair, gaps in RECOMBINED.values():
+        for pair, gaps in (RECOMBINED | NEW_LINES).values():
             enrolled = {name for name, *_ in pair}
             self.assertEqual(len(enrolled), 2)
             self.assertEqual(len(gaps), 4)
@@ -407,11 +408,30 @@ class ReplyMeasurements(unittest.TestCase):
         for cast, enrolled, outsider in (
             (SETS["challenge"], "Eddy", "Reed"),
             (RECOMBINED["train"], "Reed", "Eddy"),
+            (NEW_LINES["lobby"], "Eddy", "Reed"),
         ):
             japanese = cast[0][0]
             name, _, _, _, others = japanese
             self.assertEqual(name, enrolled)
             self.assertIn(outsider, others)
+
+    def test_additional_dialogues_use_distinct_normalized_lines(self):
+        def lines(pair):
+            for language, (_, ref, sentence, words, _) in zip(
+                ("ja", "en"), pair, strict=True
+            ):
+                for text in (ref, sentence, *words):
+                    yield tuple(units(text, language))
+
+        previous = {
+            line for pair, _ in (SETS | RECOMBINED).values() for line in lines(pair)
+        }
+        self.assertTrue(NEW_LINES.keys().isdisjoint(SETS | RECOMBINED))
+        for pair, _ in NEW_LINES.values():
+            for line in lines(pair):
+                self.assertTrue(line)
+                self.assertNotIn(line, previous)
+                previous.add(line)
 
     def test_interference_inside_the_overlap_is_independent_of_a_silent_tail(self):
         import numpy as np
