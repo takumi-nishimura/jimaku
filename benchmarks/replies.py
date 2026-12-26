@@ -202,7 +202,7 @@ RECOMBINED = {
 
 
 @cache
-def clip(side, name, text):
+def clip(side, name, text, *, wpm=None):
     if name not in (
         "Kyoko",
         "Samantha",
@@ -215,7 +215,20 @@ def clip(side, name, text):
         "Tara",
     ):
         name += (" (日本語（日本）)", " (英語（アメリカ）)")[side]
-    return samples(render(name, text).tobytes())
+    return samples(render(name, text, wpm=wpm).tobytes())
+
+
+def synthetic_source(pair, reply_wpm):
+    """Use the same requested rate for every voice saying a reply."""
+    if reply_wpm is None:
+        return clip
+
+    def get(side, name, text):
+        if text in pair[side][3]:
+            return clip(side, name, text, wpm=reply_wpm)
+        return clip(side, name, text)
+
+    return get
 
 
 def trial(first, reply, gap, *, lead_samples=0):
@@ -235,7 +248,7 @@ def fingerprint(audio):
     return hashlib.sha256(pcm16(audio).tobytes()).hexdigest()
 
 
-def recorded_clips(path, pair, *, save=False):
+def recorded_clips(path, pair, *, save=False, reply_wpm=None):
     """Freeze one synthetic cast and its phrases. Never substitute a fresh rendering."""
     keys = []
     for i, (name, reference, sentence, words, others) in enumerate(pair):
@@ -243,14 +256,16 @@ def recorded_clips(path, pair, *, save=False):
         keys.extend(
             (i, voice, line) for voice in (name, *others) for line in (sentence, *words)
         )
-    manifest = json.dumps(
-        dict(rate=RATE, format="s16le", clips=keys), ensure_ascii=False
-    ).encode()
+    spec = dict(rate=RATE, format="s16le", clips=keys)
+    if reply_wpm is not None:
+        spec["replyWPM"] = reply_wpm
+    manifest = json.dumps(spec, ensure_ascii=False).encode()
     names = [f"{i:03}.pcm" for i in range(len(keys))]
     if save:
         if path.exists():
             raise FileExistsError(path)
-        buffers = [pcm16(clip(*key)).tobytes() for key in keys]
+        source = synthetic_source(pair, reply_wpm)
+        buffers = [pcm16(source(*key)).tobytes() for key in keys]
         with ZipFile(path, "x") as archive:
             archive.writestr("manifest.json", manifest)
             for name, data in zip(names, buffers, strict=True):
@@ -543,6 +558,11 @@ def main():
     )
     parser.add_argument("--openings", action="store_true")
     parser.add_argument(
+        "--reply-wpm",
+        type=int,
+        help="request a macOS say rate in words per minute for replies only",
+    )
+    parser.add_argument(
         "--lead-samples",
         type=int,
         default=0,
@@ -562,6 +582,8 @@ def main():
     parser.add_argument("--speaker-context", action="store_true")
     parser.add_argument("--check-asr", action="store_true")
     args = parser.parse_args()
+    if args.reply_wpm is not None and args.reply_wpm <= 0:
+        parser.error("--reply-wpm must be positive")
     if not 0 <= args.lead_samples < FRAME:
         parser.error(f"--lead-samples must be between 0 and {FRAME - 1}")
     if args.paired and not args.speaker_context:
@@ -575,9 +597,11 @@ def main():
         )
     )
     pair, gaps = casts[args.pair]
-    source = clip
+    source = synthetic_source(pair, args.reply_wpm)
     if path := args.save_clips or args.load_clips:
-        source = recorded_clips(path, pair, save=args.save_clips is not None)
+        source = recorded_clips(
+            path, pair, save=args.save_clips is not None, reply_wpm=args.reply_wpm
+        )
     refs = [source(i, voice, text) for i, (voice, text, *_) in enumerate(pair)]
     reference_ids = [fingerprint(x) for x in refs]
     model = Separator(state.resolve() / "models", refs)
@@ -607,6 +631,8 @@ def main():
         row["referenceSHA256"] = reference_ids
         if args.lead_samples:
             row["leadSamples"] = args.lead_samples
+        if args.reply_wpm is not None:
+            row["replyWPM"] = args.reply_wpm
         if not args.openings:
             row["allOffsets"] = args.all_offsets
             row["replyAmplitude"] = 0.5 if args.quiet_replies else 1.0

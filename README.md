@@ -495,6 +495,8 @@ uv run --no-project --python "$python" python benchmarks/replies.py --check-asr 
 
 録音開始位置の影響は，同じ `--load-clips` に対して `--lead-samples 0` と `--lead-samples 159` などを比較する．16 kHzの1フレーム内（0〜319サンプル）で先頭の無音を延ばし，両方の発話と採点区間を同じだけ遅らせる．参照音声と発話間隔は変えない．0以外では出力の `leadSamples` に追加したサンプル数を記録する．
 
+返事の速度を変えるには `--reply-wpm 140` や `--reply-wpm 210` を指定する．登録者と未登録者の返事だけに macOS の `say -r` を適用する．出力の `replyWPM` は合成時の指定値で，実際の長さは声や言語によって異なる．速度を指定して `--save-clips` した音声は，`--load-clips` でも同じ速度を指定する．
+
 先行文を未登録者が話す条件は `--openings` で調べる．先行文は各言語で登録者1人と未登録者4人が読み，単独，返事と重なる，間を置いて返事が続く場合を比較する．`openerGain` と `openerOtherGain` は先行文の成分がそれぞれ先行文側と返事側に残った係数．`residualRatio` は未登録者だけが話す先行区間で測る．
 
 ### ビルドとテスト

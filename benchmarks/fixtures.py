@@ -1,5 +1,7 @@
 """Generate a local smoke corpus. No recording or network access is needed."""
 
+from __future__ import annotations
+
 import argparse
 import array
 import hashlib
@@ -30,10 +32,11 @@ CASES = [
 ]
 
 
-def render(voice: str, text: str) -> array.array:
+def render(voice: str, text: str, *, wpm: int | None = None) -> array.array:
     with tempfile.TemporaryDirectory() as scratch:
         speech = Path(scratch) / "speech.aiff"
-        subprocess.run(["say", "-v", voice, "-o", str(speech), text], check=True)
+        pace = ["-r", str(wpm)] if wpm is not None else []
+        subprocess.run(["say", "-v", voice, *pace, "-o", str(speech), text], check=True)
         pcm = subprocess.check_output(
             [
                 "ffmpeg",

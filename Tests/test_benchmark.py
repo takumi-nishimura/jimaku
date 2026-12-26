@@ -167,6 +167,35 @@ class ReplyMeasurements(unittest.TestCase):
         self.assertIsNone(metrics["coefficients"])
         self.assertIsNone(metrics["residualRatio"])
 
+    def test_only_the_replies_change_rate_for_both_enrolled_and_outside_voices(self):
+        import numpy as np
+
+        pair, _ = SETS["base"]
+        seen = {}
+
+        def synth(side, name, line, *, wpm=None):
+            seen[side, name, line] = wpm
+            return np.full(800, (wpm or 100) / 1000, np.float32)
+
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch) / "paced.zip"
+            with patch("benchmarks.replies.clip", side_effect=synth):
+                recorded_clips(path, pair, save=True, reply_wpm=210)
+            with patch("benchmarks.replies.clip", side_effect=AssertionError):
+                for rate in (None, 140):
+                    with self.assertRaisesRegex(ValueError, "clip set"):
+                        recorded_clips(path, pair, reply_wpm=rate)
+                get = recorded_clips(path, pair, reply_wpm=210)
+            for side, (name, reference, sentence, words, others) in enumerate(pair):
+                self.assertIsNone(seen[side, name, reference])
+                for voice in (name, *others):
+                    self.assertIsNone(seen[side, voice, sentence])
+                    for word in words:
+                        self.assertEqual(seen[side, voice, word], 210)
+                        self.assertAlmostEqual(
+                            get(side, voice, word)[0], 0.21, places=4
+                        )
+
     def test_synthetic_archive_is_reusable_for_all_trial_types_without_rendering(self):
         import numpy as np
 
