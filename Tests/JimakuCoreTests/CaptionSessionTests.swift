@@ -616,6 +616,64 @@ final class CaptionSessionTests: XCTestCase {
         XCTAssertEqual(first.diagnostics?.closeReason, .forcedPause)
     }
 
+    func testSpokenTranslationJoinsAForcedSplitWithoutChangingOriginalCaptions() async throws {
+        let source = ["箱を持ち上げて，ゆ", "っくりと移動してください．"]
+        for speak in [false, true] {
+            let translator = ImmediateTranslator()
+            let session = CaptionSession(
+                recognizer: BlockTextRecognizer(finals: source), translator: translator,
+                enableDrafts: false,
+                translationSettings: .init(translateDrafts: false, joinForcedTranslations: speak)
+            )
+            await session.appendOffline(audio(10))
+            await session.finish()
+            var originals: [Caption] = []
+            var spoken: [Caption] = []
+            for await event in session.events {
+                if case let .failure(error) = event { XCTFail(error.message) }
+                guard case let .caption(caption) = event else { continue }
+                if caption.translationComplete { spoken.append(caption) } else { originals.append(caption) }
+            }
+            let calls = await translator.calls
+            XCTAssertEqual(originals.map(\.source), source)
+            XCTAssertEqual(originals.first?.end, originals.last?.start)
+            XCTAssertEqual(calls.map(\.source), speak ? [source.joined()] : source)
+            XCTAssertEqual(spoken.map(\.block), speak ? [2] : [1, 2])
+            XCTAssertEqual(spoken.compactMap(\.translationStartBlock), speak ? [1] : [])
+            let last = try XCTUnwrap(spoken.last)
+            XCTAssertEqual(try JSONDecoder().decode(Caption.self, from: JSONEncoder().encode(last)), last)
+        }
+    }
+
+    func testSpokenTranslationFlushesAtEOFAndDoesNotCrossLanguagesOrSentenceEnds() async {
+        for (first, second, expected) in [
+            ("Do not", nil, ["Do not"]),
+            ("Do not", "open it.", ["Do not open it."]),
+            ("Do not.", "Open it.", ["Do not.", "Open it."]),
+            ("Keep this", "次です", ["Keep this", "次です"]),
+        ] as [(String, String?, [String])] {
+            let translator = ImmediateTranslator()
+            let recognizer = BilingualRecognizer { window in
+                let text = window.block == 1 ? first : second ?? ""
+                return DetectedSpeech(text: text, language: text == "次です" ? .japanese : .english)
+            }
+            let session = CaptionSession(
+                detecting: recognizer, translators: [.english: translator, .japanese: translator],
+                enableDrafts: false, incrementalRecognition: true, translationSettings: .init(joinForcedTranslations: true)
+            )
+            await session.appendOffline(audio(9))
+            let atLimit = await translator.calls
+            XCTAssertEqual(atLimit.count, first.hasSuffix(".") ? 1 : 0)
+            if second != nil { await session.appendOffline(audio(1)) }
+            await session.finish()
+            for await event in session.events {
+                if case let .failure(error) = event { XCTFail(error.message) }
+            }
+            let calls = await translator.calls
+            XCTAssertEqual(calls.map(\.source), expected)
+        }
+    }
+
     func testForcedCompletionTrimsImmediateDraftAndFinalWithOrWithoutTranslation() async {
         for translate in [false, true] {
             let recognizer = BoundaryCompletionRecognizer()

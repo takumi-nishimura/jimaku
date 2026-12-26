@@ -1,4 +1,5 @@
 import Foundation
+import JimakuCore
 import XCTest
 @testable import JimakuApp
 
@@ -28,12 +29,33 @@ final class SessionStorageTests: XCTestCase {
     }
 
     private func journalEvents(in directory: URL) throws -> [[String: Any]] {
-        try String(contentsOf: directory.appendingPathComponent("events.jsonl"))
+        try String(contentsOf: directory.appendingPathComponent("events.jsonl"), encoding: .utf8)
             .split(separator: "\n")
             .map { line in
                 let data = Data(line.utf8)
                 return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
             }
+    }
+
+    @MainActor
+    func testGroupedTranslationPreservesOriginalUtteranceRangeInJournal() throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (directory, storage) = try makeStorage(in: root)
+        for json in [
+            #"{"stage":"final","block":1,"revision":1,"start":0,"end":7,"source":"ゆ"}"#,
+            #"{"stage":"final","block":2,"revision":2,"start":7,"end":11,"source":"っくり"}"#,
+            #"{"stage":"final","block":2,"revision":3,"start":7,"end":11,"source":"っくり","translationStartBlock":1,"translation":"Slowly","translationComplete":true}"#
+        ] {
+            try storage.append(JSONDecoder().decode(Caption.self, from: Data(json.utf8)))
+        }
+        try storage.finish(status: "complete")
+        let events = try journalEvents(in: directory)
+        let translation = try XCTUnwrap(events.first { $0["kind"] as? String == "translation" })
+        XCTAssertEqual(translation["translationStartBlock"] as? Int, 1)
+        XCTAssertEqual(translation["utterance"] as? Int, 2)
+        XCTAssertEqual(translation["translation"] as? String, "Slowly")
+        XCTAssertEqual(events.compactMap { $0["source"] as? String }, ["ゆ", "っくり"])
     }
 
     @MainActor

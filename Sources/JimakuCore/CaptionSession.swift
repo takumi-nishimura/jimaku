@@ -191,17 +191,20 @@ public protocol CooperativelyCancellableCaptionTranslator: CaptionTranslator {}
 
 public struct CaptionTranslationSettings: Sendable {
     public var translateDrafts: Bool
+    public var joinForcedTranslations: Bool
     public var draftThrottleInterval: TimeInterval
     public var draftMinimumCharacterDelta: Int
     public var partialPublishInterval: TimeInterval
 
     public init(
         translateDrafts: Bool = true,
+        joinForcedTranslations: Bool = false,
         draftThrottleInterval: TimeInterval = 0.8,
         draftMinimumCharacterDelta: Int = 12,
         partialPublishInterval: TimeInterval = 0.12
     ) {
-        self.translateDrafts = translateDrafts
+        self.translateDrafts = translateDrafts && !joinForcedTranslations
+        self.joinForcedTranslations = joinForcedTranslations
         self.draftThrottleInterval = draftThrottleInterval
         self.draftMinimumCharacterDelta = draftMinimumCharacterDelta
         self.partialPublishInterval = partialPublishInterval
@@ -251,10 +254,12 @@ public struct Caption: Codable, Sendable, Equatable {
     /// committed, emitted translation text preserves this prefix even in the final caption.
     public let committedTranslation: String?
     public private(set) var translationComplete = false
+    /// First ASR block covered by a translation spanning several consecutive blocks.
+    public fileprivate(set) var translationStartBlock: Int?
 
     private enum CodingKeys: String, CodingKey {
         case block, revision, stage, start, end, source, sourceLanguage, translation
-        case committedSource, committedTranslation, translationComplete
+        case committedSource, committedTranslation, translationComplete, translationStartBlock
     }
 
     public init(from decoder: Decoder) throws {
@@ -273,6 +278,7 @@ public struct Caption: Codable, Sendable, Equatable {
             // Older streams cannot distinguish a partial translation of final ASR.
             translationComplete: try fields.decodeIfPresent(Bool.self, forKey: .translationComplete) ?? false
         )
+        translationStartBlock = try fields.decodeIfPresent(Int.self, forKey: .translationStartBlock)
     }
 
     package static func recording(block: Int, span: Range<Int>, source: String, language: CaptionLanguage?) -> Caption {
@@ -336,7 +342,7 @@ public struct Caption: Codable, Sendable, Equatable {
         committedSource: String?,
         committedTranslation: String?
     ) -> Caption {
-        Caption(
+        var result = Caption(
             block: block,
             revision: revision ?? self.revision,
             stage: stage,
@@ -349,6 +355,8 @@ public struct Caption: Codable, Sendable, Equatable {
             committedTranslation: committedTranslation,
             translationComplete: complete
         )
+        result.translationStartBlock = translationStartBlock
+        return result
     }
 }
 
@@ -416,6 +424,8 @@ public actor CaptionSession {
         let context: String
         let translator: any CaptionTranslator
         let canCommitDraft: Bool
+        var joinedSource: String?
+        var source: String { joinedSource ?? caption.source }
         var rawTranslation: String?
     }
 
@@ -435,13 +445,13 @@ public actor CaptionSession {
             return sources.joined(separator: "\n")
         }
 
-        mutating func remember(_ caption: Caption) {
-            sources.append(String(caption.source.suffix(Self.maximumCharacters)))
+        mutating func remember(_ request: Translation) {
+            sources.append(String(request.source.suffix(Self.maximumCharacters)))
             while sources.count > Self.maximumBlocks ||
                 sources.joined(separator: "\n").count > Self.maximumCharacters {
                 sources.removeFirst()
             }
-            lastEnd = caption.end
+            lastEnd = request.caption.end
         }
     }
 
@@ -467,6 +477,7 @@ public actor CaptionSession {
     private var translationDraft: Translation?
     private var translationDraftReadyAt: ContinuousClock.Instant?
     private var translationFinals: [Translation] = []
+    private var deferredTranslation: Translation?
     private var recognizing = false
     private var translating = false
     private var offlineDrain: CheckedContinuation<Void, Never>?
@@ -892,6 +903,11 @@ public actor CaptionSession {
             let endsPhrase = source.last.map { ".!?。！？、,".contains($0) } ?? false
             let readyToTranslate = job.stage == .final || source.count >= 6 || endsPhrase
             let selectedTranslator = effectiveLanguage.flatMap { translators[$0] } ?? translator
+            if job.stage == .final, let pending = deferredTranslation,
+               !hasWords || selectedTranslator == nil || pending.caption.sourceLanguage != effectiveLanguage ||
+                pending.caption.block + 1 != caption.block || pending.caption.end != caption.start {
+                flushDeferredTranslation()
+            }
             if let selectedTranslator, hasWords, readyToTranslate {
                 let context = translationContexts[effectiveLanguage, default: TranslationContext()].reference(startingAt: caption.start)
                 let request = Translation(
@@ -899,8 +915,7 @@ public actor CaptionSession {
                     canCommitDraft: job.canCommitDraft && (!windows.incrementalRecognition || languageRecognizer == nil)
                 )
                 if job.stage == .final {
-                    translationFinals.append(request)
-                    translationContexts[effectiveLanguage, default: TranslationContext()].remember(caption)
+                    queueFinalTranslation(request, reason: job.diagnostics?.closeReason)
                 } else {
                     scheduleDraftTranslation(request)
                 }
@@ -913,6 +928,34 @@ public actor CaptionSession {
         translateNext()
         recognizeNext()
         settleCoverage(force: job.stage == .final)
+    }
+
+    /// Leave original captions and timings intact. An ASR time limit can
+    /// split a word, so defer its translation until the next source arrives.
+    private func queueFinalTranslation(_ request: Translation, reason: AudioWindowCloseReason?) {
+        var group = request
+        if let previous = deferredTranslation {
+            let left = previous.source
+            let right = request.source
+            let space = left.last?.isASCII == true && right.first?.isASCII == true
+            group.joinedSource = left + (space ? " " : "") + right
+            group.caption.translationStartBlock = previous.caption.translationStartBlock ?? previous.caption.block
+        }
+        deferredTranslation = group
+        let first = group.caption.translationStartBlock ?? group.caption.block
+        let forced = reason == .forcedPause || reason == .forcedFallback
+        let terminal = group.source.last.map { ".!?。．！？".contains($0) } ?? false
+        // Bound latency and the source length even in continuous speech.
+        if !translationSettings.joinForcedTranslations || !forced || terminal || group.caption.block - first >= 2 {
+            flushDeferredTranslation()
+        }
+    }
+
+    private func flushDeferredTranslation() {
+        guard let request = deferredTranslation else { return }
+        deferredTranslation = nil
+        translationFinals.append(request)
+        translationContexts[request.caption.sourceLanguage, default: TranslationContext()].remember(request)
     }
 
     private func scheduleDraftTranslation(_ request: Translation) {
@@ -1040,7 +1083,7 @@ public actor CaptionSession {
         activeTranslationWasCancelled = false
         activeTranslationIsDraft = request.caption.stage == .draft
         activeTranslationIsCooperativelyCancellable = request.translator is any CooperativelyCancellableCaptionTranslator
-        activeTranslationSource = request.caption.source
+        activeTranslationSource = request.source
         activeTranslationSourceLanguage = request.caption.sourceLanguage
         lastTranslationPartialEmittedAt = nil
         if activeTranslationIsDraft {
@@ -1049,7 +1092,7 @@ public actor CaptionSession {
             lastDraftTranslationSubmittedBlock = request.caption.block
         }
 
-        if let cached = lastTranslation, cached.caption.source == request.caption.source,
+        if let cached = lastTranslation, cached.source == request.source,
            cached.caption.sourceLanguage == request.caption.sourceLanguage,
            cached.context == request.context, let translation = cached.rawTranslation {
             translated(request, id: translationID, text: translation, elapsedSeconds: nil)
@@ -1061,13 +1104,13 @@ public actor CaptionSession {
                 let text: String
                 if emitTranslationPartials, let streaming = request.translator as? any StreamingCaptionTranslator {
                     text = try await streaming.translateStreaming(
-                        request.caption.source,
+                        request.source,
                         context: request.context
                     ) { partial in
                         await self.translatedPartial(request, id: translationID, text: partial)
                     }
                 } else {
-                    text = try await request.translator.translate(request.caption.source, context: request.context)
+                    text = try await request.translator.translate(request.source, context: request.context)
                 }
                 translated(request, id: translationID, text: text, elapsedSeconds: Self.seconds(since: started))
             } catch is CancellationError {
@@ -1305,6 +1348,11 @@ public actor CaptionSession {
     private func finishEventsIfReady() {
         guard !recognizing, !translating, draft == nil, finals.isEmpty,
               translationDraft == nil, translationFinals.isEmpty else { return }
+        if inputEnded && !failed && deferredTranslation != nil {
+            flushDeferredTranslation()
+            translateNext()
+            return
+        }
         offlineDrain?.resume()
         offlineDrain = nil
         if inputEnded {

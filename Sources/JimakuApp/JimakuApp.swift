@@ -882,7 +882,9 @@ private final class LiveSession {
         }
         let fixedLanguage = CaptionLanguage(rawValue: options.source)
         let emitTranslationPartials = !options.headless || options.json || options.benchmark == .realtime
-        let translationSettings = CaptionTranslationSettings(translateDrafts: !options.translateFinalOnly)
+        let translationSettings = CaptionTranslationSettings(
+            translateDrafts: !options.translateFinalOnly, joinForcedTranslations: options.speak
+        )
         // Keep context on both sides of a closure. Even a long quiet run can be
         // inside a word. Timed backends assign each token to the owning span.
         let incremental = options.speech?.streaming == true

@@ -85,6 +85,29 @@ class BenchmarkTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             score(self.clip, [update, stats], speak=True)
 
+    def test_grouped_translation_has_one_audio_request_and_covers_both_sources(self):
+        first = self.update(0.5, "ゆ", "final")
+        second = self.update(0.9, "っくり", "final", block=2)
+        translated = self.update(
+            1,
+            "っくり",
+            "final",
+            block=2,
+            translation="Slowly.",
+            translationComplete=True,
+            translationStartBlock=1,
+        )
+        audio = dict(
+            block=2, firstChunkMs=100, queueMs=0, synthesisMs=300, audioSeconds=1
+        )
+        events = [first, second, translated, {**self.stats, "synthesis": [audio]}]
+        result = score({**self.clip, "reference": "ゆっくり"}, events, speak=True)
+        self.assertEqual(result["errors"], 0)
+        self.assertEqual(result["translationMs"], 250)
+        self.assertEqual(result["endToAudioMs"], 350)
+        with self.assertRaises(ValueError):
+            score(self.clip, events[1:], speak=True)
+
     def test_drops_and_silence_are_not_zero_latency_or_excluded_from_quality(self):
         miss = score(self.clip, [self.stats])
         false_alarm = score(

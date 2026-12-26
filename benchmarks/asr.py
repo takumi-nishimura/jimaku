@@ -82,7 +82,13 @@ def score(clip: dict, events: list[dict], *, speak: bool = False) -> dict[str, A
                 finals.setdefault(block, (at, source))
             text = item.get("translation") or ""
             if item.get("translationComplete") and text.strip():
-                translated.setdefault(block, at)
+                start_block = item.get("translationStartBlock", block)
+                if not 1 <= start_block <= block or block - start_block >= 3:
+                    raise ValueError("invalid translation block range")
+                for covered in range(start_block, block + 1):
+                    if covered not in finals:
+                        raise ValueError("translation refers to a missing final")
+                    translated.setdefault(covered, at)
                 if any(c.isalnum() for c in text):
                     speakable.add(block)
         if (stable.get(block) or block in finals) and committed is None:
