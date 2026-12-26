@@ -13,6 +13,12 @@ final class IsolationTests: XCTestCase {
         XCTAssertEqual(inputs.local, .device(uid: "mic", channel: 3))
         XCTAssertEqual(inputs.peer, .separated)
         XCTAssertEqual(inputs.references?.peer.path, files[1].path)
+        XCTAssertEqual(inputs.references?.speakerContext, false)
+        let context = try DuplexOptions(["--shared-file", files[2].path, "--speaker-context"] + options)
+        XCTAssertEqual(context.references?.speakerContext, true)
+        XCTAssertEqual(context.translation?.estimated, true)
+        XCTAssertThrowsError(try DuplexOptions(["--mic", "--system", "--speaker-context", "--json"]))
+        XCTAssertThrowsError(try DuplexOptions(["--shared-mic", "--speaker-context", "--speaker-context"] + options))
         XCTAssertTrue(inputs.live)
         XCTAssertTrue(inputs.translation?.estimated == true)
         XCTAssertTrue(try XCTUnwrap(inputs.translation).captionSettings.joinForcedTranslations)
@@ -26,6 +32,8 @@ final class IsolationTests: XCTestCase {
             ["--shared-mic", "--speak", "--local-output", "a", "--peer-output", "b"],
             ["--shared-mic", "--voice-reference", "ref"], ["--shared-mic", "--drafts"],
             ["--shared-mic", "--turn-taking"],
+            ["--shared-mic", "--speaker-context", "--turn-taking"],
+            ["--shared-mic", "--speaker-context", "--speak", "--local-output", "a", "--peer-output", "b"],
             ["--shared-mic", "--local-gain-db", "2"], ["--shared-file", files[0].path],
             ["--shared-file", alias.path], ["--shared-file", files[2].path, "--shared-channel", "1"],
             ["--mic", "--system"]
@@ -120,5 +128,35 @@ final class IsolationTests: XCTestCase {
         XCTAssertTrue(input.ended)
         XCTAssertEqual(input.timing.local.gapFrames, 3)
         XCTAssertEqual(input.timing.frames, 6)
+    }
+
+    func testSpeakerContextChangesAreBoundedAndDistinctFromLongRechecks() throws {
+        var cursor = IsolationCursor(speakerContext: true)
+        var legacy = IsolationCursor()
+        let valid = ["start": 1, "end": 4, "local": 2, "peer": 0]
+        func changed(_ rows: [[String: Int]]) throws -> IsolationCursor.Message {
+            try record(["count": 4, "windows": 1, "pcm": Data(count: 16).base64EncodedString(),
+                        "adjustments": rows])
+        }
+        XCTAssertThrowsError(try legacy.accept(changed([valid]), inputCount: 4, final: false))
+        XCTAssertThrowsError(try cursor.accept(record(), inputCount: 4, final: false))
+        for bad in [["start": -1], ["end": 5], ["peer": -1], ["local": 4], ["local": 0]] {
+            let row = valid.merging(bad) { _, value in value }
+            XCTAssertThrowsError(try cursor.accept(changed([row]), inputCount: 4, final: false))
+        }
+        XCTAssertThrowsError(try cursor.accept(changed([valid, valid]), inputCount: 4, final: false))
+        XCTAssertEqual(cursor.sequence, 0)
+        XCTAssertNotNil(try cursor.accept(changed([valid]), inputCount: 4, final: false))
+        XCTAssertNil(cursor.checks(start: 0, end: 1))
+        XCTAssertEqual(cursor.checks(start: 0, end: 1, changed: true),
+                       [IsolationCheck(start: 1, end: 4, local: 2, peer: 0)])
+        XCTAssertNil(cursor.checks(start: 4.0 / 16_000, end: 1, changed: true))
+        let end = try record(["type": "end", "seq": 1, "start": 4, "adjustments": []])
+        XCTAssertNil(try cursor.accept(end, inputCount: 0, final: true))
+        let timing = try XCTUnwrap(cursor.report(PairTiming(frames: 4)).isolation)
+        XCTAssertEqual(timing.recheckedWindows, 0)
+        XCTAssertEqual(timing.speakerContext?.adjustedWindows, 1)
+        XCTAssertEqual(timing.speakerContext?.changedLocalSamples, 2)
+        XCTAssertEqual(timing.speakerContext?.changedPeerSamples, 0)
     }
 }

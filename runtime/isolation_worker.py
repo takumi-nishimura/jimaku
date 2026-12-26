@@ -57,7 +57,7 @@ def aligned(context: bytes, data: bytes, *, ended: bool):
     return signal, prefix
 
 
-def resolve(separate, signal, prefix, count):
+def resolve(separate, signal, prefix, count, *, refine=None):
     """Recheck long single-speaker assignments with two shorter histories."""
     import numpy as np
 
@@ -68,9 +68,14 @@ def resolve(separate, signal, prefix, count):
         first = prefix - skip
         return result[:, first : first + count]
 
+    def finish(tracks, views, disputed=None):
+        if refine is not None:
+            tracks = refine(signal[prefix : prefix + count], tracks, views)
+        return tracks, disputed
+
     primary = view(0)
     if count < LONG_WINDOW:
-        return primary, None
+        return finish(primary, [primary])
     # Short histories can lose the onset of an overlapping turn. Use the
     # original split when both enrolled speakers have sustained evidence in
     # this window, excluding any speech carried over from earlier windows.
@@ -85,14 +90,15 @@ def resolve(separate, signal, prefix, count):
         different = active.any(axis=0) & ~active.all(axis=0)
         # Count the real samples of the last frame, excluding zero padding.
         disputed.append(int(np.repeat(different, FRAME)[:count].sum()))
-    return np.median(np.stack(estimates), axis=0), disputed
+    return finish(np.median(np.stack(estimates), axis=0), estimates, disputed)
 
 
 class Utterances:
     """Commit each input sample once and bound latency during continuous speech."""
 
-    def __init__(self, separate):
+    def __init__(self, separate, *, refine=None):
         self.separate = separate
+        self.refine = refine
         self.context = b""
         self.pending = bytearray()
         self.scanned = 0
@@ -109,6 +115,7 @@ class Utterances:
         output = bytearray()
         held = []
         checks = []
+        adjustments = []
         windows = forced = 0
 
         def commit(count, speech, *, ended=False):
@@ -119,7 +126,37 @@ class Utterances:
             self.quiet = 0
             if speech:
                 signal, prefix = aligned(self.context, data, ended=ended)
-                result, disputed = resolve(self.separate, signal, prefix, count)
+
+                def refine(current, tracks, views):
+                    if self.refine is None:
+                        return tracks
+                    updated = self.refine(current, tracks, views)
+                    if (
+                        updated.shape != tracks.shape
+                        or not np.isfinite(updated).all()
+                        or updated[:, current == 0].any()
+                    ):
+                        raise ValueError("bad refinement")
+                    if updated is not tracks:
+                        changed = (pcm16(updated) != pcm16(tracks)).sum(axis=1)
+                        if changed.any():
+                            adjustments.append(
+                                dict(
+                                    start=self.start,
+                                    end=self.start + count,
+                                    local=int(changed[0]),
+                                    peer=int(changed[1]),
+                                )
+                            )
+                    return updated
+
+                result, disputed = resolve(
+                    self.separate,
+                    signal,
+                    prefix,
+                    count,
+                    refine=refine,
+                )
                 if disputed is not None:
                     checks.append(
                         dict(
@@ -168,6 +205,7 @@ class Utterances:
             checks=checks,
             windows=windows,
             forced=forced,
+            **({"adjustments": adjustments} if self.refine is not None else {}),
         )
 
 
@@ -176,12 +214,23 @@ def load(config):
     if refs[0] == refs[1]:
         raise ValueError("duplicate references")
     models = Path(os.environ["JIMAKU_STATE"]).resolve() / "models"
-    model = Separator(models, [samples(raw) for raw in refs])
+    references = [samples(raw) for raw in refs]
+    model = Separator(models, references)
     # Initialize the MLX kernels before starting a bounded live audio queue.
     import numpy as np
 
-    model.run(np.random.default_rng(0).normal(0, 0.01, RATE).astype(np.float32))
-    return model.run
+    warmup = np.random.default_rng(0).normal(0, 0.01, RATE).astype(np.float32)
+    model.run(warmup)
+    if config.get("speakerContext"):
+        if __package__:
+            from .speaker_context import load_context
+        else:
+            from speaker_context import load_context
+
+        context = load_context(models, model.matcher, references)
+        context.observe(warmup)
+        return Utterances(model.run, refine=context.refine)
+    return Utterances(model.run)
 
 
 def serve(stream, emit, initialize=load):
@@ -196,8 +245,13 @@ def serve(stream, emit, initialize=load):
     config = read()
     if config.get("type") != "configure":
         raise ValueError("missing configuration")
-    processor = Utterances(initialize(config))
-    emit(dict(type="ready", version=2, rate=RATE))
+    enabled = config.get("speakerContext", False)
+    if not isinstance(enabled, bool):
+        raise ValueError("invalid speaker context option")
+    processor = initialize(config)
+    if enabled != (processor.refine is not None):
+        raise ValueError("speaker context unavailable")
+    emit(dict(type="ready", version=3 if enabled else 2, rate=RATE))
     seq = 0
     while True:
         message = read()

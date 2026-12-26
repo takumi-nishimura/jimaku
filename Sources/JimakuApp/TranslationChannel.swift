@@ -19,6 +19,7 @@ final class TranslationChannel {
         let side: Side
         let estimated: Bool?
         let isolationChecks: [IsolationCheck]?
+        let isolationAdjustments: [IsolationCheck]?
         let from: CaptionLanguage
         let to: CaptionLanguage
         let caption: Caption
@@ -118,8 +119,9 @@ final class TranslationChannel {
                     switch event {
                     case .caption(let caption):
                         let checks = self.isolation?.checks(start: caption.start, end: caption.end)
+                        let changes = self.isolation?.checks(start: caption.start, end: caption.end, changed: true)
                         try Self.emit(Update(side: self.side, estimated: self.estimated ? true : nil,
-                                             isolationChecks: checks,
+                                             isolationChecks: checks, isolationAdjustments: changes,
                                              from: self.from, to: self.to, caption: caption), to: .standardOutput)
                         try self.queue?.receive(caption, target: self.to)
                     case .failure(let failure):

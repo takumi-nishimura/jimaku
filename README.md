@@ -200,6 +200,20 @@ jimaku --translate-final-only       # Translate only finalized captions to reduc
 - 長い発話の途中で認識区間を強制的に分けた場合，原文と時刻は各ブロックに残す．文末まで届いていなければ同じ側の原文を最大3ブロックまでつないで訳し，最後の字幕に訳文と先頭の `translationStartBlock` を付ける．
 - 標準エラーの `unassignedSamples` は，入力に音があり両方の出力が無音になった区間を16 kHzの開始・終了サンプル番号で返す（終了は含まない）．終了時の `isolation` には元の入力の診断値，分離回数 `windows`，8秒での分割回数 `forced`，保留した合計サンプル数 `heldFrames` が入る．保留がゼロでも，短い返答や重なった語を正しく割り当てられた保証はない．
 
+#### 短い相づちと重なった語尾を再確認する（実験用）
+
+```sh
+./jimaku setup-separation
+./jimaku setup-speakers
+./jimaku duplex --shared-file mix.wav --local-reference me.wav --peer-reference other.wav \
+    --speaker-context --json
+```
+
+- `--speaker-context` は単一入力の `duplex` 専用で，既定は無効．利用許可のある参照2本をメモリ上で一部重ね，順番を入れ替えて Nemotron 3 Diarization で2回判定する．どちらの回も単独で話している部分を使って出力と登録者を対応付ける．区別できなければ通常の分離結果を保つ．参照音声は字幕用の音声に加えず，外部に送信しない．
+- 一方に字幕用の音声がないとき，割り当て済みの音を除いた残りから短い返事を探す．発声音が160〜700ミリ秒で，2回の区間推定とECAPAの照合が同じ人を支持し，第三者の発声が疑われない場合に限って加える．長い発話では，分離候補が一致しない部分で，話者の交替後まで続く候補を復元に使わず，同じ人が話し続けている区間を補う．
+- 字幕と標準エラーの `isolationAdjustments` には補正した処理区間の `start` と `end`，従来の分離結果からPCM16の値が変わったサンプル数 `local` と `peer` を出す．終了時の `isolation.speakerContext` に区間数と左右の変更サンプル数を集計する．音を加えた箇所と抑制した箇所の両方を数える．`isolationChecks` は補正前の候補間の比較に使う．
+- 追加判定で処理時間が増える．似た声，短い語，強い重なりでは誤帰属や欠落が起こり得る．推定結果は本人確認に使えず，自動読み上げも使えない．
+
 ### 訳文を読み上げる
 
 入力と翻訳は従来のモデルを使える．読み上げは明示的に `--speak` を付けたときだけ有効になる．まずファイルで出力と内容を確かめる．

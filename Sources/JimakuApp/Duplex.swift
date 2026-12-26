@@ -8,13 +8,15 @@ struct DuplexOptions {
                   [--local-channel N] [--peer-channel N] (--pcm | --json) [--seconds N]
     jimaku duplex --local-file AUDIO --peer-file AUDIO (--pcm | --json) [--seconds N]
     jimaku duplex (--shared-mic | --shared-input UID | --shared-file AUDIO)
-                  --local-reference WAV --peer-reference WAV (--pcm | --json) [--seconds N]
+                  --local-reference WAV --peer-reference WAV [--speaker-context] (--pcm | --json) [--seconds N]
 
     --mic pins the current default input. Channels start at 1 (default 1).
     --shared-mic pins one microphone for experimental, estimated speaker labels.
     Use --shared-channel N with one microphone. Supply authorized 16 kHz mono PCM16
     references of two different voices. Unassigned intervals are muted and reported
     on stderr. Shared input does not support drafts, synthesis or bleed suppression.
+    --speaker-context cross-checks brief replies and disputed speech with the
+    optional diarization model (setup-speakers). Shared input only.
     --system captures system playback. --peer-pid captures only one playing process.
     Use headphones to avoid acoustic echo.
     --pcm writes raw stereo PCM16LE at 16 kHz to stdout, local then peer.
@@ -54,7 +56,7 @@ struct DuplexOptions {
     }
 
     init(_ arguments: [String]) throws {
-        let flags: Set<String> = ["--mic", "--system", "--pcm", "--suppress-bleed", "--shared-mic"]
+        let flags: Set<String> = ["--mic", "--system", "--pcm", "--suppress-bleed", "--shared-mic", "--speaker-context"]
         let values: Set<String> = ["--local-input", "--peer-input", "--local-file", "--peer-file",
                                    "--local-channel", "--peer-channel", "--seconds", "--peer-pid",
                                    "--shared-input", "--shared-file", "--shared-channel",
@@ -106,7 +108,7 @@ struct DuplexOptions {
         let a = options["--local-input"], b = options["--peer-input"]
         let shared = ["--shared-mic", "--shared-input", "--shared-file"].filter { options[$0] != nil }
         if !shared.isEmpty || options["--local-reference"] != nil || options["--peer-reference"] != nil ||
-            options["--shared-channel"] != nil {
+            options["--shared-channel"] != nil || options["--speaker-context"] != nil {
             let incompatible = ["--local-file", "--peer-file", "--mic", "--system", "--peer-pid",
                                 "--local-input", "--peer-input", "--local-channel", "--peer-channel",
                                 "--local-gain-db", "--peer-gain-db", "--suppress-bleed",
@@ -127,7 +129,7 @@ struct DuplexOptions {
                 }
                 ids.append(id)
             }
-            references = IsolationReferences(local: x, peer: y)
+            references = IsolationReferences(local: x, peer: y, speakerContext: options["--speaker-context"] != nil)
             let channel = try number("--shared-channel", maximum: 65_535)
             if let source {
                 guard channel == nil else { throw JimakuError("--shared-channel はマイク専用です．") }

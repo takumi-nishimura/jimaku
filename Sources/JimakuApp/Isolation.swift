@@ -3,9 +3,16 @@ import Foundation
 struct IsolationReferences {
     let local: URL
     let peer: URL
+    let speakerContext: Bool
 }
 
 struct IsolationTiming: Encodable {
+    struct SpeakerContext: Encodable {
+        var adjustedWindows = 0
+        var changedLocalSamples = 0
+        var changedPeerSamples = 0
+    }
+
     var mixture = PairTiming.Track()
     var windows = 0
     var forced = 0
@@ -13,9 +20,10 @@ struct IsolationTiming: Encodable {
     var recheckedWindows = 0
     var disputedLocalFrames = 0
     var disputedPeerFrames = 0
+    var speakerContext: SpeakerContext?
 }
 
-/// Absolute sample range and per-side activity disagreement, not identity scores.
+/// Absolute sample range and counts of disputed or changed samples per side.
 struct IsolationCheck: Codable, Equatable {
     let start: Int
     let end: Int
@@ -36,6 +44,7 @@ struct IsolationCursor {
         let forced: Int?
         let held: [[Int]]?
         let checks: [IsolationCheck]?
+        let adjustments: [IsolationCheck]?
     }
 
     private(set) var sequence = 0
@@ -46,9 +55,14 @@ struct IsolationCursor {
     private(set) var peakLocal = Float(0)
     private(set) var peakPeer = Float(0)
     private var recent: [IsolationCheck] = []
+    private var adjustments: [IsolationCheck] = []
 
-    func checks(start: Double, end: Double) -> [IsolationCheck]? {
-        let overlapping = recent.filter {
+    init(speakerContext: Bool = false) {
+        if speakerContext { timing.speakerContext = .init() }
+    }
+
+    func checks(start: Double, end: Double, changed: Bool = false) -> [IsolationCheck]? {
+        let overlapping = (changed ? adjustments : recent).filter {
             Double($0.start) / Double(AudioPair.rate) < end && Double($0.end) / Double(AudioPair.rate) > start
         }
         return overlapping.isEmpty ? nil : overlapping
@@ -63,18 +77,23 @@ struct IsolationCursor {
               pcm.count == count * 4, let windows = message.windows, (0...4).contains(windows),
               let forced = message.forced, (0...windows).contains(forced), let held = message.held,
               let checks = message.checks, checks.count <= windows,
+              (message.adjustments != nil) == (timing.speakerContext != nil),
+              (message.adjustments?.count ?? 0) <= windows,
               submitted + inputCount - received - count <= (final ? 0 : 8 * AudioPair.rate) else {
             throw error
         }
-        var last = received
-        for check in checks {
-            guard last <= check.start, check.start < check.end, check.end <= received + count,
-                  (2 * AudioPair.rate...8 * AudioPair.rate).contains(check.end - check.start),
-                  (0...(check.end - check.start)).contains(check.local),
-                  (0...(check.end - check.start)).contains(check.peer) else { throw error }
-            last = check.end
+        for (spans, changed) in [(checks, false), (message.adjustments ?? [], true)] {
+            var previous = received
+            for span in spans {
+                guard previous <= span.start, span.start < span.end, span.end <= received + count,
+                      span.end - span.start <= 8 * AudioPair.rate,
+                      (0...(span.end - span.start)).contains(span.local),
+                      (0...(span.end - span.start)).contains(span.peer),
+                      changed ? span.local + span.peer > 0 : span.end - span.start >= 2 * AudioPair.rate else { throw error }
+                previous = span.end
+            }
         }
-        last = received
+        var last = received
         var withheld = 0
         for span in held {
             guard span.count == 2, last <= span[0], span[0] < span[1], span[1] <= received + count else {
@@ -111,8 +130,15 @@ struct IsolationCursor {
             timing.disputedPeerFrames += check.peer
             recent.append(check)
         }
+        for change in message.adjustments ?? [] {
+            timing.speakerContext?.adjustedWindows += 1
+            timing.speakerContext?.changedLocalSamples += change.local
+            timing.speakerContext?.changedPeerSamples += change.peer
+            adjustments.append(change)
+        }
         // Pending captions can lag input. Retain only bounded timing metadata.
         if recent.count > 128 { recent.removeFirst(recent.count - 128) }
+        if adjustments.count > 128 { adjustments.removeFirst(adjustments.count - 128) }
         guard count > 0 else { return nil }
         for value in local { peakLocal = max(peakLocal, abs(value)) }
         for value in peer { peakPeer = max(peakPeer, abs(value)) }
@@ -186,14 +212,18 @@ final class IsolationWorker {
     }
 
     func prepare(_ references: IsolationReferences) async throws {
-        let hello = try await request(["type": "configure", "local": references.local.path, "peer": references.peer.path])
-        guard hello.type == "ready", hello.version == 2, hello.rate == AudioPair.rate else {
-            throw JimakuError("話者分離の準備に失敗した．異なる2人の参照音声と jimaku doctor を確認する．")
+        let hello = try await request(["type": "configure", "local": references.local.path, "peer": references.peer.path,
+                                       "speakerContext": references.speakerContext])
+        guard hello.type == "ready", hello.version == (references.speakerContext ? 3 : 2),
+              hello.rate == AudioPair.rate else {
+            let hint = references.speakerContext ? " --speaker-context には setup-speakers も必要です．" : ""
+            throw JimakuError("話者分離の準備に失敗した．異なる2人の参照音声と jimaku doctor を確認する．" + hint)
         }
+        cursor = IsolationCursor(speakerContext: references.speakerContext)
     }
 
-    func checks(start: Double, end: Double) -> [IsolationCheck]? {
-        cursor.checks(start: start, end: end)
+    func checks(start: Double, end: Double, changed: Bool = false) -> [IsolationCheck]? {
+        cursor.checks(start: start, end: end, changed: changed)
     }
 
     private func exchange(_ samples: [Float], final: Bool, deliver: (AudioPair) async throws -> Void) async throws {
@@ -201,8 +231,11 @@ final class IsolationWorker {
         let encoded = pcm.withUnsafeBytes { Data($0).base64EncodedString() }
         let reply = try await request(["type": final ? "finish" : "pcm", "seq": cursor.sequence, "pcm": encoded])
         if let pair = try cursor.accept(reply, inputCount: samples.count, final: final) {
-            if let checks = reply.checks, !checks.isEmpty {
-                var data = try JSONEncoder().encode(["isolationChecks": checks])
+            var diagnostics: [String: [IsolationCheck]] = [:]
+            if let checks = reply.checks, !checks.isEmpty { diagnostics["isolationChecks"] = checks }
+            if let changes = reply.adjustments, !changes.isEmpty { diagnostics["isolationAdjustments"] = changes }
+            if !diagnostics.isEmpty {
+                var data = try JSONEncoder().encode(diagnostics)
                 data.append(10)
                 try FileHandle.standardError.write(contentsOf: data)
             }

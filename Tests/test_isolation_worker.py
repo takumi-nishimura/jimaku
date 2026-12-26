@@ -20,6 +20,15 @@ def commands(*messages):
 
 
 class IsolationProtocolTests(unittest.TestCase):
+    def test_context_negotiation_does_not_silently_fall_back(self):
+        for value in (True, "true", 1, None):
+            with self.assertRaises(ValueError):
+                iso.serve(
+                    commands(dict(type="configure", speakerContext=value)),
+                    self.fail,
+                    lambda _: iso.Utterances(None),
+                )
+
     def test_malformed_requests_fail_before_any_recognition(self):
         for message in (
             dict(type="pcm", seq=0, pcm=""),
@@ -34,7 +43,7 @@ class IsolationProtocolTests(unittest.TestCase):
                 iso.serve(
                     commands(dict(type="configure"), message),
                     emitted.append,
-                    lambda _: None,
+                    lambda _: iso.Utterances(None),
                 )
             self.assertEqual(emitted, [dict(type="ready", version=2, rate=16000)])
 
@@ -235,7 +244,54 @@ class StreamingTests(unittest.TestCase):
             dict(type="pcm", seq=0, pcm=base64.b64encode(b"\x00\x40" * 13).decode()),
             dict(type="finish", seq=1, pcm=""),
         )
-        iso.serve(proc, out.append, lambda _: lambda x: (self.np.stack([x, x * 0]), []))
+        iso.serve(
+            proc,
+            out.append,
+            lambda _: iso.Utterances(lambda x: (self.np.stack([x, x * 0]), [])),
+        )
         self.assertEqual([m["type"] for m in out], ["ready", "audio", "end"])
         self.assertEqual(out[-1]["count"], 13)
         self.assertEqual(out[-1]["start"], 0)
+
+    def test_adjustments_count_only_changed_pcm_in_the_current_window(self):
+        np = self.np
+        audio = b"\x00\x40" * 729
+        observed = []
+
+        def refine(current, tracks, views):
+            observed.append(current.tobytes())
+            self.assertEqual(len(views), 1)
+            updated = tracks.copy()
+            updated[1, 17:] = current[17:]
+            updated[0] = 1e-8
+            return updated
+
+        messages = commands(
+            dict(type="configure", speakerContext=True),
+            dict(
+                type="pcm", seq=0, pcm=base64.b64encode(bytes(2 * iso.FRAME)).decode()
+            ),
+            dict(type="pcm", seq=1, pcm=base64.b64encode(audio).decode()),
+            dict(type="finish", seq=2, pcm=""),
+        )
+        worker = iso.Utterances(lambda x: (np.zeros((2, len(x))), []), refine=refine)
+        out = []
+        iso.serve(messages, out.append, lambda _: worker)
+        self.assertEqual(observed, [iso.samples(audio).tobytes()])
+        self.assertEqual(out[0], dict(type="ready", version=3, rate=16000))
+        self.assertEqual(out[1]["adjustments"], [])
+        self.assertEqual(
+            out[-1]["adjustments"],
+            [dict(start=iso.FRAME, end=iso.FRAME + 729, local=0, peer=712)],
+        )
+        self.assertFalse(out[-1]["checks"])
+        self.assertFalse(out[-1]["held"])
+
+    def test_malformed_refinement_does_not_emit_audio(self):
+        np = self.np
+        for invalid in (np.zeros((2, 31)), np.full((2, 32), np.inf)):
+            worker = iso.Utterances(
+                lambda x: (np.zeros((2, len(x))), []), refine=lambda *args: invalid
+            )
+            with self.assertRaises(ValueError):
+                worker.push(b"\x00\x40" * 32, final=True)
