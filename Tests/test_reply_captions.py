@@ -48,12 +48,40 @@ class ReplyCaptions(unittest.TestCase):
     def test_primary_voice_cannot_count_as_the_absent_reply(self):
         first = caption("peer", "Please continue.")
         false = caption(recovered=True)
-        counts = score([sample(False)], first, first + false)
+        counts = score([sample(False)], first, first + false)["counts"]
         self.assertNotIn("match", counts)
         self.assertEqual(counts["primaryMatch"]["total"], 1)
         self.assertEqual(counts["absentText"]["withOnly"], 1)
         self.assertEqual(counts["recoveredAbsent"]["withOnly"], 1)
         self.assertEqual(counts["outsiderText"]["withOnly"], 1)
+
+    def test_voice_breakdown_preserves_totals_and_separates_the_same_name_in_two_languages(
+        self,
+    ):
+        cases = [
+            dict(sample(False), voice="C"),
+            dict(sample(), voice="B", start=9, end=12),
+            dict(sample(False), voice="C", language="en", start=18, end=21),
+            dict(sample(False), voice="C", start=27, end=30),
+        ]
+        events = caption(recovered=True)
+        summary = score(cases, [], events, by_voice=True)
+        self.assertEqual(score(cases, [], events), {"counts": summary["counts"]})
+        voices = {(v["voice"], v["language"]): v for v in summary["byVoice"]}
+        self.assertEqual(len(voices), 3)
+        self.assertTrue(voices["B", "ja"]["enrolled"])
+        self.assertEqual(voices["B", "ja"]["counts"]["match"]["total"], 1)
+        self.assertEqual(voices["C", "ja"]["counts"]["absentText"]["total"], 2)
+        self.assertEqual(voices["C", "ja"]["counts"]["absentText"]["withOnly"], 1)
+        self.assertEqual(voices["C", "en"]["counts"]["absentText"]["withOnly"], 0)
+        for key, values in summary["counts"].items():
+            for field, value in values.items():
+                self.assertEqual(
+                    value,
+                    sum(
+                        v["counts"].get(key, {}).get(field, 0) for v in voices.values()
+                    ),
+                )
 
     def test_recovered_match_must_be_on_the_reply_side_and_correct(self):
         correct = caption(recovered=True)
@@ -61,12 +89,12 @@ class ReplyCaptions(unittest.TestCase):
             caption("peer", "Please continue.", recovered=True) + caption(),
             caption(source="もう一度", recovered=True),
         ):
-            counts = score([sample()], events, correct)
+            counts = score([sample()], events, correct)["counts"]
             self.assertEqual(counts["recoveredMatch"]["withOnly"], 1)
             self.assertNotIn("recoveredAbsent", counts)
 
     def test_solo_outsider_can_be_captioned_on_either_side(self):
-        counts = score([sample(False, None)], caption("peer", "Yes."), [])
+        counts = score([sample(False, None)], caption("peer", "Yes."), [])["counts"]
         self.assertNotIn("primaryMatch", counts)
         self.assertEqual(counts["absentText"]["withoutOnly"], 1)
         self.assertEqual(counts["outsiderText"]["withoutContext"], 0)
@@ -76,7 +104,7 @@ class ReplyCaptions(unittest.TestCase):
         b = caption(source="い。", block=2)
         for e in b:
             e["caption"].update(start=1.7, end=2.0)
-        counts = score([sample()], [], a + b)
+        counts = score([sample()], [], a + b)["counts"]
         self.assertNotIn("absentText", counts)
         self.assertEqual(counts["overlapMatch"]["withOnly"], 1)
         self.assertEqual(counts["match"]["withOnly"], 1)

@@ -514,10 +514,12 @@ uv run --no-project --python "$python" python benchmarks/replies.py --check-asr 
 ```sh
 uv run --no-project --python "$python" python benchmarks/replies.py --lobby --all-offsets \
     --speaker-context --paired --check-asr --save-clips "$scratch/lobby.zip"
-uv run --no-project --python "$python" python benchmarks/reply_captions.py lobby "$scratch/lobby.zip"
+uv run --no-project --python "$python" python benchmarks/reply_captions.py lobby "$scratch/lobby.zip" --by-voice
 ```
 
 `reply_captions.py` は，試行の間に6秒の無音を入れ，入力フレーム内での発声位置を保つ．各原文と翻訳完了の通知を対応付け，訳文が欠けた場合や入力の長さが変わった場合は採点を中止する．`match` は登録者の返事の原文一致，`absentText` は未登録者の試行で不在の登録者側に字幕が出た件数．それぞれのうち，該当する側に `recoveredFromSilence` が付いた件数が `recoveredMatch` と `recoveredAbsent`．復元の印は正しい返事と誤帰属の両方に付く．訳文の意味は採点しない．
+
+`--by-voice` を付けると，返事をした合成音声の名前・言語・登録の有無ごとに，同じ項目を `byVoice` にも出す．未登録者全体の `absentText` が少ない場合でも，特定の声に誤りが集中していないかを確認できる．
 
 通常は言語ごとに未登録者4人の単独発声を調べ，うち1人を全タイミングで先行文に重ねる．`--all-offsets` を付けると4人とも全タイミングで評価する（各組の未登録者160件）．`--quiet-replies` を付けると登録者，未登録者とも返事の振幅だけを半分にする．単独音声による認識と係数の計算にも同じ振幅を使う．
 

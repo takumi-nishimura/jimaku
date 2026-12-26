@@ -166,13 +166,26 @@ def outcomes(case, events):
         )
 
 
-def score(cases, before, after):
+def score(cases, before, after, *, by_voice=False):
+    """Preserve the trial denominator for each synthetic reply voice."""
     counts = {}
+    voices = {}
     for c, a, b in zip(cases, assign(cases, before), assign(cases, after), strict=True):
+        targets = [counts]
+        if by_voice:
+            group = (c["language"], c["voice"], c["enrolled"])
+            targets.append(voices.setdefault(group, {}))
         original = dict(outcomes(c, a))
         for key, value in outcomes(c, b):
-            count_pair(counts, key, original[key], value)
-    return counts
+            for target in targets:
+                count_pair(target, key, original[key], value)
+    result = {"counts": counts}
+    if by_voice:
+        result["byVoice"] = [
+            dict(language=language, voice=voice, enrolled=known, counts=metrics)
+            for (language, voice, known), metrics in voices.items()
+        ]
+    return result
 
 
 def replay(binary, folder, frames, context):
@@ -211,6 +224,11 @@ def main():
     parser.add_argument("cast", choices=sorted(sets))
     parser.add_argument("archive", type=Path)
     parser.add_argument("--jimaku", type=Path, default=ROOT / "jimaku")
+    parser.add_argument(
+        "--by-voice",
+        action="store_true",
+        help="also count trials by reply voice, language and enrollment",
+    )
     args = parser.parse_args()
     pair, gaps = sets[args.cast]
     with tempfile.TemporaryDirectory() as work:
@@ -235,7 +253,7 @@ def main():
                     trials=len(cases),
                     wavSHA256=digest,
                     referenceSHA256=refs,
-                    counts=score(cases, before, after),
+                    **score(cases, before, after, by_voice=args.by_voice),
                 )
             )
         )
