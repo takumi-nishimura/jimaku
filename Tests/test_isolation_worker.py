@@ -258,10 +258,11 @@ class StreamingTests(unittest.TestCase):
         audio = b"\x00\x40" * 729
         observed = []
 
-        def refine(current, tracks, views, tails):
+        def refine(current, tracks, views, tails, retry):
             observed.append(current.tobytes())
             self.assertEqual(len(views), 1)
             self.assertEqual(tails, [])
+            self.assertIsNone(retry)
             updated = tracks.copy()
             updated[1, 17:] = current[17:]
             updated[0] = 1e-8
@@ -287,6 +288,34 @@ class StreamingTests(unittest.TestCase):
         )
         self.assertFalse(out[-1]["checks"])
         self.assertFalse(out[-1]["held"])
+
+    def test_retry_pads_the_end_and_preserves_the_original_window_coordinates(self):
+        np = self.np
+        count = iso.LONG_WINDOW + 71
+        prefix = iso.LONG_CONTEXT - 219
+        signal = np.linspace(0.03, 0.24, prefix + count + 13, dtype=np.float32)
+        inputs = []
+
+        def split(x, *, tails=None):
+            inputs.append(x)
+            if tails is not None:
+                tails[1] = x
+            return np.stack([x * 0, x]), []
+
+        def refine(current, tracks, views, tails, retry):
+            self.assertEqual(len(views), 3)
+            self.assertEqual(len(tails), 3)
+            for extra in tails:
+                np.testing.assert_array_equal(extra[1], current)
+            return retry()
+
+        tracks, disagreement = iso.resolve(split, signal, prefix, count, refine=refine)
+        self.assertEqual(len(inputs), 4)
+        np.testing.assert_array_equal(
+            inputs[-1], np.pad(inputs[1], (0, iso.QUIET * iso.FRAME))
+        )
+        self.assertEqual(disagreement, [0, 0])
+        np.testing.assert_array_equal(tracks[1], signal[prefix : prefix + count])
 
     def test_malformed_refinement_does_not_emit_audio(self):
         np = self.np

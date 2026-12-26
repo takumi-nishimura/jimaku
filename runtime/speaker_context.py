@@ -5,10 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 
 if __package__:
-    from .separate import FRAME, RATE, blocks, level, regions
+    from .separate import FRAME, RATE, blocks, decide, level, regions
     from .setup_speakers import FILES, sha256
 else:
-    from separate import FRAME, RATE, blocks, level, regions
+    from separate import FRAME, RATE, blocks, decide, level, regions
     from setup_speakers import FILES, sha256
 
 HOP = FRAME // 2
@@ -230,7 +230,49 @@ class SpeakerContext:
         )
         return result
 
-    def refine(self, audio, tracks, views, tails=()):
+    def overlap(self, tracks, evidence, retry):
+        """Recheck one sustained overlap when its own embedding is inconclusive."""
+        import numpy as np
+
+        present = [i for i in range(2) if tracks[i].any()]
+        if len(present) != 1:
+            return tracks
+        side = present[0]
+        # Require both orders to support the same speaker and another voice
+        # outside the pair. Keep a registered partner's turn out of this path.
+        mixed = (
+            (evidence[:, :, side].min(axis=0) > 0.85)
+            & (evidence[:, :, 2].min(axis=0) > 0.65)
+            & (evidence[:, :, 1 - side].max(axis=0) < 0.2)
+        )
+        edges = np.flatnonzero(np.diff(np.r_[False, mixed, False])).reshape(-1, 2)
+        if not len(edges):
+            return tracks
+        start, stop = max(edges, key=lambda pair: pair[1] - pair[0])
+        if (stop - start) * HOP < RATE // 2:
+            return tracks
+        section = slice(start * HOP, stop * HOP)
+
+        def match(track):
+            frames = blocks(track[section])
+            speech = frames[level(frames) > 0.002]
+            if len(speech) < 25:
+                return None, len(speech)
+            scores = self.matcher.references @ self.matcher.vector(speech)
+            return decide(scores, len(speech)), len(speech)
+
+        original, n = match(tracks[side])
+        if n < 25 or original is not None:
+            return tracks
+        candidate = retry()[side]
+        alternative, m = match(candidate)
+        if alternative != side or m < 0.9 * n:
+            return tracks
+        result = tracks.copy()
+        result[side, section] = candidate[section]
+        return result
+
+    def refine(self, audio, tracks, views, tails=(), retry=None):
         """Keep the existing estimate when either reference order is ambiguous."""
         import numpy as np
 
@@ -242,6 +284,8 @@ class SpeakerContext:
         if evidence is None:
             return tracks
         adjusted = reconcile(tracks, views, evidence, audio=audio, tails=tails)
+        if retry is not None:
+            adjusted = self.overlap(adjusted, evidence, retry)
         return self.reply(audio, adjusted, evidence)
 
 

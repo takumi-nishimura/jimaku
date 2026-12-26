@@ -63,21 +63,36 @@ def resolve(separate, signal, prefix, count, *, refine=None):
 
     tails = []
 
-    def view(skip):
+    def view(skip, padding=0):
         first = prefix - skip
-        if refine is not None and count >= LONG_WINDOW:
+        if padding:
+            result, _ = separate(np.pad(signal[skip:], (0, padding)))
+        elif refine is not None and count >= LONG_WINDOW:
             candidate = np.zeros((2, len(signal) - skip), dtype=np.float32)
             result, _ = separate(signal[skip:], tails=candidate)
             tails.append(candidate[:, first : first + count])
         else:
             result, _ = separate(signal[skip:])
-        if result.shape != (2, len(signal) - skip) or not np.isfinite(result).all():
+        if (
+            result.shape != (2, len(signal) - skip + padding)
+            or not np.isfinite(result).all()
+        ):
             raise ValueError("bad output")
         return result[:, first : first + count]
 
     def finish(tracks, views, disputed=None):
         if refine is not None:
-            tracks = refine(signal[prefix : prefix + count], tracks, views, tails)
+            # Change only the boundary condition. No future samples are read.
+            def retry():
+                return view(LONG_CONTEXT - RATE, QUIET * FRAME)
+
+            tracks = refine(
+                signal[prefix : prefix + count],
+                tracks,
+                views,
+                tails,
+                retry if disputed is not None else None,
+            )
         return tracks, disputed
 
     primary = view(0)
@@ -134,10 +149,10 @@ class Utterances:
             if speech:
                 signal, prefix = aligned(self.context, data, ended=ended)
 
-                def refine(current, tracks, views, tails):
+                def refine(current, tracks, views, tails, retry):
                     if self.refine is None:
                         return tracks
-                    updated = self.refine(current, tracks, views, tails)
+                    updated = self.refine(current, tracks, views, tails, retry)
                     if (
                         updated.shape != tracks.shape
                         or not np.isfinite(updated).all()

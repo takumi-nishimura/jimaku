@@ -219,3 +219,40 @@ class ContextTests(unittest.TestCase):
         changed = join([weak, weak, weak])
         self.assertTrue(changed[0, RATE : RATE + 640].any())
         self.assertFalse(changed[:, RATE + 640 :].any())
+
+    def test_retry_changes_only_a_contiguous_verified_overlap(self):
+        np = self.np
+        context = self.context([], [])
+        t = np.full((2, 2 * RATE), 0.1)
+        t[1] = 0
+        p = np.zeros((2, 200, 3))
+        p[:, :, 0] = 1
+        p[:, 50:150, 2] = 1
+        self.matcher.vector = lambda x: np.array([0.6 if x.mean() > 0.15 else 0.4, 0.1])
+        out = context.overlap(t, p, lambda: t * 2)
+        np.testing.assert_array_equal(out[:, :8000], t[:, :8000])
+        np.testing.assert_array_equal(out[:, 8000:24000], t[:, 8000:24000] * 2)
+        np.testing.assert_array_equal(out[:, 24000:], t[:, 24000:])
+        # A confident result, a registered partner and disjoint short
+        # interruptions cannot trigger an additional separation.
+        self.assertIs(context.overlap(out, p, self.fail), out)
+        p[1, 50:150, 1] = 1
+        self.assertIs(context.overlap(t, p, self.fail), t)
+        p[:, :, 1] = 0
+        p[:, 95:105, 2] = 0
+        self.assertIs(context.overlap(t, p, self.fail), t)
+
+    def test_retry_must_preserve_speech_and_verify_the_same_side(self):
+        np = self.np
+        context = self.context([], [])
+        t = np.zeros((2, 2 * RATE))
+        t[1] = 0.1
+        p = np.zeros((2, 200, 3))
+        p[:, :, 1:] = 1
+        self.matcher.vector = lambda x: np.array([0.1, 0.6 if x.mean() > 0.15 else 0.4])
+        shorter = t * 2
+        shorter[1, RATE:] = 0
+        self.assertIs(context.overlap(t, p, lambda: shorter), t)
+        self.assertIs(context.overlap(t, p, lambda: t * 0), t)
+        self.matcher.vector = lambda x: np.array([0.6 if x.mean() > 0.15 else 0.4, 0.1])
+        self.assertIs(context.overlap(t, p, lambda: t * 2), t)
