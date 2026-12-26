@@ -84,6 +84,57 @@ class ContextTests(unittest.TestCase):
         context = sc.SpeakerContext(predict, self.matcher, self.references)
         return context
 
+    def test_reply_excerpt_check_is_level_invariant_and_never_outputs_its_padding(self):
+        np = self.np
+        calls = []
+
+        def vector(x):
+            calls.append(x.copy())
+            return np.array([1.0, 0]) if x.sum() > 0 else np.array([0.0, 1])
+
+        profile = sc.ReplyProfile(self.references[0], vector)
+        self.assertEqual(len(calls), 12)
+        self.assertAlmostEqual(profile.minimum, 0.85)
+        self.assertTrue(profile.accepts(self.audio))
+        self.assertTrue(profile.accepts(self.audio / 8))
+        np.testing.assert_allclose(calls[-1], calls[-2])
+        self.assertEqual(len(calls[-1]), len(self.audio) + 2 * RATE // 10)
+        self.assertFalse(calls[-1][: RATE // 10].any())
+        self.assertFalse(calls[-1][-RATE // 10 :].any())
+        self.assertFalse(profile.accepts(-self.audio))
+        self.assertFalse(profile.accepts(self.blank[0]))
+        self.assertEqual(len(calls), 15)
+
+    def test_reply_calibration_excludes_neighboring_enrollment_excerpts(self):
+        np = self.np
+        # Each local group is identical. A nearby excerpt is a poor control.
+        calls = iter(np.repeat(np.eye(3), 4, axis=0))
+        profile = sc.ReplyProfile(self.references[0], lambda _: next(calls))
+        self.assertAlmostEqual(profile.minimum, 0.0)
+        with self.assertRaises(ValueError):
+            sc.ReplyProfile(self.references[0][: 19 * FRAME], self.matcher.vector)
+
+    def test_excerpt_veto_only_applies_to_a_new_reply_and_cannot_switch_sides(self):
+        np = self.np
+        recovered = self.context([(4, 3), (1, 6)], [4, 6])
+
+        def reject(x):
+            np.testing.assert_array_equal(x, self.audio)
+            return False
+
+        with patch.object(sc.ReplyProfile, "accepts", side_effect=reject) as check:
+            y = recovered.refine(self.audio, self.blank, [self.blank])
+            check.assert_called_once()
+            self.assertFalse(y.any())
+            self.assertFalse(self.blank.any())
+
+        present = self.context([(4, 3), (1, 6)], [4, 6])
+        prior = np.stack([self.audio, self.audio * 0])
+        with patch.object(sc.ReplyProfile, "accepts", side_effect=AssertionError):
+            np.testing.assert_array_equal(
+                present.refine(self.audio, prior, [prior]), prior
+            )
+
     def test_swapped_slots_and_nonzero_reference_audio_never_reach_the_output(self):
         np = self.np
         self.audio[102:247] = 0

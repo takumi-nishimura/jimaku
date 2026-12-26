@@ -163,6 +163,51 @@ class VoiceProfile:
         return None
 
 
+class ReplyProfile:
+    """Check short speech against short excerpts from the same enrollment."""
+
+    def __init__(self, audio, vector):
+        import numpy as np
+
+        frames = blocks(audio)
+        voiced = frames[level(frames) > 0.003]
+        if len(voiced) < 75:
+            raise ValueError("Insufficient reference speech")
+        self.vector = vector
+        # Cover the whole reference with twelve 400 ms excerpts. Compare
+        # each one with non-neighbors to avoid counting a shifted copy.
+        starts = np.linspace(0, len(voiced) - 20, 12).astype(int)
+        self.bank = np.stack(
+            [self.embed(voiced[i : i + 20].reshape(-1)) for i in starts]
+        )
+        cross = self.bank @ self.bank.T
+        support = [
+            np.percentile(row[np.abs(np.arange(12) - i) >= 3], 80)
+            for i, row in enumerate(cross)
+        ]
+        # Use a lower quartile of the within-speaker scores and allow for
+        # degradation in the separated reply. This is a veto, not a match.
+        self.minimum = max(0.0, float(sorted(support)[2]) - 0.15)
+
+    def embed(self, audio):
+        import numpy as np
+
+        # Normalize only the encoder input. A quiet reply and its louder
+        # copy should not receive different support from the same excerpts.
+        normalized = audio * (0.95 / np.max(np.abs(audio)))
+        active = np.flatnonzero(level(blocks(normalized)) > 0.01)
+        segment = normalized[active[0] * FRAME : (active[-1] + 1) * FRAME]
+        segment = segment * min(0.1 / np.sqrt(np.mean(segment**2)), 1.0)
+        return self.vector(np.pad(segment, RATE // 10))
+
+    def accepts(self, audio):
+        import numpy as np
+
+        if not audio.any():
+            return False
+        return float(np.percentile(self.bank @ self.embed(audio), 80)) > self.minimum
+
+
 def reference(audio):
     """Bound reference work and drop long silences before building the prefix."""
     import numpy as np
@@ -414,6 +459,7 @@ class SpeakerContext:
         self.predict = predict
         self.matcher = matcher
         self.profiles = (VoiceProfile(a), VoiceProfile(b))
+        self.replies = tuple(ReplyProfile(x, matcher.vector) for x in (a, b))
 
     def observe(self, audio):
         import numpy as np
@@ -693,6 +739,15 @@ class SpeakerContext:
                 if adjusted is tracks:
                     adjusted = tracks.copy()
                 adjusted[side, cut] = 0
+            elif (
+                not tracks[side].any()
+                and track.any()
+                and np.count_nonzero(level(blocks(track)) > 0.002) <= 35
+                and not self.replies[side].accepts(track)
+            ):
+                # The original side was silent, so this is already a copy.
+                # Do not retry the rejected audio as someone else's turn.
+                adjusted[side] = 0
         return adjusted
 
 
