@@ -1,4 +1,6 @@
+import contextlib
 import importlib.util
+import io
 import json
 import sys
 import tempfile
@@ -14,7 +16,7 @@ from benchmarks.asr import errors, score, summarize, units
 from benchmarks.duplex import score as duplex_score
 from benchmarks.duplex import turn_summary
 from benchmarks.focus import score as focus_score
-from benchmarks.isolation import overlap_gains, streaming
+from benchmarks.isolation import intrusion, overlap_gains, streaming
 from benchmarks.isolation_asr import HAAS, NANO, responses, scores
 from benchmarks.replies import SETS, compare, measure, openings, study, trial
 
@@ -23,6 +25,57 @@ from benchmarks.replies import SETS, compare, measure, openings, study, trial
     importlib.util.find_spec("numpy"), "NumPy is part of the MLX runtime"
 )
 class ReplyMeasurements(unittest.TestCase):
+    def test_intrusion_pairs_each_asr_window_with_its_own_measurement(self):
+        import numpy as np
+
+        calls = []
+        source = {key: np.full(16000, 0.2, np.float32) for key in "ab"}
+        cues = [dict(speaker=key, start=0, end=1, text=key) for key in "ab"]
+
+        def separate(signal, *, baseline=None):
+            calls.append(len(signal))
+            if baseline is not None:
+                baseline[:] = signal
+            return np.zeros((2, len(signal))), []
+
+        def recognize(sdk, language, reference, windows):
+            return [
+                {
+                    "test": dict(
+                        edits=int(not x.any()), deleted=0, inserted=0, empty=not x.any()
+                    )
+                }
+                for x in windows
+            ]
+
+        def evaluate(paired):
+            output = io.StringIO()
+            with (
+                patch("benchmarks.isolation.SHORT_REPLIES", [("other", "yes")]),
+                patch(
+                    "benchmarks.isolation.render",
+                    return_value=np.arange(6400, dtype="<i2"),
+                ),
+                patch("benchmarks.isolation.scores", side_effect=recognize),
+                contextlib.redirect_stdout(output),
+            ):
+                intrusion(separate, source, cues, "short", sdk="dummy", paired=paired)
+            return list(map(json.loads, output.getvalue().splitlines()))
+
+        rows = evaluate(True)
+        self.assertEqual(len(calls), 20)
+        plain = evaluate(False)
+        totals = rows[-1]["withoutContext"]
+        for pair, original in zip(rows, plain, strict=True):
+            before = pair.pop("withoutContext")
+            self.assertEqual(pair, original)
+            self.assertFalse(pair["absentAudio"])
+            self.assertTrue(before["absentAudio"])
+        self.assertEqual(rows[-1]["asr"]["test"]["empty"], 20)
+        self.assertEqual(totals["asr"]["test"]["empty"], 0)
+        self.assertEqual(rows[-1]["residualAbove10Percent"], 0)
+        self.assertEqual(totals["residualAbove10Percent"], 20)
+
     def test_paired_trials_share_projections_and_preserve_silence_and_partial_windows(
         self,
     ):

@@ -114,7 +114,48 @@ def streaming(model, x, *, checks=None, refine=None, baseline=None):
     return samples(out).reshape(-1, 2).T
 
 
-def intrusion(run, source, cues, kind, sdk=None):
+def intrusion_metrics(primary, other, gap, out, side, exclusive, reference):
+    """Keep simultaneous speech, isolated intrusion and silence separate."""
+    import numpy as np
+
+    return dict(
+        absentAudio=bool(out[1 - side].any()),
+        missing=bool(np.max(np.abs(out[side])) < 0.01),
+        residualRatio=float(np.linalg.norm(out[:, exclusive]) / reference)
+        if reference > 0
+        else None,
+        overlap=overlap_gains(primary, other, gap, out[side]),
+    )
+
+
+def intrusion_summary(records):
+    ratios = [r["residualRatio"] for r in records if r["residualRatio"] is not None]
+    overlaps = [r["overlap"] for r in records if r["overlap"] is not None]
+    totals = {}
+    for record in records:
+        for name, metrics in record.get("asr", {}).items():
+            total = totals.setdefault(
+                name,
+                dict(cases=0, mismatched=0, withInsertions=0, withDeletions=0, empty=0),
+            )
+            total["cases"] += 1
+            total["mismatched"] += int(metrics["edits"] > 0)
+            total["withInsertions"] += int(metrics["inserted"] > 0)
+            total["withDeletions"] += int(metrics["deleted"] > 0)
+            total["empty"] += int(metrics["empty"])
+    return dict(
+        cases=len(records),
+        absentAudio=sum(r["absentAudio"] for r in records),
+        missing=sum(r["missing"] for r in records),
+        exclusiveCases=len(ratios),
+        residualAbove10Percent=sum(r > 0.1 for r in ratios),
+        overlapCases=len(overlaps),
+        overlapOtherGainAbove10Percent=sum(abs(r["otherGain"]) > 0.1 for r in overlaps),
+        **({"asr": totals} if totals else {}),
+    )
+
+
+def intrusion(run, source, cues, kind, sdk=None, *, paired=False):
     import numpy as np
 
     if kind == "short":
@@ -126,9 +167,7 @@ def intrusion(run, source, cues, kind, sdk=None):
     else:
         voices = INTRUDERS
         gaps = (-1.2, -0.35, 0, 0.1, 0.65)
-    n = false_side = intrusion_count = lost = evaluated = 0
-    overlaps = mixed_voice = 0
-    totals = {}
+    measured = []
     for voice, line in voices:
         other = samples(render(voice, line).tobytes())
         for i, key in enumerate(("a", "b")):
@@ -139,74 +178,42 @@ def intrusion(run, source, cues, kind, sdk=None):
             primary = source[key][first:last]
             records = []
             windows = []
+            destinations = []
             for gap in gaps:
                 audio, exclusive = interrupts(primary, other, gap)
-                out, checks = run(audio)
-                overlap = overlap_gains(primary, other, gap, out[i])
-                if overlap is not None:
-                    overlaps += 1
-                    mixed_voice += int(abs(overlap["otherGain"]) > 0.1)
+                baseline = np.empty((2, len(audio)), np.float32) if paired else None
+                out, checks = run(audio, baseline=baseline) if paired else run(audio)
                 reference = np.linalg.norm(audio[exclusive])
-                ratio = None
-                if reference > 0:
-                    ratio = float(np.linalg.norm(out[:, exclusive]) / reference)
-                    evaluated += 1
-                    intrusion_count += int(ratio > 0.1)
-                missing = np.max(np.abs(out[i])) < 0.01
-                absent = bool(out[1 - i].any())
-                n += 1
-                lost += int(missing)
-                false_side += int(absent)
-                records.append(
-                    dict(
-                        speaker=key,
-                        other=voice.split()[0],
-                        gap=gap,
-                        absentAudio=absent,
-                        missing=bool(missing),
-                        residualRatio=ratio,
-                        overlap=overlap,
-                        **({"isolationChecks": checks} if checks is not None else {}),
+
+                def measure(tracks):
+                    row = intrusion_metrics(
+                        primary, other, gap, tracks, i, exclusive, reference
                     )
-                )
-                if sdk is not None:
-                    windows.append(out[i])
+                    if sdk is not None:
+                        windows.append(tracks[i])
+                        destinations.append(row)
+                    return row
+
+                record = measure(out)
+                record.update(speaker=key, other=voice.split()[0], gap=gap)
+                if checks is not None:
+                    record["isolationChecks"] = checks
+                if baseline is not None:
+                    record["withoutContext"] = measure(baseline)
+                records.append(record)
             if sdk is not None:
                 checked = scores(sdk, ("ja", "en")[i], cue["text"], windows)
-                for record, result in zip(records, checked, strict=True):
+                for record, result in zip(destinations, checked, strict=True):
                     record["asr"] = result
-                    for name, metrics in result.items():
-                        total = totals.setdefault(
-                            name,
-                            dict(
-                                cases=0,
-                                mismatched=0,
-                                withInsertions=0,
-                                withDeletions=0,
-                                empty=0,
-                            ),
-                        )
-                        total["cases"] += 1
-                        total["mismatched"] += int(metrics["edits"] > 0)
-                        total["withInsertions"] += int(metrics["inserted"] > 0)
-                        total["withDeletions"] += int(metrics["deleted"] > 0)
-                        total["empty"] += int(metrics["empty"])
+            measured.extend(records)
             for record in records:
-                print(json.dumps(record), flush=True)
-    print(
-        json.dumps(
-            dict(
-                cases=n,
-                absentAudio=false_side,
-                missing=lost,
-                exclusiveCases=evaluated,
-                residualAbove10Percent=intrusion_count,
-                overlapCases=overlaps,
-                overlapOtherGainAbove10Percent=mixed_voice,
-                **({"asr": totals} if totals else {}),
-            )
+                print(json.dumps(record, allow_nan=False), flush=True)
+    total = intrusion_summary(measured)
+    if paired:
+        total["withoutContext"] = intrusion_summary(
+            [r["withoutContext"] for r in measured]
         )
-    )
+    print(json.dumps(total))
 
 
 def main() -> None:
@@ -215,6 +222,9 @@ def main() -> None:
     parser.add_argument("--intruders", choices=("varied", "short", "replies"))
     parser.add_argument("--stream", action="store_true")
     parser.add_argument("--speaker-context", action="store_true")
+    parser.add_argument(
+        "--paired", action="store_true", help="also score the same pre-refinement PCM"
+    )
     parser.add_argument(
         "--check-asr",
         action="store_true",
@@ -232,6 +242,8 @@ def main() -> None:
         parser.error("--check-asr requires --intruders")
     if args.speaker_context and not args.stream:
         parser.error("--speaker-context requires --stream")
+    if args.paired and not (args.intruders and args.speaker_context):
+        parser.error("--paired requires --intruders and --speaker-context")
     refs = [samples(read_pcm(directory / f"ref-{s}.wav", 30)) for s in "ab"]
     model = Separator(state.resolve() / "models", refs)
     refine = (
@@ -240,10 +252,12 @@ def main() -> None:
         else None
     )
 
-    def run(x):
+    def run(x, *, baseline=None):
         if args.stream:
             checks = []
-            return streaming(model, x, checks=checks, refine=refine), checks
+            return streaming(
+                model, x, checks=checks, refine=refine, baseline=baseline
+            ), checks
         return model.run(x)[0], None
 
     cues = json.loads((directory / "turns.json").read_text())
@@ -257,7 +271,7 @@ def main() -> None:
         if "unknown" not in source:
             parser.error("--intruders requires the bilingual fixture")
         sdk = state / "speech/0.20.1" if args.check_asr else None
-        intrusion(run, source, cues, args.intruders, sdk=sdk)
+        intrusion(run, source, cues, args.intruders, sdk=sdk, paired=args.paired)
         return
 
     for key, x in source.items():
