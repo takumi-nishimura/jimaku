@@ -324,8 +324,8 @@ def complete_ending(audio, result, evidence, side, stop, retry):
     result[section][use] = tail[section][use]
 
 
-def damp_intrusion(audio, tracks, evidence):
-    """Reapply the mixture mask only around a confirmed outside speaker."""
+def damp_intrusion(audio, tracks, evidence, original=None):
+    """Require less evidence to filter a restored ending than an existing voice."""
     import numpy as np
 
     present = [i for i in range(2) if tracks[i].any()]
@@ -333,16 +333,23 @@ def damp_intrusion(audio, tracks, evidence):
         return tracks
     side = present[0]
     outside = evidence[:, :, 2].min(axis=0)
-    if outside.max() < 0.5:
-        return tracks
-    # The activity estimate can lag the acoustic onset by a few frames.
-    # Stay inside this window and away from a possible enrolled partner.
-    upcoming = np.lib.stride_tricks.sliding_window_view(np.pad(outside, (0, 6)), 7)
-    affected = (upcoming.max(axis=1) > 0.1) & (
-        evidence[:, :, 1 - side].max(axis=0) < 0.2
-    )
+    partner = evidence[:, :, 1 - side].max(axis=0)
     track = tracks[side]
-    use = np.repeat(affected, HOP)[: len(audio)] & (track != 0) & (audio != 0)
+    if outside.max() >= 0.5:
+        # The activity estimate can lag the acoustic onset by a few frames.
+        upcoming = np.lib.stride_tricks.sliding_window_view(np.pad(outside, (0, 6)), 7)
+        affected = (upcoming.max(axis=1) > 0.1) & (partner < 0.2)
+        use = np.repeat(affected, HOP)[: len(audio)]
+    else:
+        # A tentative fricative can contain a competing onset. Do not
+        # modify the assigned speech itself, or a newly recovered opener.
+        if original is None or not original[side].any():
+            return tracks
+        end = int(np.flatnonzero(original[side])[-1]) + 1
+        use = np.repeat((outside > 0.3) & (partner < 0.3), HOP)[: len(audio)]
+        use[:end] = False
+        use[end + RATE // 4 :] = False
+    use &= (track != 0) & (audio != 0)
     if not use.any():
         return tracks
     filtered = project(audio, np.stack([track, 1.5 * (audio - track)]))[0]
@@ -674,7 +681,7 @@ class SpeakerContext:
                 adjusted = self.reply(audio, adjusted, evidence)
                 adjusted = self.opening(audio, adjusted, evidence, retry)
                 if len(views) > 1:
-                    adjusted = damp_intrusion(audio, adjusted, evidence)
+                    adjusted = damp_intrusion(audio, adjusted, evidence, tracks)
         # A veto must not make the same samples available for re-attribution.
         for side, profile in enumerate(self.profiles):
             track = adjusted[side]

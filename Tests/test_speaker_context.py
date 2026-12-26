@@ -632,6 +632,39 @@ class ContextTests(unittest.TestCase):
         self.assertFalse(recover(0.01, high=False).any())
         self.assertFalse(recover(0.02).any())
 
+    def test_partial_intrusion_evidence_can_filter_only_the_restored_tail(self):
+        np = self.np
+        audio = np.full(RATE, 0.2, np.float32)
+        current = np.stack([audio * 0.5, audio * 0])
+        before = current.copy()
+        before[0, RATE // 2 :] = 0
+        evidence = np.zeros((2, 100, 3))
+        evidence[:, :, 0] = 0.95
+        evidence[0, :, 2] = 0.43
+        self.assertIs(sc.damp_intrusion(audio, current, evidence, before), current)
+        evidence[1, :, 2] = 0.42
+        self.assertIs(sc.damp_intrusion(audio, current, evidence), current)
+        self.assertIs(sc.damp_intrusion(audio, current, evidence, current), current)
+        self.assertIs(sc.damp_intrusion(audio, current, evidence, before * 0), current)
+        evidence[0, 60:70, 1] = 0.36
+        result = sc.damp_intrusion(audio, current, evidence, before)
+        # Equal signal and residual amplitudes produce a 1 : 1.5² power ratio.
+        expected = 0.2 / (1 + 1.5**2)
+        np.testing.assert_allclose(
+            result[0, 50 * sc.HOP : 60 * sc.HOP], expected, atol=1e-6
+        )
+        np.testing.assert_allclose(
+            result[0, 70 * sc.HOP : 75 * sc.HOP], expected, atol=1e-6
+        )
+        np.testing.assert_array_equal(result[1], current[1])
+        np.testing.assert_array_equal(result[:, : RATE // 2], current[:, : RATE // 2])
+        np.testing.assert_array_equal(
+            result[:, 60 * sc.HOP : 70 * sc.HOP], current[:, 60 * sc.HOP : 70 * sc.HOP]
+        )
+        np.testing.assert_array_equal(
+            result[:, 75 * sc.HOP :], current[:, 75 * sc.HOP :]
+        )
+
     def test_suppression_needs_both_orders_and_cannot_open_muted_samples(self):
         np = self.np
         x = np.full(RATE, 0.2, np.float32)
