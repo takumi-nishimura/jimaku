@@ -134,6 +134,34 @@ class ContextTests(unittest.TestCase):
         self.assertIsNone(profile.withheld(x * 0))
         self.assertEqual(profile.withheld(y), slice(None))
 
+    def test_weak_spectral_match_also_requires_consistent_voiced_periods(self):
+        np = self.np
+        t = np.arange(RATE) / RATE
+
+        def tone(hz):
+            return 0.2 * np.sin(2 * np.pi * hz * t)
+
+        x = tone(200)
+        times, _ = sc.spectral_detail(x)
+        self.assertEqual(np.median(sc.voiced_periods(x, times)), 80)
+        self.assertFalse(sc.voiced_periods(x * 0, times).size)
+        self.assertFalse(sc.voiced_periods(np.ones_like(x), times).size)
+        noise = np.random.default_rng(22).normal(0, 0.1, len(x))
+        self.assertFalse(sc.voiced_periods(noise, times).size)
+
+        profile = sc.VoiceProfile(x)
+
+        def transition(hz):
+            return np.r_[x[: RATE // 4], tone(hz)[RATE // 4 :]]
+
+        # The initial quarter alone is enough to pass the peak check.
+        # Pitch alone cannot veto a strong match or classify aperiodic speech.
+        self.assertTrue(profile.accepts(transition(230)))
+        self.assertFalse(profile.accepts(transition(300)))
+        self.assertIsNone(sc.VoiceProfile(noise).period_range)
+        profile.period_range = None
+        self.assertTrue(profile.accepts(transition(300)))
+
     def test_short_rejection_cannot_change_sides_or_erase_a_verified_leading_turn(self):
         np = self.np
         t = np.arange(2 * RATE) / RATE

@@ -12,21 +12,27 @@ else:
     from setup_speakers import FILES, sha256
 
 HOP = FRAME // 2
+WIDTH = 1024
+
+
+def analysis_frames(audio):
+    import numpy as np
+
+    return np.lib.stride_tricks.sliding_window_view(np.pad(audio, WIDTH // 2), WIDTH)[
+        ::HOP
+    ]
 
 
 def spectral_detail(audio):
     """Compare local spectral peaks at 10 ms intervals, independently of gain."""
     import numpy as np
 
-    width = 1024
-    frames = np.lib.stride_tricks.sliding_window_view(np.pad(audio, width // 2), width)[
-        ::HOP
-    ]
+    frames = analysis_frames(audio)
     energy = np.mean(frames**2, axis=1)
     kept = np.flatnonzero(energy > max(0.004**2, 0.005 * energy.max()))
     if not len(kept):
         return kept, np.empty((0, 64))
-    spectrum = np.abs(np.fft.rfft(frames[kept] * np.hanning(width)))[:, :-1]
+    spectrum = np.abs(np.fft.rfft(frames[kept] * np.hanning(WIDTH)))[:, :-1]
     bands = spectrum.reshape(len(kept), 64, 8).mean(axis=2)
     log = np.log10(np.maximum(bands / bands.max(axis=1, keepdims=True), 0.001))
     # Remove the broad envelope so an overall tilt is not a match.
@@ -37,6 +43,29 @@ def spectral_detail(audio):
     )
 
 
+def voiced_periods(audio, times):
+    """Return reliable periods in samples. Silent or aperiodic audio casts no vote."""
+    import numpy as np
+
+    # Normalize each autocorrelation lag by the energy of its two overlapping
+    # segments, so weak syllables and reference level changes are comparable.
+    frames = analysis_frames(audio)[times].astype(np.float64)
+    frames -= frames.mean(axis=1, keepdims=True)
+    low, high = RATE // 500, RATE // 50
+    power = np.abs(np.fft.rfft(frames, n=2 * WIDTH)) ** 2
+    corr = np.fft.irfft(power)[:, : high + 2]
+    sums = np.cumsum(np.pad(frames**2, ((0, 0), (1, 0))), axis=1)
+    energy = sums[:, [-1]] - sums[:, : high + 2] + sums[:, -1 : -high - 3 : -1]
+    score = 2 * corr / np.maximum(energy, 1e-12)
+    # Prefer the first strong local peak over an integer multiple.
+    center = score[:, 1:-1]
+    peaks = (center > score[:, :-2]) & (center >= score[:, 2:])
+    candidates = np.where(peaks, center, -1)[:, low - 1 :]
+    best = candidates.max(axis=1)
+    period = (candidates >= 0.92 * best[:, None]).argmax(axis=1) + low
+    return period[best > 0.58]
+
+
 class VoiceProfile:
     """Veto an attribution. A spectral match alone never accepts speech."""
 
@@ -45,23 +74,39 @@ class VoiceProfile:
 
         times, self.bank = spectral_detail(reference)
         self.minimum = float("inf")
+        self.period_range = None
         if len(self.bank) < 16:
             return
         scores = self.bank @ self.bank.T
         # Exclude near-duplicates in overlapping analysis frames. References
         # with highly repeatable detail need a closer match from a reply.
         scores[np.abs(times[:, None] - times) < 10] = -1
-        typical = np.percentile(scores.max(axis=1), 90)
+        lower, typical = np.percentile(scores.max(axis=1), (25, 90))
         self.minimum = max(0.7, (0.65 + typical) / 2)
+        self.lower = min(lower, self.minimum)
+        periods = voiced_periods(reference, times)
+        if len(periods) >= max(32, len(times) / 4):
+            self.period_range = np.percentile(periods, (10, 90))
 
     def accepts(self, audio):
         import numpy as np
 
-        _, frames = spectral_detail(audio)
+        times, frames = spectral_detail(audio)
         if len(frames) < 8 or not np.isfinite(self.minimum):
             return False
         nearest = (frames @ self.bank.T).max(axis=1)
-        return np.percentile(nearest, 90) >= self.minimum
+        if np.percentile(nearest, 90) < self.minimum:
+            return False
+        # A few similar peaks can survive a change of speaker. Veto only
+        # when the typical spectral match is weak AND the median period
+        # falls outside the enrollment range with a semitone of tolerance.
+        if self.period_range is not None and np.median(nearest) < self.lower:
+            periods = voiced_periods(audio, times)
+            if len(periods) >= max(8, len(times) / 4):
+                low, high = self.period_range
+                margin = 2 ** (1 / 12)
+                return low / margin <= np.median(periods) <= high * margin
+        return True
 
     def withheld(self, track):
         """Check each assignment and a short response attached after a pause."""
