@@ -476,7 +476,9 @@ uv run --no-project --python "$python" python benchmarks/replies.py --check-asr 
 
 各コマンドに `--alternate`，`--validation`，`--challenge`，`--reserve` のいずれかを付けると声，参照文，返事，重なりの長さを変える．登録者と発話文は5組で異なり，未登録者には別の組の登録者も含める．各組は登録者の返事40件と未登録者64件．`gap` が負のときは先行文と重なり，`null` は返事のみ．
 
-`match` と `primaryMatch` は分離後の返事と先行文，`cleanMatch` と `cleanPrimaryMatch` は同じ時間位置の単独音声でのNanoの原文一致を示す．`replyGain` と `otherGain` は返事の成分がそれぞれ返事側と先行文側に，`primaryGain` は先行文の成分が先行文側にどの程度残ったかを試行全体で測った係数．`absentAudio` は不在の登録者側への出力の有無を示す．
+`match` と `primaryMatch` は分離後の返事と先行文，`cleanMatch` と `cleanPrimaryMatch` は同じ時間位置の単独音声でのNanoの原文一致を示す．`sameAsClean` と `primarySameAsClean` は単独音声と分離後の認識結果が同じなら真，単独音声の認識結果が空なら `null` になる．例えば「十時半」がどちらでも「10時半」になれば，原文一致は偽で，認識結果の一致は真になる．どの比較でも句読点などの正規化は共通．
+
+`replyGain` と `otherGain` は返事の成分がそれぞれ返事側と先行文側に，`primaryGain` は先行文の成分が先行文側にどの程度残ったかを試行全体で測った係数．`absentAudio` は不在の登録者側への出力の有無を示す．
 
 通常は言語ごとに未登録者4人の単独発声を調べ，うち1人を全タイミングで先行文に重ねる．`--all-offsets` を付けると4人とも全タイミングで評価する（各組の未登録者160件）．`--quiet-replies` を付けると登録者，未登録者とも返事の振幅だけを半分にする．単独音声による認識と係数の計算にも同じ振幅を使う．
 

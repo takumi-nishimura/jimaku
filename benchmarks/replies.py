@@ -208,6 +208,23 @@ def measure(tracks, side, known, main, reply, exclusive):
     )
 
 
+def recognition(language, script, clean, observed, *, primary=False):
+    """Measure preservation separately from agreement with the written script."""
+    target = units(script, language)
+    original = units(clean, language)
+    separated = units(observed, language)
+    preserved = separated == original if original else None
+    if primary:
+        return dict(
+            cleanPrimaryMatch=original == target,
+            primaryMatch=separated == target,
+            primarySameAsClean=preserved,
+        )
+    return dict(
+        cleanMatch=original == target, match=separated == target, sameAsClean=preserved
+    )
+
+
 def openings(run, pair, gaps, sdk=None, *, source=None):
     """Swap the opening voice, keeping the reply and its timing unchanged."""
     source = source or clip
@@ -247,12 +264,12 @@ def openings(run, pair, gaps, sdk=None, *, source=None):
                 if sdk is not None and known:
                     windows.extend([start, tracks[side]])
         if sdk is not None:
-            expected = units(sentence, language)
             results = iter(recognize(sdk, NANO, language, windows))
             for row in rows:
                 if row["enrolled"]:
-                    row["cleanMatch"] = units(next(results), language) == expected
-                    row["match"] = units(next(results), language) == expected
+                    row.update(
+                        recognition(language, sentence, next(results), next(results))
+                    )
         yield from rows
 
 
@@ -300,23 +317,21 @@ def study(
                 results = iter(recognize(sdk, NANO, language, windows))
                 for row in rows:
                     if row["enrolled"]:
-                        clean, observed = next(results), next(results)
-                        row["cleanMatch"] = units(clean, language) == units(
-                            word, language
-                        )
-                        row["match"] = units(observed, language) == units(
-                            word, language
+                        row.update(
+                            recognition(language, word, next(results), next(results))
                         )
             if sdk is not None and primary_windows:
                 outputs = iter(recognize(sdk, NANO, primary_language, primary_windows))
-                expected = units(sentence, primary_language)
                 for row in rows:
                     if row["gap"] is not None:
-                        row["cleanPrimaryMatch"] = (
-                            units(next(outputs), primary_language) == expected
-                        )
-                        row["primaryMatch"] = (
-                            units(next(outputs), primary_language) == expected
+                        row.update(
+                            recognition(
+                                primary_language,
+                                sentence,
+                                next(outputs),
+                                next(outputs),
+                                primary=True,
+                            )
                         )
             yield from rows
 

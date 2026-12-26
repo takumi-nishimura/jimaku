@@ -30,10 +30,28 @@ from benchmarks.replies import (
     fingerprint,
     measure,
     openings,
+    recognition,
     recorded_clips,
     study,
     trial,
 )
+
+
+class CleanControl(unittest.TestCase):
+    def test_same_transcription_is_independent_of_the_script(self):
+        row = recognition("ja", "十時半", "10時半。", "１０時半", primary=True)
+        self.assertEqual(
+            row,
+            dict(cleanPrimaryMatch=False, primaryMatch=False, primarySameAsClean=True),
+        )
+        row = recognition("en", "Yes.", "Yes!", "")
+        self.assertEqual(row, dict(cleanMatch=True, match=False, sameAsClean=False))
+
+    def test_empty_clean_transcript_cannot_count_as_preserved(self):
+        for output in ("", "はい"):
+            row = recognition("ja", "はい", "…", output)
+            self.assertIsNone(row["sameAsClean"])
+            self.assertEqual(row["match"], bool(output))
 
 
 @unittest.skipUnless(
