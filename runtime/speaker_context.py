@@ -166,6 +166,8 @@ class VoiceProfile:
 class ReplyProfile:
     """Check short speech against short excerpts from the same enrollment."""
 
+    EXCERPT_FRAMES = 20
+
     def __init__(self, audio, vector):
         import numpy as np
 
@@ -176,9 +178,12 @@ class ReplyProfile:
         self.vector = vector
         # Cover the whole reference with twelve 400 ms excerpts. Compare
         # each one with non-neighbors to avoid counting a shifted copy.
-        starts = np.linspace(0, len(voiced) - 20, 12).astype(int)
+        starts = np.linspace(0, len(voiced) - self.EXCERPT_FRAMES, 12).astype(int)
         self.bank = np.stack(
-            [self.embed(voiced[i : i + 20].reshape(-1)) for i in starts]
+            [
+                self.embed(voiced[i : i + self.EXCERPT_FRAMES].reshape(-1))
+                for i in starts
+            ]
         )
         cross = self.bank @ self.bank.T
         support = [
@@ -189,29 +194,64 @@ class ReplyProfile:
         # degradation in the separated reply. This is a veto, not a match.
         self.minimum = max(0.0, float(sorted(support)[2]) - 0.15)
 
+    @staticmethod
+    def segment(audio, *, by_sample):
+        """Normalize the encoder input without changing the separated signal."""
+        import numpy as np
+
+        normalized = audio * (0.95 / np.max(np.abs(audio)))
+        if by_sample:
+            first, last = np.flatnonzero(np.abs(normalized) > 0.01)[[0, -1]]
+            clip = normalized[first : last + 1]
+        else:
+            active = np.flatnonzero(level(blocks(normalized)) > 0.01)
+            clip = normalized[active[0] * FRAME : (active[-1] + 1) * FRAME]
+        return clip * min(0.1 / np.sqrt(np.mean(clip**2)), 1.0)
+
     def embed(self, audio):
         import numpy as np
 
-        # Normalize only the encoder input. A quiet reply and its louder
-        # copy should not receive different support from the same excerpts.
-        normalized = audio * (0.95 / np.max(np.abs(audio)))
-        active = np.flatnonzero(level(blocks(normalized)) > 0.01)
-        segment = normalized[active[0] * FRAME : (active[-1] + 1) * FRAME]
-        segment = segment * min(0.1 / np.sqrt(np.mean(segment**2)), 1.0)
-        return self.vector(np.pad(segment, RATE // 10))
+        return self.vector(np.pad(self.segment(audio, by_sample=False), RATE // 10))
 
-    def accepts(self, audio, *, other=None):
+    def supports(self, vector, other):
+        """Check a single embedding against an enrollment and its competitor."""
         import numpy as np
 
-        if not audio.any():
-            return False
-        vector = self.embed(audio)
         scores = self.bank @ vector
         if not np.percentile(scores, 80) > self.minimum:
             return False
-        # A few close excerpts cannot outweigh a typical match to the
-        # other participant. Reuse the embedding for this comparison.
         return other is None or bool(np.median(scores) > np.median(other.bank @ vector))
+
+    def aligned(self, audio):
+        """Compare the same sound at four offsets of a 10 ms encoder hop."""
+        import numpy as np
+
+        # A frame-aligned crop can change its vote when capture starts a
+        # few samples later. Anchor on the sound itself, then cover one
+        # ECAPA hop in quarter steps. Move padding, never speech samples.
+        segment = self.segment(audio, by_sample=True)
+        pad = RATE // 10
+        hop = RATE // 100
+        for shift in range(0, hop, hop // 4):
+            shifted = np.pad(segment, (pad + shift, pad - shift))
+            yield self.vector(shifted)
+
+    def challenged(self, audio, other):
+        """A short sample needs a consistent preference for the other voice."""
+        import numpy as np
+
+        votes = sum(
+            np.median(other.bank @ v) > np.median(self.bank @ v)
+            for v in self.aligned(audio)
+        )
+        return bool(votes > 2)
+
+    def accepts(self, audio, *, other=None):
+        if not audio.any() or not self.supports(self.embed(audio), other):
+            return False
+        return other is None or all(
+            self.supports(v, other) for v in self.aligned(audio)
+        )
 
 
 def reference(audio):
@@ -777,10 +817,14 @@ class SpeakerContext:
                 count = np.count_nonzero(level(blocks(track)) > 0.002)
                 if count > 35:
                     continue
-                # Compare both banks only with the 500 ms of active speech
-                # required for a regular match. Never switch sides on a veto.
-                other = self.replies[1 - side] if count >= 25 else None
-                if not self.replies[side].accepts(track, other=other):
+                # At 500 ms the normal identification rule has enough data.
+                # Between one enrollment excerpt and that cutoff, only a
+                # majority vote for the other voice can add a veto.
+                target, other = self.replies[side], self.replies[1 - side]
+                if not target.accepts(track, other=other if count >= 25 else None) or (
+                    ReplyProfile.EXCERPT_FRAMES <= count < 25
+                    and target.challenged(track, other)
+                ):
                     adjusted[side] = 0
         return adjusted
 

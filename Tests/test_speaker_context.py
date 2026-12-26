@@ -126,7 +126,10 @@ class ContextTests(unittest.TestCase):
         other.bank = np.zeros_like(target.bank)
         other.bank[:, 0] = 0.5
         embedding = np.array([1.0, 0.0])
-        with patch.object(target, "embed", return_value=embedding) as encode:
+        with (
+            patch.object(target, "embed", return_value=embedding) as encode,
+            patch.object(target, "vector", return_value=embedding) as recheck,
+        ):
             self.assertTrue(target.accepts(self.audio))
             self.assertFalse(target.accepts(self.audio, other=other))
             other.bank[:, 0] = 0.35
@@ -134,12 +137,61 @@ class ContextTests(unittest.TestCase):
             other.bank[:, 0] = 0.3
             self.assertTrue(target.accepts(self.audio, other=other))
             self.assertEqual(encode.call_count, 4)
+            self.assertEqual(recheck.call_count, 4)
             target.minimum = 0.95
             self.assertFalse(target.accepts(self.audio, other=other))
+            self.assertEqual(recheck.call_count, 4)
 
-    def test_competing_excerpts_require_half_a_second_of_new_speech(self):
+    def test_an_unstable_vote_at_one_encoder_offset_vetoes_the_reply(self):
         np = self.np
-        for frames in (24, 25, 35, 36):
+        target, other = self.context([], []).replies
+        target.bank[:] = [1.0, 0.0]
+        other.bank[:] = [0.0, 1.0]
+        target.minimum = 0.5
+        seen = []
+        unstable = None
+
+        def vector(audio):
+            onset = np.flatnonzero(audio)[0]
+            seen.append((onset, len(audio)))
+            if onset == unstable:
+                return np.array([0.6, 0.8])
+            return np.array([1.0, 0.0])
+
+        sound = np.tile(self.audio, 3)
+        target.vector = vector
+        pad = RATE // 10
+        aligned = [(pad + k, len(sound) + 2 * pad) for k in (0, 40, 80, 120)]
+        for lead in (7, 159, 319):
+            audio = np.pad(sound, (lead, FRAME))
+            original = audio.copy()
+            seen.clear()
+            unstable = None
+            self.assertTrue(target.accepts(audio, other=other))
+            self.assertEqual(seen[1:], aligned)
+            for unstable, _ in aligned:
+                seen.clear()
+                self.assertFalse(target.accepts(audio, other=other))
+                self.assertEqual(seen[-1][0], unstable)
+            np.testing.assert_array_equal(audio, original)
+
+    def test_shorter_replies_require_a_majority_for_the_other_voice(self):
+        np = self.np
+        target, other = self.context([], []).replies
+        target.bank[:] = [1.0, 0.0]
+        other.bank[:] = [0.0, 1.0]
+        for dissent in range(5):
+            with self.subTest(dissent=dissent):
+                embeddings = [np.array([0.0, 1.0])] * dissent
+                embeddings += [np.array([1.0, 0.0])] * (4 - dissent)
+                with patch.object(target, "aligned", return_value=embeddings):
+                    self.assertEqual(target.challenged(self.audio, other), dissent > 2)
+        other.bank[:] = target.bank
+        self.assertFalse(target.challenged(self.audio, other))
+
+    def test_competing_excerpts_require_a_full_excerpt_of_new_speech(self):
+        np = self.np
+        for frames in (19, 20, 24, 25, 35, 36):
             with self.subTest(frames=frames):
                 self.audio = np.full(45 * FRAME, 0.1, np.float32)
                 self.audio[frames * FRAME :] = 0
@@ -153,7 +205,7 @@ class ContextTests(unittest.TestCase):
                 ):
                     y = context.refine(self.audio, initial, [initial])
                 np.testing.assert_array_equal(
-                    y, initial if 25 <= frames <= 35 else proposed
+                    y, initial if 20 <= frames <= 35 else proposed
                 )
                 self.assertFalse(initial.any())
 
