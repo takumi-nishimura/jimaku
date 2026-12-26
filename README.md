@@ -452,6 +452,13 @@ done
 
 重複区間では，登録者側の出力を混合前の2本の波形で最小二乗近似し，登録者と未登録者の係数を `overlap.primaryGain` と `overlap.otherGain` に示す．重複が20ミリ秒未満，片方のRMSが0.002以下，または2本を独立に測れない場合は `overlap` を `null` にする．係数は音声の聞き取りやすさを示さない．
 
+登録者2人が話している途中で第三者も話す条件は，`--intruders simultaneous` で調べる．2人だけの対照1件と，未登録者を2段階の振幅，5通りの開始時刻で加えた10件を，同じ長さと登録者の音量で比較する．`shift` は英語話者の開始からの秒数．発話者全員のRMSが0.002を超えた20ミリ秒単位の区間で，各入力の成分が2本の出力に残った係数を `coefficients` に出す．各配列は日本語側，英語側の順．全員を無音にしても `residualRatio` は下がるため，`--check-asr` で両者の文が残ったかも確認する．
+
+```sh
+uv run --no-project --python "$python" python benchmarks/isolation.py "$scratch/pair" \
+    --stream --intruders simultaneous --check-asr --speaker-context --paired
+```
+
 短い返事の保持も調べるには，同じ言葉を登録者と未登録者が発音する条件を比べる．
 
 ```sh

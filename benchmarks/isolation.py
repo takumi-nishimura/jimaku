@@ -14,7 +14,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from benchmarks.fixtures import render
 from benchmarks.isolation_asr import scores
 from runtime.isolation_worker import PACKET, Utterances
-from runtime.separate import RATE, Separator, pcm16, read_pcm, samples
+from runtime.separate import (
+    FRAME,
+    RATE,
+    Separator,
+    blocks,
+    level,
+    pcm16,
+    read_pcm,
+    samples,
+)
 from runtime.speaker_context import load_context
 
 INTRUDERS = [
@@ -216,10 +225,108 @@ def intrusion(run, source, cues, kind, sdk=None, *, paired=False):
     print(json.dumps(total))
 
 
+def overlapping_pair(cues):
+    pair = next(
+        (
+            (a, b)
+            for a, b in zip(cues, cues[1:])
+            if a["speaker"] == "a"
+            and b["speaker"] == "b"
+            and a["start"] <= b["start"] < a["end"]
+        ),
+        None,
+    )
+    if pair is None:
+        raise ValueError("the bilingual fixture needs overlapping enrolled speech")
+    return pair
+
+
+def simultaneous_inputs(source, pair):
+    """Keep the first overlapping pair fixed and add a third voice at five offsets."""
+    import numpy as np
+
+    origin = round(pair[0]["start"] * RATE) - RATE // 2
+    onset = round(pair[1]["start"] * RATE) - origin
+    stop = max(round(cue["end"] * RATE) for cue in pair) - origin
+    other = source["unknown"]
+    size = max(stop, onset + RATE + len(other)) + RATE
+    enrolled = np.zeros((2, size), np.float32)
+    for track, cue in zip(enrolled, pair, strict=True):
+        a, b = (round(cue[key] * RATE) for key in ("start", "end"))
+        track[a - origin : b - origin] = source[cue["speaker"]][a:b] / 3
+    # The two-speaker control uses exactly the same levels and duration.
+    settings = [(0, 0)] + [
+        (shift, gain) for gain in (0.5, 1.0) for shift in (-0.6, -0.3, 0.0, 0.35, 0.7)
+    ]
+    for shift, gain in settings:
+        start = onset + round(shift * RATE)
+        if start < 0:
+            raise ValueError("negative intrusion onset")
+        tracks = np.vstack((enrolled, np.zeros(size, np.float32)))
+        tracks[2, start : start + len(other)] = other * gain / 3
+        yield tracks, slice(max(stop, start), start + len(other)), shift, gain
+
+
+def simultaneous_metrics(tracks, out, exclusive):
+    """Fit both outputs jointly on frames where every participating voice is active."""
+    import numpy as np
+
+    count = 3 if tracks[2].any() else 2
+    active = np.logical_and.reduce([level(blocks(t)) > 0.002 for t in tracks[:count]])
+    use = np.repeat(active, FRAME)[: tracks.shape[1]]
+    coefficients = None
+    if use.sum() >= FRAME:
+        matrix, _, rank, _ = np.linalg.lstsq(
+            tracks[:count, use].T, out[:, use].T, rcond=None
+        )
+        if rank == count:
+            coefficients = dict(
+                zip(("a", "b", "unknown")[:count], matrix.tolist(), strict=True)
+            )
+    reference = np.linalg.norm(tracks[2, exclusive])
+    return dict(
+        simultaneousSamples=int(use.sum()),
+        coefficients=coefficients,
+        residualRatio=float(np.linalg.norm(out[:, exclusive]) / reference)
+        if reference
+        else None,
+    )
+
+
+def simultaneous(run, source, cues, sdk=None, *, paired=False):
+    """Do not count removal of all three voices as successful rejection."""
+    import numpy as np
+
+    rows, destinations, windows = [], [], []
+    pair = overlapping_pair(cues)
+    for tracks, exclusive, shift, gain in simultaneous_inputs(source, pair):
+        audio = tracks.sum(axis=0)
+        baseline = np.empty_like(tracks[:2]) if paired else None
+        out, checks = run(audio, baseline=baseline) if paired else run(audio)
+        row = simultaneous_metrics(tracks, out, exclusive)
+        row.update(shift=shift, outsideAmplitude=gain, isolationChecks=checks)
+        rows.append(row)
+        destinations.append(row)
+        windows.append(out)
+        if baseline is not None:
+            before = simultaneous_metrics(tracks, baseline, exclusive)
+            row["withoutContext"] = before
+            destinations.append(before)
+            windows.append(baseline)
+    if sdk is not None:
+        for i, (language, cue) in enumerate(zip(("ja", "en"), pair, strict=True)):
+            checked = scores(sdk, language, cue["text"], [x[i] for x in windows])
+            for row, result in zip(destinations, checked, strict=True):
+                row.setdefault("asr", {})[cue["speaker"]] = result
+    return rows
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    parser.add_argument("--intruders", choices=("varied", "short", "replies"))
+    parser.add_argument(
+        "--intruders", choices=("varied", "short", "replies", "simultaneous")
+    )
     parser.add_argument("--stream", action="store_true")
     parser.add_argument("--speaker-context", action="store_true")
     parser.add_argument(
@@ -271,6 +378,10 @@ def main() -> None:
         if "unknown" not in source:
             parser.error("--intruders requires the bilingual fixture")
         sdk = state / "speech/0.20.1" if args.check_asr else None
+        if args.intruders == "simultaneous":
+            for row in simultaneous(run, source, cues, sdk, paired=args.paired):
+                print(json.dumps(row, allow_nan=False), flush=True)
+            return
         intrusion(run, source, cues, args.intruders, sdk=sdk, paired=args.paired)
         return
 

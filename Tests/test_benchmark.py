@@ -16,7 +16,13 @@ from benchmarks.asr import errors, score, summarize, units
 from benchmarks.duplex import score as duplex_score
 from benchmarks.duplex import turn_summary
 from benchmarks.focus import score as focus_score
-from benchmarks.isolation import intrusion, overlap_gains, streaming
+from benchmarks.isolation import (
+    intrusion,
+    overlap_gains,
+    simultaneous,
+    simultaneous_metrics,
+    streaming,
+)
 from benchmarks.isolation_asr import HAAS, NANO, responses, scores
 from benchmarks.replies import (
     SETS,
@@ -34,6 +40,60 @@ from benchmarks.replies import (
     importlib.util.find_spec("numpy"), "NumPy is part of the MLX runtime"
 )
 class ReplyMeasurements(unittest.TestCase):
+    def test_three_speaker_control_retains_scale_and_distinguishes_suppression_from_separation(
+        self,
+    ):
+        import numpy as np
+
+        rng = np.random.default_rng(43)
+        signals = {
+            k: rng.uniform(-0.2, 0.2, 48000).astype(np.float32)
+            for k in ("a", "b", "unknown")
+        }
+        cues = [
+            dict(speaker="a", start=0.5, end=2.6, text="例"),
+            dict(speaker="b", start=1.3, end=2.9, text="example"),
+        ]
+        inputs = []
+
+        def run(audio, *, baseline):
+            inputs.append(audio)
+            baseline[:] = (audio, np.zeros_like(audio))
+            return np.zeros_like(baseline), []
+
+        def recognize(sdk, language, reference, windows):
+            return [{"test": not w.any()} for w in windows]
+
+        with patch("benchmarks.isolation.scores", side_effect=recognize):
+            rows = simultaneous(run, signals, cues, "dummy", paired=True)
+        self.assertEqual(len(rows), 11)
+        self.assertEqual(len({len(x) for x in inputs}), 1)
+        self.assertIsNone(rows[0]["residualRatio"])
+        self.assertNotIn("unknown", rows[0]["coefficients"])
+        for i in range(1, 6):
+            np.testing.assert_allclose(
+                inputs[i] - inputs[0], (inputs[i + 5] - inputs[0]) / 2, atol=1e-7
+            )
+        for row in rows[1:]:
+            self.assertGreater(row["simultaneousSamples"], 0)
+            self.assertTrue(row["asr"]["a"]["test"])
+            self.assertEqual(row["residualRatio"], 0)
+            before = row["withoutContext"]
+            self.assertFalse(before["asr"]["a"]["test"])
+            self.assertTrue(before["asr"]["b"]["test"])
+            self.assertAlmostEqual(before["residualRatio"], 1)
+            for key in ("a", "b", "unknown"):
+                np.testing.assert_allclose(row["coefficients"][key], [0, 0])
+                np.testing.assert_allclose(
+                    before["coefficients"][key], [1, 0], atol=1e-5
+                )
+        with self.assertRaises(ValueError):
+            simultaneous(run, signals, cues[:1], paired=True)
+        identical = np.ones((3, 1000), np.float32)
+        metrics = simultaneous_metrics(identical, identical[:2], slice(0, 0))
+        self.assertIsNone(metrics["coefficients"])
+        self.assertIsNone(metrics["residualRatio"])
+
     def test_synthetic_archive_is_reusable_for_all_trial_types_without_rendering(self):
         import numpy as np
 
