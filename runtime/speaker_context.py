@@ -128,11 +128,15 @@ class VoiceProfile:
             # do not let pitch alone delete the sentence. A detached response
             # is checked separately below, without the sentence's support.
             typical = np.median(nearest)
-            if len(times) * HOP >= 40 * FRAME and typical >= self.typical:
+            sustained = len(times) * HOP >= 40 * FRAME
+            if sustained and typical >= self.typical:
                 return True
             periods = voiced_periods(audio, times)
             if len(periods) >= max(8, len(times) / 4):
-                return pitch_agrees(self.pitch_range, periods, typical < self.lower)
+                # Local peaks in a short response are less informative than
+                # the spectrum across a longer passage.
+                threshold = self.lower if sustained else self.typical
+                return pitch_agrees(self.pitch_range, periods, typical < threshold)
         return True
 
     def withheld(self, track, *, confirm=None):

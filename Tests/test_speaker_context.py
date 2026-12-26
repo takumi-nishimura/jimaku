@@ -230,6 +230,23 @@ class ContextTests(unittest.TestCase):
         self.assertTrue(check(100, 150))
         self.assertTrue(check(110, 135, n=400))
 
+    def test_a_few_high_peaks_do_not_exempt_a_reply_from_the_pitch_check(self):
+        np = self.np
+        profile = sc.VoiceProfile(self.references[0])
+        profile.bank = np.array([[1.0, 0.0]])
+        profile.typical = 0.83
+        profile.minimum = 0.78
+        profile.pitch_range = np.array([140, 140, 140, 140, 140, 140])
+        scores = np.r_[np.full(29, 0.75), np.full(11, 0.91)]
+        frames = np.column_stack([scores, np.sqrt(1 - scores**2)])
+        with (
+            patch.object(sc, "spectral_detail", return_value=(np.arange(40), frames)),
+            patch.object(sc, "voiced_periods", return_value=np.full(40, RATE / 110)),
+        ):
+            self.assertFalse(profile.accepts(self.audio))
+            profile.typical = 0.7
+            self.assertTrue(profile.accepts(self.audio))
+
     def test_sustained_matching_speech_survives_a_register_change_but_not_a_weak_match(
         self,
     ):
