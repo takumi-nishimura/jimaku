@@ -201,6 +201,10 @@ def recorded_clips(path, pair, *, save=False):
     return lookup
 
 
+def absent_sides(side, known, paired):
+    return [i for i in range(2) if not (known if i == side else paired)]
+
+
 def measure(tracks, side, known, main, reply, exclusive):
     """Fit both clean waveforms jointly so overlap alone earns no reply credit."""
     import numpy as np
@@ -213,7 +217,7 @@ def measure(tracks, side, known, main, reply, exclusive):
     if rank != sources.shape[1]:
         raise ValueError("indistinguishable test signals")
     reference = np.linalg.norm(reply[exclusive])
-    absent = [i for i in range(2) if not (known if i == side else paired)]
+    absent = absent_sides(side, known, paired)
     return dict(
         replyGain=float(gain[0, side]),
         otherGain=float(gain[0, 1 - side]),
@@ -223,6 +227,30 @@ def measure(tracks, side, known, main, reply, exclusive):
         if not known and reference > 0
         else None,
     )
+
+
+def check_absent(sdk, side, rows, outputs):
+    """Distinguish nonzero spill from words decoded for a silent participant."""
+    batches = [[], []]
+    for row, tracks in zip(rows, outputs, strict=True):
+        row["absentASR"] = {}
+        for i in absent_sides(side, row["enrolled"], row["gap"] is not None):
+            if tracks[i].any():
+                batches[i].append((row, tracks[i]))
+    for i, batch in enumerate(batches):
+        if not batch:
+            continue
+        language = ("ja", "en")[i]
+        texts = recognize(sdk, NANO, language, [x for _, x in batch])
+        for (row, _), text in zip(batch, texts, strict=True):
+            observed = units(text, language)
+            matches = None
+            if i == side and not row["enrolled"]:
+                script = row["word"] if "word" in row else row["sentence"]
+                matches = observed == units(script, language)
+            row["absentASR"][language] = dict(
+                nonempty=bool(observed), matchesOutsider=matches
+            )
 
 
 def recognition(language, script, clean, observed, *, primary=False):
@@ -249,7 +277,7 @@ def openings(run, pair, gaps, sdk=None, *, source=None):
         language = ("ja", "en")[side]
         partner, _, _, words, _ = pair[1 - side]
         reply = source(1 - side, partner, words[0])
-        rows, windows = [], []
+        rows, windows, separated = [], [], []
         for name in (voice, *outsiders):
             known = name == voice
             first = source(side, name, sentence)
@@ -278,9 +306,12 @@ def openings(run, pair, gaps, sdk=None, *, source=None):
                         absentAudio=fit["absentAudio"],
                     )
                 )
-                if sdk is not None and known:
-                    windows.extend([start, tracks[side]])
+                if sdk is not None:
+                    separated.append(tracks)
+                    if known:
+                        windows.extend([start, tracks[side]])
         if sdk is not None:
+            check_absent(sdk, side, rows, separated)
             results = iter(recognize(sdk, NANO, language, windows))
             for row in rows:
                 if row["enrolled"]:
@@ -303,6 +334,7 @@ def study(
             rows = []
             windows = []
             primary_windows = []
+            separated = []
             for speaker in (name, *strangers):
                 known = speaker == name
                 reply = source(side, speaker, word)
@@ -325,12 +357,15 @@ def study(
                         duration=len(reply) / RATE,
                         **measure(tracks, side, known, main, last, exclusive),
                     )
-                    if known and sdk is not None:
-                        windows.extend([last, tracks[side]])
+                    if sdk is not None:
+                        separated.append(tracks)
+                        if known:
+                            windows.extend([last, tracks[side]])
                     if sdk is not None and gap is not None:
                         primary_windows.extend([main, tracks[1 - side]])
                     rows.append(row)
             if sdk is not None and windows:
+                check_absent(sdk, side, rows, separated)
                 results = iter(recognize(sdk, NANO, language, windows))
                 for row in rows:
                     if row["enrolled"]:

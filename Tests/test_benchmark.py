@@ -26,6 +26,7 @@ from benchmarks.isolation import (
 from benchmarks.isolation_asr import HAAS, NANO, responses, scores
 from benchmarks.replies import (
     SETS,
+    check_absent,
     compare,
     fingerprint,
     measure,
@@ -58,6 +59,55 @@ class CleanControl(unittest.TestCase):
     importlib.util.find_spec("numpy"), "NumPy is part of the MLX runtime"
 )
 class ReplyMeasurements(unittest.TestCase):
+    def test_absent_audio_is_checked_in_its_output_language_without_logging_text(self):
+        import numpy as np
+
+        rows = [
+            dict(enrolled=False, gap=None, word="Yes."),
+            dict(enrolled=False, gap=-0.1, word="No."),
+            dict(enrolled=True, gap=None, word="Yes."),
+            dict(enrolled=True, gap=-0.1, word="Yes."),
+            dict(enrolled=False, gap=None, word="No."),
+        ]
+        both = np.ones((2, 320))
+        calls = []
+
+        def decode(sdk, model, language, windows):
+            self.assertEqual(model, NANO)
+            calls.append((language, len(windows)))
+            return ["…", "はい"] if language == "ja" else ["Yes!", "Maybe."]
+
+        with patch("benchmarks.replies.recognize", side_effect=decode):
+            check_absent("sdk", 1, rows, [both, both, both, both, both * 0])
+        self.assertEqual(calls, [("ja", 2), ("en", 2)])
+        self.assertEqual(
+            [row["absentASR"] for row in rows],
+            [
+                dict(
+                    ja=dict(nonempty=False, matchesOutsider=None),
+                    en=dict(nonempty=True, matchesOutsider=True),
+                ),
+                dict(en=dict(nonempty=True, matchesOutsider=False)),
+                dict(ja=dict(nonempty=True, matchesOutsider=None)),
+                {},
+                {},
+            ],
+        )
+
+    def test_absent_opener_is_checked_and_missing_completions_are_rejected(self):
+        import numpy as np
+
+        rows = [dict(enrolled=False, gap=0.1, sentence="こちらです")]
+        outputs = [np.ones((2, 320))]
+        with patch("benchmarks.replies.recognize", return_value=["こちらです．"]):
+            check_absent("sdk", 0, rows, outputs)
+        self.assertEqual(
+            rows[0]["absentASR"], dict(ja=dict(nonempty=True, matchesOutsider=True))
+        )
+        with patch("benchmarks.replies.recognize", return_value=[]):
+            with self.assertRaises(ValueError):
+                check_absent("sdk", 0, rows, outputs)
+
     def test_three_speaker_control_retains_scale_and_distinguishes_suppression_from_separation(
         self,
     ):
