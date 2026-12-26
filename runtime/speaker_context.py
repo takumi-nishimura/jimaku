@@ -5,10 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 
 if __package__:
-    from .separate import FRAME, RATE, blocks, decide, level, regions
+    from .separate import FRAME, RATE, blocks, decide, level, project, regions
     from .setup_speakers import FILES, sha256
 else:
-    from separate import FRAME, RATE, blocks, decide, level, regions
+    from separate import FRAME, RATE, blocks, decide, level, project, regions
     from setup_speakers import FILES, sha256
 
 HOP = FRAME // 2
@@ -192,6 +192,33 @@ def weak_ending(audio, side, track, views, tails, certain, result):
     agreed = np.repeat(quiet.sum(axis=0) >= 2, FRAME)[: stop - end]
     use = agreed & np.logical_and.accumulate(certain[section])
     result[section][use] = np.median(candidates, axis=0)[use]
+
+
+def damp_intrusion(audio, tracks, evidence):
+    """Reapply the mixture mask only around a confirmed outside speaker."""
+    import numpy as np
+
+    present = [i for i in range(2) if tracks[i].any()]
+    if len(present) != 1:
+        return tracks
+    side = present[0]
+    outside = evidence[:, :, 2].min(axis=0)
+    if outside.max() < 0.5:
+        return tracks
+    # The activity estimate can lag the acoustic onset by a few frames.
+    # Stay inside this window and away from a possible enrolled partner.
+    upcoming = np.lib.stride_tricks.sliding_window_view(np.pad(outside, (0, 6)), 7)
+    affected = (upcoming.max(axis=1) > 0.1) & (
+        evidence[:, :, 1 - side].max(axis=0) < 0.2
+    )
+    track = tracks[side]
+    use = np.repeat(affected, HOP)[: len(audio)] & (track != 0) & (audio != 0)
+    if not use.any():
+        return tracks
+    filtered = project(audio, np.stack([track, 1.5 * (audio - track)]))[0]
+    result = tracks.copy()
+    result[side, use] = filtered[use]
+    return result
 
 
 def reconcile(tracks, views, evidence, *, audio=None, tails=()):
@@ -408,6 +435,8 @@ class SpeakerContext:
                     adjusted = self.overlap(adjusted, evidence, retry)
                 adjusted = self.reply(audio, adjusted, evidence)
                 adjusted = self.opening(audio, adjusted, evidence)
+                if len(views) > 1:
+                    adjusted = damp_intrusion(audio, adjusted, evidence)
         # A veto must not make the same samples available for re-attribution.
         for side, profile in enumerate(self.profiles):
             cut = profile.withheld(adjusted[side])

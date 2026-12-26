@@ -320,6 +320,31 @@ class ContextTests(unittest.TestCase):
         self.assertFalse(recover(0.01, high=False).any())
         self.assertFalse(recover(0.02).any())
 
+    def test_suppression_needs_both_orders_and_cannot_open_muted_samples(self):
+        np = self.np
+        x = np.full(RATE, 0.2, np.float32)
+        y = np.stack([x * 0.5, x * 0])
+        middle = slice(50 * sc.HOP, 55 * sc.HOP)
+        y[0, middle] = 0
+        evidence = np.zeros((2, 100, 3))
+        evidence[:, :, 0] = 1
+        evidence[0, 40:70, 2] = 0.9
+        self.assertIs(sc.damp_intrusion(x, y, evidence), y)
+        evidence[1, 40:70, 2] = 0.8
+        both = np.stack([x * 0.5, x * 0.5])
+        self.assertIs(sc.damp_intrusion(x, both, evidence), both)
+        evidence[0, 60:65, 1] = 0.7
+        original = y.copy()
+        result = sc.damp_intrusion(x, y, evidence)
+        np.testing.assert_array_equal(original, y)
+        np.testing.assert_array_equal(result[:, : 34 * sc.HOP], y[:, : 34 * sc.HOP])
+        np.testing.assert_array_equal(result[:, 70 * sc.HOP :], y[:, 70 * sc.HOP :])
+        partner = slice(60 * sc.HOP, 65 * sc.HOP)
+        np.testing.assert_array_equal(result[:, partner], y[:, partner])
+        self.assertTrue((result[0, 42 * sc.HOP : 45 * sc.HOP] < 0.09).all())
+        self.assertFalse(result[:, middle].any())
+        self.assertFalse(result[1].any())
+
     def test_retry_changes_only_a_contiguous_verified_overlap(self):
         np = self.np
         context = self.context([], [])
