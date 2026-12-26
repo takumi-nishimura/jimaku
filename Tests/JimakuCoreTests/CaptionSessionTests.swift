@@ -21,6 +21,26 @@ final class CaptionSessionTests: XCTestCase {
         XCTAssertTrue(windows.finish().isEmpty)
     }
 
+    func testQuietContinuationExtendsConfirmedSpeechWithoutOpeningNoiseOnlyTurns() {
+        let phrase = audio(0.3, amplitude: 0.009)
+        let pause = audio(0.3, amplitude: 0)
+        let quiet = audio(0.08, amplitude: 0.004)
+        let end = audio(1, amplitude: 0)
+        let sequence = phrase + pause + quiet + pause + phrase + end
+        var ordinary = AudioWindows(enableDrafts: false)
+        XCTAssertEqual(ordinary.append(sequence).count, 2)
+        var duplex = AudioWindows(enableDrafts: false, bridgeQuietSpeech: true)
+        XCTAssertEqual(duplex.append(sequence).count, 1)
+        XCTAssertTrue(duplex.finish().isEmpty)
+        var noise = AudioWindows(enableDrafts: false, bridgeQuietSpeech: true)
+        XCTAssertTrue(noise.append(audio(3, amplitude: 0.004)).isEmpty)
+        XCTAssertTrue(noise.finish().isEmpty)
+        var steady = AudioWindows(enableDrafts: false, bridgeQuietSpeech: true)
+        let closed = steady.append(phrase + audio(3, amplitude: 0.004))
+        XCTAssertEqual(closed.count, 1)
+        XCTAssertTrue(steady.finish().isEmpty)
+    }
+
     func testCannedClosingPhraseIsNotBlacklistedWithoutNonSpeechEvidence() {
         XCTAssertEqual(
             CaptionTextFilter.clean("ご視聴ありがとうございました。"),

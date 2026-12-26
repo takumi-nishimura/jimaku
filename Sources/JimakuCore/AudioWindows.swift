@@ -154,6 +154,7 @@ public struct AudioWindows {
     private let enableDrafts: Bool
     private let previewForcedContinuations: Bool
     private let sampleAccurateForcedBoundaries: Bool
+    private let bridgeQuietSpeech: Bool
     let incrementalRecognition: Bool
     private var droppedInput: [Range<Int>] = []
 
@@ -162,12 +163,14 @@ public struct AudioWindows {
         enableDrafts: Bool = true,
         previewForcedContinuations: Bool = false,
         sampleAccurateForcedBoundaries: Bool = true,
-        incrementalRecognition: Bool = false
+        incrementalRecognition: Bool = false,
+        bridgeQuietSpeech: Bool = false
     ) {
         self.enableDrafts = enableDrafts
         self.previewForcedContinuations = previewForcedContinuations
         self.sampleAccurateForcedBoundaries = sampleAccurateForcedBoundaries
         self.incrementalRecognition = incrementalRecognition
+        self.bridgeQuietSpeech = bridgeQuietSpeech
     }
 
     var coverageBoundary: Int {
@@ -245,6 +248,11 @@ public struct AudioWindows {
             block?.lastSpeechEnd = position
             block?.speechSamples += frame.count
             block?.newSpeech += frame.count
+        } else if bridgeQuietSpeech, let active = block, active.speechSamples >= Self.minimumSpeech,
+                  energy >= threshold * 0.5 {
+            // Use 3 dB of hysteresis only for the endpoint of confirmed speech.
+            // A low-amplitude mixdown must not trigger a new turn or a draft.
+            block?.lastSpeechEnd = position
         }
 
         guard let active = block else { return }

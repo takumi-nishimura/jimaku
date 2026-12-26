@@ -531,6 +531,7 @@ public actor CaptionSession {
         completeEnglishForcedBoundaries: Bool = false,
         completeForcedBoundaries: Bool = false,
         incrementalRecognition: Bool = false,
+        bridgeQuietSpeech: Bool = false,
         translationSettings: CaptionTranslationSettings = CaptionTranslationSettings(),
         onTiming: (@Sendable (CaptionTiming) -> Void)? = nil,
         onFinalWindow: (@Sendable (AudioWindow) -> Void)? = nil
@@ -550,7 +551,8 @@ public actor CaptionSession {
             enableDrafts: enableDrafts,
             previewForcedContinuations: previewForcedContinuations,
             sampleAccurateForcedBoundaries: forcedBoundaryRecognizer == nil,
-            incrementalRecognition: incrementalRecognition
+            incrementalRecognition: incrementalRecognition,
+            bridgeQuietSpeech: bridgeQuietSpeech
         )
         (events, eventSink) = AsyncStream.makeStream(of: CaptionEvent.self)
     }
