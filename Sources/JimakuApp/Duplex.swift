@@ -1,14 +1,25 @@
 import Foundation
+import CoreAudio
+import JimakuCore
 
 struct DuplexOptions {
     static let help = """
-    jimaku duplex (--mic | --local-input UID) (--system | --peer-input UID)
-                  [--local-channel N] [--peer-channel N] --pcm [--seconds N]
-    jimaku duplex --local-file AUDIO --peer-file AUDIO --pcm [--seconds N]
+    jimaku duplex (--mic | --local-input UID) (--system | --peer-pid PID | --peer-input UID)
+                  [--local-channel N] [--peer-channel N] (--pcm | --json) [--seconds N]
+    jimaku duplex --local-file AUDIO --peer-file AUDIO (--pcm | --json) [--seconds N]
 
     --mic pins the current default input. Channels start at 1 (default 1).
-    --system captures system playback. Use headphones to avoid acoustic echo.
+    --system captures system playback. --peer-pid captures only one playing process.
+    Use headphones to avoid acoustic echo.
     --pcm writes raw stereo PCM16LE at 16 kHz to stdout, local then peer.
+    --json translates both directions and emits JSON lines with a source side.
+      [--local-language ja|en] [--engine whispercpp|cohere|speechcpp] [--drafts] [--no-vad]
+      [--speech-model MODEL | --local-model MODEL --peer-model MODEL]
+      [--speech-stream] [--speech-device auto|cpu|gpu]
+      [--speak --local-output UID --peer-output UID [--speech-interrupt]]
+      [--speak --speech-wav NEW_DIRECTORY] (files only)
+      [--voice-reference WAV --voice-transcript TEXT_FILE] (local ja to peer en only)
+    The default local language is ja. Each output is named for its listener.
     Timing and per-channel diagnostics go to stderr. Use Ctrl+C to finish.
     """
 
@@ -16,11 +27,13 @@ struct DuplexOptions {
         case file(URL)
         case device(uid: String?, channel: Int)
         case system
+        case process(pid_t)
     }
 
     let local: Source
     let peer: Source
     let limit: Int?
+    let translation: DuplexTranslation?
     var live: Bool {
         if case .file = local { return false }
         return true
@@ -34,9 +47,10 @@ struct DuplexOptions {
         var iterator = arguments.makeIterator()
         while let key = iterator.next() {
             guard options[key] == nil else { throw JimakuError("\(key) が重複している．") }
-            if flags.contains(key) {
+            if flags.contains(key) || DuplexTranslation.flags.contains(key) {
                 options[key] = ""
-            } else if values.contains(key), let value = iterator.next(), !value.isEmpty, !value.hasPrefix("--") {
+            } else if values.contains(key) || key == "--peer-pid" || DuplexTranslation.values.contains(key),
+                      let value = iterator.next(), !value.isEmpty, !value.hasPrefix("--") {
                 options[key] = value
             } else {
                 throw JimakuError("duplex の引数を確認する．jimaku duplex --help")
@@ -49,15 +63,21 @@ struct DuplexOptions {
             }
             return value
         }
-        guard options["--pcm"] != nil else { throw JimakuError("同期した音声を出力するには --pcm を指定する．") }
+        let translating = options["--json"] != nil
+        guard (options["--pcm"] != nil) != translating else {
+            throw JimakuError("--pcm または --json を指定する．")
+        }
+        let extra = options.filter { DuplexTranslation.flags.contains($0.key) || DuplexTranslation.values.contains($0.key) }
+        guard translating || extra.isEmpty else { throw JimakuError("通訳の設定は --json 専用です．") }
         limit = try number("--seconds", maximum: 86_400).map { $0 * AudioPair.rate }
         let localChannel = try number("--local-channel", maximum: 65_535)
         let peerChannel = try number("--peer-channel", maximum: 65_535)
         let mic = options["--mic"] != nil, system = options["--system"] != nil
+        let pid = try number("--peer-pid", maximum: Int(pid_t.max)).map { pid_t($0) }
         let a = options["--local-input"], b = options["--peer-input"]
         if options["--local-file"] != nil || options["--peer-file"] != nil {
             guard let first = options["--local-file"], let second = options["--peer-file"],
-                  !mic, !system, a == nil, b == nil, localChannel == nil, peerChannel == nil else {
+                  !mic, !system, pid == nil, a == nil, b == nil, localChannel == nil, peerChannel == nil else {
                 throw JimakuError("ファイル入力には --local-file と --peer-file だけを組み合わせる．")
             }
             let left = URL(fileURLWithPath: first), right = URL(fileURLWithPath: second)
@@ -69,17 +89,34 @@ struct DuplexOptions {
             local = .file(left)
             peer = .file(right)
         } else {
-            guard mic != (a != nil), system != (b != nil), !system || peerChannel == nil else {
+            guard mic != (a != nil), [system, pid != nil, b != nil].filter({ $0 }).count == 1,
+                  b != nil || peerChannel == nil else {
                 throw JimakuError("自分の入力と相手の入力を1つずつ指定する．jimaku duplex --help")
             }
             local = .device(uid: a, channel: localChannel ?? 1)
-            peer = system ? .system : .device(uid: b, channel: peerChannel ?? 1)
+            if let pid { peer = .process(pid) }
+            else { peer = system ? .system : .device(uid: b, channel: peerChannel ?? 1) }
             guard local != peer else { throw JimakuError("入力デバイスまたはチャンネルを分ける．") }
         }
+        translation = translating ? try DuplexTranslation(extra, files: options["--local-file"] != nil,
+                                                           inputUIDs: [a, b].compactMap { $0 }) : nil
+    }
+
+    struct Inputs {
+        let local: SpeechDevice?
+        let peer: SpeechDevice?
+        let process: AudioObjectID?
     }
 
     @MainActor
-    func open() throws -> PairedInput {
+    func resolveInputs() throws -> Inputs {
+        var process: AudioObjectID?
+        if case .process(let pid) = peer {
+            guard pid != getpid(), let id = SpeechDevice.processID(for: pid) else {
+                throw JimakuError("指定したプロセスの再生音声が見つからない．音声の再生を開始してPIDを確認する．")
+            }
+            process = id
+        }
         let inputs = live ? try SpeechDevice.inputs() : []
         func resolve(_ source: Source) throws -> SpeechDevice? {
             guard case let .device(uid, channel) = source else { return nil }
@@ -90,22 +127,37 @@ struct DuplexOptions {
             return device
         }
         let x = try resolve(local), y = try resolve(peer)
+        try translation?.validateRoutes(inputs: [x, y].compactMap { $0 })
         if let x, let y, x.id == y.id, case .device(_, let a) = local,
            case .device(_, let b) = peer, a == b {
             throw JimakuError("同一の入力チャンネルは両側に使用できない．")
+        }
+        return Inputs(local: x, peer: y, process: process)
+    }
+
+    @MainActor
+    func open(_ devices: Inputs) throws -> PairedInput {
+        if case .process(let pid) = peer {
+            guard let id = devices.process, SpeechDevice.processID(for: pid) == id else {
+                throw JimakuError("準備中に指定した再生プロセスが変わった．")
+            }
         }
         func make(_ source: Source, _ device: SpeechDevice?) throws -> any AudioInput {
             switch source {
             case .file(let url): return try FileAudio(url: url, realtime: false, alignEnd: true)
             case .device(_, let channel):
-                guard let device else { throw JimakuError("音声入力が見つからない．") }
+                guard let device, try SpeechDevice.inputs().contains(where: { $0.id == device.id && $0.uid == device.uid })
+                else { throw JimakuError("音声入力が見つからない．") }
                 return try DeviceInput(device: device, channel: channel)
-            case .system: return try SystemAudio()
+            case .system: return try SystemAudio(excludePlayback: translation?.local.speak == true)
+            case .process:
+                guard let id = devices.process else { throw JimakuError("再生プロセスが見つからない．") }
+                return try SystemAudio(onlyProcess: id)
             }
         }
-        let first = try make(local, x)
+        let first = try make(local, devices.local)
         do {
-            return try PairedInput(local: first, peer: make(peer, y), live: live)
+            return try PairedInput(local: first, peer: make(peer, devices.peer), live: live)
         } catch {
             first.stop()
             throw error
@@ -118,6 +170,8 @@ final class DuplexRun {
     private let options: DuplexOptions
     private var input: PairedInput?
     private var interrupted = false
+    private var channels: [TranslationChannel] = []
+    private var failure: Error?
 
     init(_ options: DuplexOptions) { self.options = options }
 
@@ -129,7 +183,7 @@ final class DuplexRun {
                 guard let self else { return }
                 if self.interrupted { exit(130) }
                 self.interrupted = true
-                self.input?.stop()
+                self.stop()
             }
             source.resume()
             return source
@@ -139,22 +193,84 @@ final class DuplexRun {
             signals.forEach { $0.cancel() }
         }
         do {
-            guard isatty(STDOUT_FILENO) == 0 else {
-                throw JimakuError("--pcm の標準出力はパイプまたはファイルに接続する．")
-            }
-            let source = try options.open()
-            input = source
-            let timing = try await source.read(limit: options.limit) { pair in
-                try FileHandle.standardOutput.write(contentsOf: pair.pcm)
-            }
+            let timing = try await stream()
+            if let failure { throw failure }
             var data = try JSONEncoder().encode(timing)
             data.append(10)
             try FileHandle.standardError.write(contentsOf: data)
-            return interrupted ? 130 : 0
         } catch {
-            if interrupted { return 130 }
-            printError(error.localizedDescription)
+            if failure == nil { failure = error }
+        }
+        stop()
+        for channel in channels { await channel.close() }
+        if interrupted { return 130 }
+        if let failure {
+            printError(failure.localizedDescription)
             return 1
         }
+        return 0
+    }
+
+    private func stop() {
+        input?.stop()
+        for channel in channels { channel.stop() }
+    }
+
+    private func stream() async throws -> PairTiming {
+        guard options.translation != nil || isatty(STDOUT_FILENO) == 0 else {
+            throw JimakuError("--pcm の標準出力はパイプまたはファイルに接続する．")
+        }
+        let devices = try options.resolveInputs()
+        guard let config = options.translation else {
+            let source = try options.open(devices)
+            input = source
+            return try await source.read(limit: options.limit) { pair in
+                try FileHandle.standardOutput.write(contentsOf: pair.pcm)
+            }
+        }
+        if let directory = config.directory {
+            _ = try SessionDestination.directory(directory).create(startedAt: Date())
+        }
+        let local = try TranslationChannel(side: .local, config: config)
+        let peer = try TranslationChannel(side: .peer, config: config)
+        channels = [local, peer]
+        let state = RuntimePaths.resolveStateDirectory()
+        for channel in channels {
+            try await channel.prepare(state: state) { [weak self] error in
+                guard let self, self.failure == nil else { return }
+                self.failure = error
+                self.stop()
+            }
+            if interrupted { throw CancellationError() }
+        }
+        guard let left = local.session, let right = peer.session else {
+            throw JimakuError("双方向通訳の準備が完了しなかった．")
+        }
+        let source = try options.open(devices)
+        input = source
+        try FileHandle.standardError.write(contentsOf: Data("{\"duplex\":\"ready\"}\n".utf8))
+        let start = ContinuousClock.now
+        let realtime = options.live || config.local.enableDrafts
+        let timing = try await source.read(limit: options.limit) { pair in
+            if let failure { throw failure }
+            if interrupted { throw CancellationError() }
+            if !options.live && realtime {
+                let seconds = Double(pair.start + pair.local.count) / Double(AudioPair.rate)
+                try await ContinuousClock().sleep(until: start.advanced(by: .seconds(seconds)))
+            }
+            if realtime {
+                await left.append(pair.local)
+                await right.append(pair.peer)
+            } else {
+                async let a: Void = left.appendOffline(pair.local)
+                async let b: Void = right.appendOffline(pair.peer)
+                _ = await (a, b)
+            }
+        }
+        if let failure { throw failure }
+        async let a: Void = local.finish()
+        async let b: Void = peer.finish()
+        _ = try await (a, b)
+        return timing
     }
 }

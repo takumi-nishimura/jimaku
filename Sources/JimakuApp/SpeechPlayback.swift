@@ -87,7 +87,14 @@ struct SpeechDevice: Encodable {
     }
 
     static func ownProcess() throws -> AudioObjectID {
-        var pid = getpid()
+        guard let process = processID(for: getpid()) else {
+            throw JimakuError("合成音声をシステム音声の取得対象から除外できなかった．")
+        }
+        return process
+    }
+
+    static func processID(for id: pid_t) -> AudioObjectID? {
+        var pid = id
         var process = AudioObjectID(kAudioObjectUnknown)
         var property = address(kAudioHardwarePropertyTranslatePIDToProcessObject)
         var size = UInt32(MemoryLayout.size(ofValue: process))
@@ -95,9 +102,7 @@ struct SpeechDevice: Encodable {
             AudioObjectID(kAudioObjectSystemObject), &property, UInt32(MemoryLayout.size(ofValue: pid)),
             &pid, &size, &process
         )
-        guard result == noErr, process != kAudioObjectUnknown else {
-            throw JimakuError("合成音声をシステム音声の取得対象から除外できなかった．")
-        }
+        guard result == noErr, process != kAudioObjectUnknown else { return nil }
         return process
     }
 }

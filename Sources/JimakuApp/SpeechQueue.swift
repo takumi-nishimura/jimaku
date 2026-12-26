@@ -23,7 +23,7 @@ final class SpeechQueue {
     private var pending: [Entry] = []
     private var active: SpeechRequest?
     private var drain: Task<Void, Never>?
-    private var failure: Error?
+    private(set) var failure: Error?
     private var interrupted = false
     private var stopped = false
     private let interrupt: Bool

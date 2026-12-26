@@ -1165,6 +1165,119 @@ for line in sys.stdin:
         )
         return repo, state, binary, resources
 
+    def test_duplex_keeps_simultaneous_requests_and_spoken_replies_on_their_side(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            repo, state, binary, resources = self.make_translation_bundle(root)
+            translator = resources / "translate.py"
+            translator.write_text(
+                translator.read_text().replace(
+                    '"TRANSLATION_SENTINEL"',
+                    'request["sourceLanguage"] + "-" + request["targetLanguage"]',
+                )
+            )
+            directory = state / "speech/0.20.1"
+            directory.mkdir(parents=True)
+            for model in ("qwen3-tts-0.6b", "irodori-tts-v5-pdd4"):
+                (directory / (model + ".gguf")).touch()
+            worker = directory / "speech"
+            worker.write_text("""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+english = "qwen3" in Path(sys.argv[2]).name
+language, rate, expected = ("en", 24000, "ja-en") if english else ("ja", 48000, "en-ja")
+print(json.dumps(dict(type="ready", protocol=4, version="0.20.1",
+                      model=dict(task="synthesis", sample_rate=rate))), flush=True)
+for line in sys.stdin:
+    request = json.loads(line)
+    assert request["language"] == language and request["text"] == expected
+    assert request["id"] == "1"
+    with Path(sys.argv[2]).with_suffix(".requests").open("a") as trace:
+        trace.write(line)
+    print(json.dumps(dict(type="chunk", id="1", seq=0, pcm="AQI=" if english else "AwQ=")), flush=True)
+    print(json.dumps(dict(type="end", id="1", samples=1, stop="complete")), flush=True)
+""")
+            worker.chmod(0o700)
+            a, b = root / "a.wav", root / "b.wav"
+            self.write_test_audio(a)
+            self.write_test_audio(b)
+
+            def run(*extra):
+                return subprocess.run(
+                    [
+                        binary,
+                        "duplex",
+                        "--local-file",
+                        a,
+                        "--peer-file",
+                        b,
+                        "--engine",
+                        "cohere",
+                        "--json",
+                        *extra,
+                    ],
+                    env={
+                        **os.environ,
+                        "JIMAKU_STATE": str(state),
+                        "PYTHONPATH": str(repo),
+                    },
+                    text=True,
+                    capture_output=True,
+                    timeout=15,
+                )
+
+            output = root / "out"
+            result = run("--speak", "--speech-wav", output)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            complete = [
+                event
+                for line in result.stdout.splitlines()
+                if (event := json.loads(line))["caption"]["translationComplete"]
+            ]
+            self.assertCountEqual(
+                [
+                    (e["side"], e["from"], e["to"], e["caption"]["translation"])
+                    for e in complete
+                ],
+                [("local", "ja", "en", "ja-en"), ("peer", "en", "ja", "en-ja")],
+            )
+            self.assertEqual(len(list(directory.glob("*.requests"))), 2)
+            for trace in directory.glob("*.requests"):
+                self.assertEqual(len(trace.read_text().splitlines()), 1)
+            for name, rate, frame in (
+                ("to-peer/000001-en.wav", 24000, b"\x01\x02"),
+                ("to-local/000001-ja.wav", 48000, b"\x03\x04"),
+            ):
+                with wave.open(str(output / name)) as stream:
+                    self.assertEqual(stream.getframerate(), rate)
+                    self.assertEqual(stream.readframes(1), frame)
+            self.assertNotEqual(run("--speak", "--speech-wav", output).returncode, 0)
+            self.assertNotEqual(
+                run("--speak", "--local-output", "x", "--peer-output", "y").returncode,
+                0,
+            )
+            with wave.open(str(a), "wb") as stream:
+                stream.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+                stream.writeframes(bytes(32000))
+            result = run("--local-language", "en")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                {
+                    (e["side"], e["to"])
+                    for e in map(json.loads, result.stdout.splitlines())
+                },
+                {("peer", "en")},
+            )
+            translator.write_text(
+                translator.read_text().replace(
+                    'if request.get("cancel"):',
+                    'if request["sourceLanguage"] == "en": raise SystemExit(9)\n    if request.get("cancel"):',
+                )
+            )
+            failure = run()
+            self.assertNotEqual(failure.returncode, 0)
+            self.assertIn("peer", failure.stderr)
+
     def test_speech_requires_translation_and_does_not_mix_sinks(self):
         for args, expected in (
             (("--speak", "--to", "off"), "--speak"),

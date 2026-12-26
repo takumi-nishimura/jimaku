@@ -73,7 +73,7 @@ private final class MachineReadableReporter {
     }
 }
 
-private struct LiveOptions {
+struct LiveOptions {
     var source = "auto"
     var target: String? = "ja"
     var engine: ASREngine = .whispercpp

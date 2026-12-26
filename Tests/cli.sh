@@ -65,6 +65,8 @@ expect "$(printf 'launched\n<--engine>\n<cohere>\n<--draft-model>\n<nano>')" \
 expect "$(printf 'launched\n<--engine>\n<whispercpp>')" --engine whispercpp
 expect "$(printf 'launched\n<--translate-final-only>')" --translate-final-only
 expect "$(printf 'launched\n<--machine-readable>')" --machine-readable
+expect "$(printf 'launched\n<duplex>\n<--mic>\n<--system>\n<--json>')" duplex --mic --system --json
+expect "$(printf 'launched\n<--list-input-devices>')" --list-input-devices
 "$cli" --help | grep -Fqx 'Live captions and two-way English–Japanese translation for macOS'
 "$cli" --help | grep -Fq -- '[--draft-model MODEL]'
 "$cli" --help | grep -Fq -- '[--engine whispercpp|cohere|speechcpp]'

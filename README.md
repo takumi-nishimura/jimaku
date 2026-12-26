@@ -112,6 +112,36 @@ jimaku --translate-final-only       # Translate only finalized captions to reduc
 - ファイルはそれぞれの先頭を時刻0としてモノラルに変換し，短い側の末尾を無音で埋める．録音時刻が異なるファイルはあらかじめ先頭を揃える．
 - 終了時に標準エラーへ出力するJSONで，総フレーム数 `frames` と，左右別の先頭補完 `leadFrames`，欠落補完 `gapFrames`，重複除去 `trimmedFrames`，1サンプルの補正 `repeatedFrames`，末尾補完 `tailFrames`，最大振幅 `peak` を確認できる．
 
+### 日英を双方向に通訳する（実験用）
+
+`duplex --json` はローカル側の日本語を英語に，相手側の英語を日本語に訳す．逆にするには `--local-language en` を指定する．発話の重なりを保ったまま方向ごとに認識し，確定した原文を翻訳する．
+
+```sh
+./jimaku duplex --local-file me.wav --peer-file other.wav --json
+./jimaku duplex --mic --system --json
+./jimaku duplex --local-input "$MY_MIC" --peer-pid "$CALL_AUDIO_PID" --json \
+    --engine speechcpp --local-model haas-ja-v1.5 --peer-model nemotron-3.5-asr-streaming-0.6b \
+    --speech-stream --drafts
+```
+
+- 会議アプリの音声に絞る場合は，実際に再生しているプロセスのPIDを指定する．ブラウザなどではウィンドウを表示するプロセスと異なることがある．指定PIDの音声を開けない場合にシステム全体へは切り替えない．[Core Audioのプロセスタップ](https://developer.apple.com/documentation/coreaudio/capturing-system-audio-with-core-audio-taps)を使うため，macOSのシステムオーディオ録音の許可が必要になる．
+- モデルの準備後に入力を開き，標準エラーに `{"duplex":"ready"}` を出す．両方向で独立した認識・翻訳プロセスを使うため，片方向の字幕よりもメモリが必要になる．`--engine` の既定は `whispercpp`．両方に同じspeech.cppモデルを使う場合は `--engine speechcpp --speech-model cohere-transcribe-2.0-nano` などを指定する．
+- 標準出力はJSONLで，`side` は入力元（`local` または `peer`），`from` と `to` は言語，`caption` は字幕．`side` と `caption.block` の組で更新をまとめる．`caption.stage` が `final` かつ `caption.translationComplete` が真のときに訳が確定する．`--drafts` を付けると暫定原文も出る．ファイル入力ではこの場合だけ実時間で流す．
+
+読み上げには両言語のモデルを準備し，最初にファイルで送り先を確認する．
+
+```sh
+./jimaku setup-speech qwen3-tts-0.6b irodori-tts-v5-pdd4
+./jimaku duplex --local-file me.wav --peer-file other.wav --json --speak --speech-wav ./translated
+./jimaku --list-output-devices
+./jimaku duplex --local-input "$MY_MIC" --peer-pid "$CALL_AUDIO_PID" --json --speak \
+    --local-output "$HEADPHONES" --peer-output "$VIRTUAL_MIC"
+```
+
+- ファイル通訳は新しいディレクトリの `to-local/` に自分が聞く訳，`to-peer/` に相手が聞く訳を書き出す．既存パスへの書き込みやデバイスへの再生は行わない．
+- ライブでは会議アプリの入力に `$VIRTUAL_MIC` に対応する仮想デバイスを選び，アプリの再生先をヘッドホンにする．`--local-output` は自分が聞く出力，`--peer-output` は相手が聞く出力．2つの出力UIDは互いに異なり，入力デバイスとも重ならないようにする．`--system` で読み上げる際はJimaku自身の再生を取得から除く．スピーカーからマイクへの音響的な回り込みは残る．
+- `--speech-interrupt` は同じ方向の古い読み上げだけを打ち切る．`--voice-reference` と `--voice-transcript` はローカル側が日本語のときだけ使える．入力を話者本人の声に限定できる場合に使用する．
+
 ### 訳文を読み上げる
 
 入力と翻訳は従来のモデルを使える．読み上げは明示的に `--speak` を付けたときだけ有効になる．まずファイルで出力と内容を確かめる．
