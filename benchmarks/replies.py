@@ -10,6 +10,7 @@ import sys
 from collections import deque
 from functools import cache, partial
 from pathlib import Path
+from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -142,6 +143,47 @@ def fingerprint(audio):
     return hashlib.sha256(pcm16(audio).tobytes()).hexdigest()
 
 
+def recorded_clips(path, pair, *, save=False):
+    """Freeze one synthetic cast and its phrases. Never substitute a fresh rendering."""
+    keys = []
+    for i, (name, reference, sentence, words, others) in enumerate(pair):
+        keys.append((i, name, reference))
+        keys.extend(
+            (i, voice, line) for voice in (name, *others) for line in (sentence, *words)
+        )
+    manifest = json.dumps(
+        dict(rate=RATE, format="s16le", clips=keys), ensure_ascii=False
+    ).encode()
+    names = [f"{i:03}.pcm" for i in range(len(keys))]
+    if save:
+        if path.exists():
+            raise FileExistsError(path)
+        buffers = [pcm16(clip(*key)).tobytes() for key in keys]
+        with ZipFile(path, "x") as archive:
+            archive.writestr("manifest.json", manifest)
+            for name, data in zip(names, buffers, strict=True):
+                archive.writestr(name, data)
+
+    catalog = {}
+    with ZipFile(path) as archive:
+        if (
+            archive.namelist() != ["manifest.json", *names]
+            or archive.getinfo("manifest.json").file_size != len(manifest)
+            or archive.read("manifest.json") != manifest
+        ):
+            raise ValueError("synthetic clip set differs")
+        for key, name in zip(keys, names, strict=True):
+            size = archive.getinfo(name).file_size
+            if not 0 < size <= 2 * RATE * 30 or size % 2:
+                raise ValueError("invalid synthetic PCM length")
+            catalog[key] = samples(archive.read(name))
+
+    def lookup(side, voice, text):
+        return catalog[side, voice, text]
+
+    return lookup
+
+
 def measure(tracks, side, known, main, reply, exclusive):
     """Fit both clean waveforms jointly so overlap alone earns no reply credit."""
     import numpy as np
@@ -166,16 +208,17 @@ def measure(tracks, side, known, main, reply, exclusive):
     )
 
 
-def openings(run, pair, gaps, sdk=None):
+def openings(run, pair, gaps, sdk=None, *, source=None):
     """Swap the opening voice, keeping the reply and its timing unchanged."""
+    source = source or clip
     for side, (voice, _, sentence, _, outsiders) in enumerate(pair):
         language = ("ja", "en")[side]
         partner, _, _, words, _ = pair[1 - side]
-        reply = clip(1 - side, partner, words[0])
+        reply = source(1 - side, partner, words[0])
         rows, windows = [], []
         for name in (voice, *outsiders):
             known = name == voice
-            first = clip(side, name, sentence)
+            first = source(side, name, sentence)
             for gap in (None, gaps[0], gaps[2]):
                 if gap is None:
                     audio, second, start, exclusive = trial(None, first, None)
@@ -213,11 +256,14 @@ def openings(run, pair, gaps, sdk=None):
         yield from rows
 
 
-def study(run, pair, gaps, sdk=None, *, all_offsets=False, quiet_replies=False):
+def study(
+    run, pair, gaps, sdk=None, *, all_offsets=False, quiet_replies=False, source=None
+):
+    source = source or clip
     for side, (name, _, _, words, strangers) in enumerate(pair):
         language = ("ja", "en")[side]
         voice, _, sentence, _, _ = pair[1 - side]
-        first = clip(1 - side, voice, sentence)
+        first = source(1 - side, voice, sentence)
         primary_language = ("ja", "en")[1 - side]
         for word in words:
             rows = []
@@ -225,7 +271,7 @@ def study(run, pair, gaps, sdk=None, *, all_offsets=False, quiet_replies=False):
             primary_windows = []
             for speaker in (name, *strangers):
                 known = speaker == name
-                reply = clip(side, speaker, word)
+                reply = source(side, speaker, word)
                 if quiet_replies:
                     reply = reply * 0.5
                 # Keep the original fast sweep. Optionally test every
@@ -321,6 +367,17 @@ def main():
     for name in sorted(SETS.keys() - {"base"}):
         group.add_argument(f"--{name}", dest="pair", action="store_const", const=name)
     parser.set_defaults(pair="base")
+    archive = parser.add_mutually_exclusive_group()
+    archive.add_argument(
+        "--save-clips",
+        type=Path,
+        help="write all synthetic clips to a new ZIP before the run",
+    )
+    archive.add_argument(
+        "--load-clips",
+        type=Path,
+        help="reuse an existing synthetic ZIP without calling say",
+    )
     parser.add_argument("--openings", action="store_true")
     parser.add_argument(
         "--all-offsets",
@@ -347,7 +404,10 @@ def main():
         )
     )
     pair, gaps = SETS[args.pair]
-    refs = [clip(i, voice, text) for i, (voice, text, *_) in enumerate(pair)]
+    source = clip
+    if path := args.save_clips or args.load_clips:
+        source = recorded_clips(path, pair, save=args.save_clips is not None)
+    refs = [source(i, voice, text) for i, (voice, text, *_) in enumerate(pair)]
     reference_ids = [fingerprint(x) for x in refs]
     model = Separator(state.resolve() / "models", refs)
     refine = (
@@ -357,10 +417,13 @@ def main():
     )
     sdk = state / "speech/0.20.1" if args.check_asr else None
     evaluate = (
-        openings
+        partial(openings, source=source)
         if args.openings
         else partial(
-            study, all_offsets=args.all_offsets, quiet_replies=args.quiet_replies
+            study,
+            all_offsets=args.all_offsets,
+            quiet_replies=args.quiet_replies,
+            source=source,
         )
     )
     if args.paired:

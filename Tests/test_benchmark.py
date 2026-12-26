@@ -24,6 +24,7 @@ from benchmarks.replies import (
     fingerprint,
     measure,
     openings,
+    recorded_clips,
     study,
     trial,
 )
@@ -33,6 +34,37 @@ from benchmarks.replies import (
     importlib.util.find_spec("numpy"), "NumPy is part of the MLX runtime"
 )
 class ReplyMeasurements(unittest.TestCase):
+    def test_synthetic_archive_is_reusable_for_all_trial_types_without_rendering(self):
+        import numpy as np
+
+        pair, gaps = SETS["challenge"]
+        rng = np.random.default_rng(72)
+
+        def synth(*args):
+            return rng.integers(-4000, 4001, 9000).astype(np.float32) / 32768
+
+        def silent(x):
+            return np.zeros((2, len(x)))
+
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch) / "synthetic.zip"
+            with patch("benchmarks.replies.clip", side_effect=synth):
+                first = recorded_clips(path, pair, save=True)
+            with patch("benchmarks.replies.clip", side_effect=AssertionError):
+                second = recorded_clips(path, pair)
+                with self.assertRaises(FileExistsError):
+                    recorded_clips(path, pair, save=True)
+                with self.assertRaisesRegex(ValueError, "clip set"):
+                    recorded_clips(path, SETS["base"][0])
+                for i, (name, text, *_) in enumerate(pair):
+                    np.testing.assert_array_equal(
+                        first(i, name, text), second(i, name, text)
+                    )
+                for evaluate in (study, openings):
+                    a = list(evaluate(silent, pair, gaps, source=first))
+                    b = list(evaluate(silent, pair, gaps, source=second))
+                    self.assertEqual(a, b)
+
     def test_synthetic_ids_match_pcm16_precision_and_channel_order(self):
         import numpy as np
 
