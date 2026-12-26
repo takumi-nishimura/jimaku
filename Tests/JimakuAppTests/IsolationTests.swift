@@ -38,7 +38,7 @@ final class IsolationTests: XCTestCase {
 
     private func record(_ values: [String: Any] = [:]) throws -> IsolationCursor.Message {
         var message: [String: Any] = ["type": "audio", "seq": 0, "start": 0, "count": 0,
-                                      "pcm": "", "held": [], "windows": 0, "forced": 0]
+                                      "pcm": "", "held": [], "checks": [], "windows": 0, "forced": 0]
         message.merge(values) { _, new in new }
         return try JSONDecoder().decode(IsolationCursor.Message.self, from: JSONSerialization.data(withJSONObject: message))
     }
@@ -63,7 +63,7 @@ final class IsolationTests: XCTestCase {
 
     func testRejectsDriftSpuriousAudioAndInvalidHeldIntervals() throws {
         for args: [String: Any] in [
-            ["seq": 1], ["start": 1], ["count": -1], ["count": 1], ["forced": 1],
+            ["seq": 1], ["start": 1], ["count": -1], ["count": 1], ["forced": 1], ["checks": NSNull()],
             ["count": 2, "pcm": Data(count: 8).base64EncodedString()],
             ["count": 1, "pcm": Data(count: 4).base64EncodedString(), "held": [[1, 2]]],
             ["count": 1, "pcm": Data([1, 0, 1, 0]).base64EncodedString(), "held": [[0, 1]]]
@@ -75,6 +75,40 @@ final class IsolationTests: XCTestCase {
         var cursor = IsolationCursor()
         XCTAssertNil(try cursor.accept(record(), inputCount: 2, final: false))
         XCTAssertThrowsError(try cursor.accept(record(["type": "end", "seq": 1]), inputCount: 0, final: true))
+    }
+
+    func testRechecksCoverTheWholeWindowEvenIfACaptionEndsEarly() throws {
+        var cursor = IsolationCursor()
+        for i in 0..<25 {
+            XCTAssertNil(try cursor.accept(record(["seq": i]), inputCount: 1_280, final: false))
+        }
+        let span = IsolationCheck(start: 0, end: 32_000, local: 16_000, peer: 0)
+        func reply(_ checks: [IsolationCheck], windows: Int = 1) throws -> IsolationCursor.Message {
+            let data = try JSONEncoder().encode(checks)
+            return try record(["seq": 25, "type": "end", "count": 32_000, "windows": windows,
+                               "pcm": Data(count: 128_000).base64EncodedString(),
+                               "checks": JSONSerialization.jsonObject(with: data)])
+        }
+        for invalid in [
+            IsolationCheck(start: -1, end: 32_000, local: 0, peer: 0),
+            IsolationCheck(start: 0, end: 32_001, local: 0, peer: 0),
+            IsolationCheck(start: 0, end: 31_999, local: 0, peer: 0),
+            IsolationCheck(start: 0, end: 32_000, local: 32_001, peer: 0),
+            IsolationCheck(start: 0, end: 32_000, local: 0, peer: -1)
+        ] {
+            XCTAssertThrowsError(try cursor.accept(reply([invalid]), inputCount: 0, final: true))
+        }
+        XCTAssertThrowsError(try cursor.accept(reply([span], windows: 0), inputCount: 0, final: true))
+        XCTAssertThrowsError(try cursor.accept(reply([span, span], windows: 2), inputCount: 0, final: true))
+        XCTAssertNil(cursor.checks(start: 1, end: 2))
+        XCTAssertEqual(cursor.sequence, 25)
+        XCTAssertNotNil(try cursor.accept(reply([span]), inputCount: 0, final: true))
+        XCTAssertEqual(cursor.checks(start: 1.2, end: 1.8), [span])
+        XCTAssertNil(cursor.checks(start: 2, end: 2.5))
+        let timing = try XCTUnwrap(cursor.report(PairTiming(frames: 32_000)).isolation)
+        XCTAssertEqual(timing.recheckedWindows, 1)
+        XCTAssertEqual(timing.disputedLocalFrames, 16_000)
+        XCTAssertEqual(timing.disputedPeerFrames, 0)
     }
 
     func testMonoInputGapsArePaddedOnlyOnce() throws {

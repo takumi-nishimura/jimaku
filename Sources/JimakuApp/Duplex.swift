@@ -310,8 +310,8 @@ final class DuplexRun {
         if let directory = config.directory {
             _ = try SessionDestination.directory(directory).create(startedAt: Date())
         }
-        let local = try TranslationChannel(side: .local, config: config)
-        let peer = try TranslationChannel(side: .peer, config: config)
+        let local = try TranslationChannel(side: .local, config: config, isolation: isolation)
+        let peer = try TranslationChannel(side: .peer, config: config, isolation: isolation)
         channels = [local, peer]
         let fail: (Error) -> Void = { [weak self] error in
             guard let self, self.failure == nil else { return }

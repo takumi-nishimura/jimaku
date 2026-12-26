@@ -18,6 +18,7 @@ final class TranslationChannel {
     private struct Update: Encodable {
         let side: Side
         let estimated: Bool?
+        let isolationChecks: [IsolationCheck]?
         let from: CaptionLanguage
         let to: CaptionLanguage
         let caption: Caption
@@ -38,6 +39,7 @@ final class TranslationChannel {
 
     private let side: Side
     private let estimated: Bool
+    private let isolation: IsolationWorker?
     private let turnTaking: Bool
     private let captionSettings: CaptionTranslationSettings
     private var decisionSample = 0
@@ -53,9 +55,10 @@ final class TranslationChannel {
     private var cleanup: Task<Void, Never>?
     private(set) var session: CaptionSession?
 
-    init(side: Side, config: DuplexTranslation) throws {
+    init(side: Side, config: DuplexTranslation, isolation: IsolationWorker?) throws {
         self.side = side
         estimated = config.estimated
+        self.isolation = isolation
         turnTaking = config.turnTaking
         captionSettings = config.captionSettings
         options = side == .local ? config.local : config.peer
@@ -114,7 +117,9 @@ final class TranslationChannel {
                 do {
                     switch event {
                     case .caption(let caption):
+                        let checks = self.isolation?.checks(start: caption.start, end: caption.end)
                         try Self.emit(Update(side: self.side, estimated: self.estimated ? true : nil,
+                                             isolationChecks: checks,
                                              from: self.from, to: self.to, caption: caption), to: .standardOutput)
                         try self.queue?.receive(caption, target: self.to)
                     case .failure(let failure):

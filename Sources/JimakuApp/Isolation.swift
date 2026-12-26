@@ -10,6 +10,17 @@ struct IsolationTiming: Encodable {
     var windows = 0
     var forced = 0
     var heldFrames = 0
+    var recheckedWindows = 0
+    var disputedLocalFrames = 0
+    var disputedPeerFrames = 0
+}
+
+/// Absolute sample range and per-side activity disagreement, not identity scores.
+struct IsolationCheck: Codable, Equatable {
+    let start: Int
+    let end: Int
+    let local: Int
+    let peer: Int
 }
 
 struct IsolationCursor {
@@ -24,6 +35,7 @@ struct IsolationCursor {
         let windows: Int?
         let forced: Int?
         let held: [[Int]]?
+        let checks: [IsolationCheck]?
     }
 
     private(set) var sequence = 0
@@ -33,6 +45,14 @@ struct IsolationCursor {
     private(set) var timing = IsolationTiming()
     private(set) var peakLocal = Float(0)
     private(set) var peakPeer = Float(0)
+    private var recent: [IsolationCheck] = []
+
+    func checks(start: Double, end: Double) -> [IsolationCheck]? {
+        let overlapping = recent.filter {
+            Double($0.start) / Double(AudioPair.rate) < end && Double($0.end) / Double(AudioPair.rate) > start
+        }
+        return overlapping.isEmpty ? nil : overlapping
+    }
 
     mutating func accept(_ message: Message, inputCount: Int, final: Bool) throws -> AudioPair? {
         let error = JimakuError("話者分離の応答が入力音声と一致しない．")
@@ -42,10 +62,19 @@ struct IsolationCursor {
               count <= submitted + inputCount - received, let pcm = message.pcm,
               pcm.count == count * 4, let windows = message.windows, (0...4).contains(windows),
               let forced = message.forced, (0...windows).contains(forced), let held = message.held,
+              let checks = message.checks, checks.count <= windows,
               submitted + inputCount - received - count <= (final ? 0 : 8 * AudioPair.rate) else {
             throw error
         }
         var last = received
+        for check in checks {
+            guard last <= check.start, check.start < check.end, check.end <= received + count,
+                  (2 * AudioPair.rate...8 * AudioPair.rate).contains(check.end - check.start),
+                  (0...(check.end - check.start)).contains(check.local),
+                  (0...(check.end - check.start)).contains(check.peer) else { throw error }
+            last = check.end
+        }
+        last = received
         var withheld = 0
         for span in held {
             guard span.count == 2, last <= span[0], span[0] < span[1], span[1] <= received + count else {
@@ -76,6 +105,14 @@ struct IsolationCursor {
         timing.windows += windows
         timing.forced += forced
         timing.heldFrames += withheld
+        for check in checks {
+            timing.recheckedWindows += 1
+            timing.disputedLocalFrames += check.local
+            timing.disputedPeerFrames += check.peer
+            recent.append(check)
+        }
+        // Pending captions can lag input. Retain only bounded timing metadata.
+        if recent.count > 128 { recent.removeFirst(recent.count - 128) }
         guard count > 0 else { return nil }
         for value in local { peakLocal = max(peakLocal, abs(value)) }
         for value in peer { peakPeer = max(peakPeer, abs(value)) }
@@ -150,9 +187,13 @@ final class IsolationWorker {
 
     func prepare(_ references: IsolationReferences) async throws {
         let hello = try await request(["type": "configure", "local": references.local.path, "peer": references.peer.path])
-        guard hello.type == "ready", hello.version == 1, hello.rate == AudioPair.rate else {
+        guard hello.type == "ready", hello.version == 2, hello.rate == AudioPair.rate else {
             throw JimakuError("話者分離の準備に失敗した．異なる2人の参照音声と jimaku doctor を確認する．")
         }
+    }
+
+    func checks(start: Double, end: Double) -> [IsolationCheck]? {
+        cursor.checks(start: start, end: end)
     }
 
     private func exchange(_ samples: [Float], final: Bool, deliver: (AudioPair) async throws -> Void) async throws {
@@ -160,6 +201,11 @@ final class IsolationWorker {
         let encoded = pcm.withUnsafeBytes { Data($0).base64EncodedString() }
         let reply = try await request(["type": final ? "finish" : "pcm", "seq": cursor.sequence, "pcm": encoded])
         if let pair = try cursor.accept(reply, inputCount: samples.count, final: final) {
+            if let checks = reply.checks, !checks.isEmpty {
+                var data = try JSONEncoder().encode(["isolationChecks": checks])
+                data.append(10)
+                try FileHandle.standardError.write(contentsOf: data)
+            }
             for base in stride(from: 0, to: pair.local.count, by: 1_280) {
                 let range = base..<min(base + 1_280, pair.local.count)
                 try await deliver(AudioPair(start: pair.start + base,

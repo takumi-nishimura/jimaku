@@ -35,7 +35,7 @@ class IsolationProtocolTests(unittest.TestCase):
                     emitted.append,
                     lambda _: None,
                 )
-            self.assertEqual(emitted, [dict(type="ready", version=1, rate=16000)])
+            self.assertEqual(emitted, [dict(type="ready", version=2, rate=16000)])
 
     def test_failed_enrollment_never_discloses_reference_path(self):
         result = subprocess.run(
@@ -125,7 +125,8 @@ class StreamingTests(unittest.TestCase):
                 out[0, first + count - 4000 :] = 0
             return out, []
 
-        result = iso.resolve(split, signal, prefix, count)
+        result, disputed = iso.resolve(split, signal, prefix, count)
+        self.assertEqual(disputed, [count - 88 * iso.FRAME, 0])
         self.assertEqual(len(calls), 3)
         self.assertEqual(result.shape, (2, count))
         np.testing.assert_array_equal(
@@ -133,6 +134,27 @@ class StreamingTests(unittest.TestCase):
         )
         self.assertFalse(result[0, -4000:].any())
         self.assertFalse(result[1].any())
+
+    def test_rechecks_use_absolute_samples_and_do_not_count_tail_padding(self):
+        calls = []
+
+        def split(x):
+            calls.append(len(x))
+            return self.np.stack([x * 0, x if len(calls) == 1 else x * 0]), []
+
+        pipe = iso.Utterances(split)
+        lead = iso.PACKET
+        self.assertEqual(pipe.push(bytes(2 * lead))["checks"], [])
+        count = iso.LONG_WINDOW + 137
+        for offset in range(0, count, iso.PACKET):
+            chunk = b"\x00\x20" * min(iso.PACKET, count - offset)
+            self.assertEqual(pipe.push(chunk)["checks"], [])
+        final = pipe.push(b"", final=True)
+        self.assertEqual(
+            final["checks"], [dict(start=lead, end=lead + count, local=0, peer=count)]
+        )
+        self.assertEqual(final["held"], [[lead, lead + count]])
+        self.assertEqual(base64.b64decode(final["pcm"]), bytes(count * 4))
 
     def test_verified_pair_keeps_long_history_and_malformed_fallback_fails(self):
         np = self.np
@@ -145,7 +167,8 @@ class StreamingTests(unittest.TestCase):
             calls.append(len(x))
             return np.stack([x / 3, x * 2 / 3]), []
 
-        result = iso.resolve(split, audio, prefix, count)
+        result, disputed = iso.resolve(split, audio, prefix, count)
+        self.assertIsNone(disputed)
         self.assertEqual(calls, [len(audio)])
         np.testing.assert_allclose(result.sum(axis=0), audio[prefix:])
 

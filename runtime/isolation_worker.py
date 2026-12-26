@@ -70,16 +70,22 @@ def resolve(separate, signal, prefix, count):
 
     primary = view(0)
     if count < LONG_WINDOW:
-        return primary
+        return primary, None
     # Short histories can lose the onset of an overlapping turn. Use the
     # original split when both enrolled speakers have sustained evidence in
     # this window, excluding any speech carried over from earlier windows.
     if all(np.count_nonzero(level(blocks(track)) > 0.002) >= 25 for track in primary):
-        return primary
+        return primary, None
     # All estimates are projections of the same input timeline. A reply
     # attributed to a speaker by only one history cannot survive the median.
     estimates = [primary, view(LONG_CONTEXT - RATE), view(LONG_CONTEXT - RATE // 2)]
-    return np.median(np.stack(estimates), axis=0)
+    disputed = []
+    for side in range(2):
+        active = np.stack([level(blocks(part[side])) > 0.002 for part in estimates])
+        different = active.any(axis=0) & ~active.all(axis=0)
+        # Count the real samples of the last frame, excluding zero padding.
+        disputed.append(int(np.repeat(different, FRAME)[:count].sum()))
+    return np.median(np.stack(estimates), axis=0), disputed
 
 
 class Utterances:
@@ -102,6 +108,7 @@ class Utterances:
         start = self.start
         output = bytearray()
         held = []
+        checks = []
         windows = forced = 0
 
         def commit(count, speech, *, ended=False):
@@ -112,7 +119,17 @@ class Utterances:
             self.quiet = 0
             if speech:
                 signal, prefix = aligned(self.context, data, ended=ended)
-                tracks = pcm16(resolve(self.separate, signal, prefix, count))
+                result, disputed = resolve(self.separate, signal, prefix, count)
+                if disputed is not None:
+                    checks.append(
+                        dict(
+                            start=self.start,
+                            end=self.start + count,
+                            local=disputed[0],
+                            peer=disputed[1],
+                        )
+                    )
+                tracks = pcm16(result)
                 output.extend(tracks.T.tobytes())
                 windows += 1
                 # Report intervals with activity in the mixture but no assignment.
@@ -148,6 +165,7 @@ class Utterances:
             count=self.start - start,
             pcm=base64.b64encode(output).decode("ascii"),
             held=held,
+            checks=checks,
             windows=windows,
             forced=forced,
         )
@@ -179,7 +197,7 @@ def serve(stream, emit, initialize=load):
     if config.get("type") != "configure":
         raise ValueError("missing configuration")
     processor = Utterances(initialize(config))
-    emit(dict(type="ready", version=1, rate=RATE))
+    emit(dict(type="ready", version=2, rate=RATE))
     seq = 0
     while True:
         message = read()
