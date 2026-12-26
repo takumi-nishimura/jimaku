@@ -534,6 +534,24 @@ class ContextTests(unittest.TestCase):
         out = sc.reconcile(longer, [longer, longer, tracks], scores)
         np.testing.assert_array_equal(out, tracks)
 
+    def test_one_hop_cannot_fill_an_internal_pause_but_can_extend_the_ending(self):
+        np = self.np
+        full = np.zeros((2, 80 * FRAME), np.float32)
+        full[0] = 0.1
+        median = full.copy()
+        for frame in (35, 52, 79):
+            median[0, frame * FRAME : (frame + 1) * FRAME] = 0
+        evidence = np.zeros((2, 160, 3))
+        evidence[:, :, 0] = 1
+        evidence[0, 2 * 35, 0] = 0
+        evidence[1, -1, 0] = 0
+        result = sc.reconcile(median, [full, median, median], evidence)
+        expected = full.copy()
+        expected[0, 35 * FRAME : 36 * FRAME] = 0
+        expected[0, -sc.HOP :] = 0
+        np.testing.assert_array_equal(result, expected)
+        self.assertFalse(median[0, 52 * FRAME : 53 * FRAME].any())
+
     def test_moderate_unopposed_support_can_retain_but_never_restore_a_sentence(self):
         np = self.np
         t = np.zeros((2, 2 * RATE))

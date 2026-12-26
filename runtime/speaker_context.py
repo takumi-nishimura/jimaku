@@ -443,6 +443,14 @@ def reconcile(tracks, views, evidence, *, audio=None, tails=()):
         for start, end in edges.reshape(-1, 2):
             if not track[start:end].any():
                 take[start:end] = False
+        # One 10 ms activity hop cannot corroborate an internal edit to a
+        # 20 ms separation frame. Keep the consensus during such a pause.
+        if take.any():
+            first, last = np.flatnonzero(track)[[0, -1]]
+            runs = np.flatnonzero(np.diff(np.r_[False, take, False]))
+            for start, end in runs.reshape(-1, 2):
+                if first < start and end <= last and end - start < FRAME:
+                    take[start:end] = False
         best = np.repeat(available.argmax(axis=0), FRAME)[: len(track)]
         result[side, take] = estimates[best[take], np.flatnonzero(take)]
         if tails and audio is not None:
