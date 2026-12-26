@@ -137,6 +137,27 @@ jimaku worker --language ja --draft-model base
 
 ## 開発
 
+### ASRの計測
+
+ビルドしたアプリとテスト用音声で字幕の遅延，書き換え，認識精度，リソース使用量を比較できる．合成用にmacOSのKyokoとSamantha，ffmpegを使う．個人の会議音声は不要．
+
+```sh
+scratch=$(mktemp -d)
+uv run --no-project python benchmarks/fixtures.py "$scratch/clips"
+uv run --no-project python benchmarks/asr.py "$scratch/clips/clips.json" --mode realtime --engine whispercpp
+uv run --no-project python benchmarks/asr.py "$scratch/clips/clips.json" --mode realtime --engine cohere --draft-model nano
+uv run --no-project python benchmarks/asr.py "$scratch/clips/clips.json" --mode offline --engine cohere
+```
+
+- `--clips ja en` などで対象を絞り，`--repeat 3` で試行を増やせる．`--target auto` で翻訳完了まで計測する．録音は1ファイル1発話を想定し，入力SHA-256，言語，正解文，発話開始・終了秒をマニフェストに持つ．同じ音声を使って比較する．
+- `./jimaku --file sample.wav --benchmark realtime --from ja --to off` は実時間で再生し，モデル準備後のファイル開始を基準にした時刻 `at` と `caption` をJSONLで返す．最後の行が集計値になる．音声の再生出力は行わない．`offline` は確定認識だけを待ち時間なしで実行する．
+- 計測スクリプトの標準出力は音声ごとの数値と集計．本文を含むイベントの保存は `--trace-dir 新規ディレクトリ` を指定したときだけ行う．各ファイルで起動し直す．`wallSeconds` は準備と終了を含み，`seconds` は入力開始から処理完了まで，`rtf` は後者を入力秒数で割った値．
+- `firstMs` と `stableMs` は発話開始から初表示と最初の確定部分まで，`finalMs` と `translationMs` は発話終了から最後の原文確定と全ブロックの訳完了まで．実時間のみ集計し，検出できた件数と最近順位法の中央値・95パーセンタイルを返す．`rewrittenChars` は同一ブロックの更新で共通接頭辞以降から消えた文字数の合計．
+- 日本語CERと英語WERはNFKC，大小文字・句読点の正規化後の総編集距離を総正解長で割る．表記の違いも誤りになる．無音での誤認識，発話の全脱落，入力の明示的な未処理は別々に集計する．合成音声の結果は実会議での精度を示さない．
+- `sampledPeakBytes` は入力時にアプリと直接の認識・翻訳ワーカーの物理メモリ使用量を合計した標本最大値．`cpuSeconds` と `energyJoules` は同じプロセス群の入力開始前後のOSカウンタ差分．エネルギーはプロセスに帰属する推定値で，Mac全体の電力やGPUの電力は測っていない．取得できない値は省略する．
+
+### ビルドとテスト
+
 ソースディレクトリ内で使う場合は `./jimaku setup` でモデルを取得してビルドし，`./jimaku` で起動する．準備済みの依存を使う再ビルドは `./jimaku build` で行う．
 
 ```sh

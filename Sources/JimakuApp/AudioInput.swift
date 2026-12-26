@@ -197,6 +197,7 @@ private final class MonoResampler {
 
 @MainActor
 final class FileAudio: AudioInput {
+    let started: ContinuousClock.Instant
     let samples: AsyncThrowingStream<AudioPacket, Error>
     private let sink: AsyncThrowingStream<AudioPacket, Error>.Continuation
     private var playback: Task<Void, Never>?
@@ -210,6 +211,8 @@ final class FileAudio: AudioInput {
         let resampler = try MonoResampler(rate: format.sampleRate)
         (samples, sink) = AsyncThrowingStream.makeStream(bufferingPolicy: .bufferingOldest(4))
         let continuation = sink
+        let start = ContinuousClock.now
+        started = start
         playback = Task.detached {
             let size = AVAudioFrameCount(format.sampleRate * 0.08)
             guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: size) else {
@@ -218,7 +221,6 @@ final class FileAudio: AudioInput {
             }
             do {
                 let clock = ContinuousClock()
-                let start = clock.now
                 while !Task.isCancelled, file.framePosition < file.length {
                     try file.read(into: buffer)
                     let count = Int(buffer.frameLength)

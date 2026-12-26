@@ -280,6 +280,52 @@ serve(sys.stdin.buffer, sys.stdout, generate, args.language)
                 ],
             )
 
+            replay = (
+                "--file",
+                str(audio),
+                "--engine",
+                "cohere",
+                "--from",
+                "ja",
+                "--to",
+                "off",
+            )
+            for incompatible in (
+                ("--machine-readable",),
+                ("--json",),
+                ("--save", str(state / "invalid")),
+                ("--check-audio",),
+                ("--drafts",),
+                ("--draft-model", "nano"),
+            ):
+                invalid = run(*replay, "--benchmark", "offline", *incompatible)
+                self.assertNotEqual(invalid.returncode, 0)
+                if "--machine-readable" in incompatible:
+                    status = json.loads(invalid.stdout)
+                    self.assertEqual(status["reason"], "invalid_arguments")
+                    self.assertNotIn(str(audio), invalid.stdout + invalid.stderr)
+                else:
+                    self.assertEqual(invalid.stdout, "")
+                self.assertFalse(trace.exists())
+            for mode in ("offline", "realtime"):
+                result = run(*replay, "--benchmark", mode)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                *updates, summary = [
+                    json.loads(line) for line in result.stdout.splitlines()
+                ]
+                self.assertEqual(summary["mode"], mode)
+                self.assertEqual(summary["inputSamples"], len(samples))
+                self.assertEqual(summary["unprocessedSamples"], 0)
+                self.assertEqual(summary["processCount"], 2)
+                self.assertLessEqual(updates[-1]["at"], summary["seconds"])
+                self.assertEqual(updates[-1]["caption"]["stage"], "final")
+                if mode == "offline":
+                    self.assertEqual(len(updates), 1)
+                else:
+                    self.assertEqual(updates[0]["caption"]["stage"], "draft")
+                    self.assertGreaterEqual(summary["seconds"], len(samples) / 16000)
+                take_trace()
+
             session = state / "recording"
             clean_mode = ("--cohere-transcript-mode", "clean")
             clean = run_live(

@@ -41,6 +41,7 @@ jimaku [--mic] [--from auto|en|ja] [--to auto|en|ja|off] [--no-vad]
        [--cohere-transcript-mode verbatim|clean]
        [--headless] [--drafts] [--no-drafts]
        [--json] [--timing] [--check-audio] [--translate-final-only]
+       [--benchmark realtime|offline]
        [--machine-readable] [--save [DIRECTORY] [--record] [--speakers]]
 
 jimaku open     Open the default session directory in Finder

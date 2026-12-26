@@ -76,6 +76,10 @@ actor ASRWorkerRecognizer: ContextualSpeechRecognizer, ForcedBoundarySpeechRecog
     private var detectedLanguage: CaptionLanguage?
     private var stopped = false
 
+    var processIDs: [pid_t] {
+        [primary.process.processIdentifier, nano?.process.processIdentifier].compactMap { $0 }
+    }
+
     static func defaultModelURL(in models: URL) -> URL {
         models.appendingPathComponent("ggml-large-v3-turbo-q5_0.bin")
     }
@@ -446,6 +450,7 @@ struct MLXCaptionTranslator: StreamingCaptionTranslator, CooperativelyCancellabl
 }
 
 actor MLXTranslator {
+    var processID: pid_t { process.processIdentifier }
     private struct Request: Encodable {
         let requestId: Int
         let source: String

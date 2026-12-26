@@ -94,6 +94,7 @@ private struct LiveOptions {
     var draftModel: String?
     var translateFinalOnly = false
     var machineReadable = false
+    var benchmark: ReplayMode?
 
     init(_ args: [String], defaults: SessionMetadata? = nil) throws {
         var index = 0
@@ -141,6 +142,13 @@ private struct LiveOptions {
                 headless = true
             case "--timing":
                 timing = true
+            case "--benchmark":
+                guard benchmark == nil, index < args.count, let mode = ReplayMode(rawValue: args[index]) else {
+                    throw JimakuError("--benchmark には realtime または offline を一度指定する．")
+                }
+                index += 1
+                benchmark = mode
+                headless = true
             case "--translate-final-only":
                 translateFinalOnly = true
             case "--check-audio":
@@ -186,6 +194,14 @@ private struct LiveOptions {
         if mic && file != nil {
             throw JimakuError("--mic と --file は同時に指定できない．")
         }
+        if let benchmark {
+            guard file != nil, defaults == nil, !machineReadable, !json, !checkAudio, save == nil else {
+                throw JimakuError("--benchmark は --file 専用で，--json，--machine-readable，--check-audio，--save と併用できない．")
+            }
+            if benchmark == .offline && (draftsOverride == true || draftModel != nil) {
+                throw JimakuError("--benchmark offline は確定認識のみを計測する．")
+            }
+        }
         if cohereTranscriptMode != nil, engine != .cohere {
             throw JimakuError("--cohere-transcript-mode には --engine cohere を指定する．")
         }
@@ -223,7 +239,7 @@ private struct LiveOptions {
     }
 
     var enableDrafts: Bool {
-        draftsOverride ?? !headless
+        draftsOverride ?? (!headless || benchmark == .realtime)
     }
 
     func targetLanguage(for sourceLanguage: CaptionLanguage) -> CaptionLanguage? {
@@ -285,6 +301,7 @@ struct Jimaku {
                    [--cohere-transcript-mode verbatim|clean]
                    [--headless] [--drafts] [--no-drafts]
                    [--json] [--timing] [--check-audio] [--translate-final-only]
+                   [--benchmark realtime|offline]
                    [--machine-readable] [--save [DIRECTORY] [--record] [--speakers]]
             jimaku reprocess DIRECTORY [--engine whispercpp|cohere] [--from auto|en|ja]
                    [--to auto|en|ja|off] [--speakers|--no-speakers] [--json] [--timing]
@@ -381,6 +398,7 @@ private final class LiveSession {
     private var mlx: MLXTranslator?
     private var wholeFileAudio: WholeFileAudio?
     private var diagnostics: BackendDiagnostics?
+    private var benchmark: Benchmark?
     private let machineReporter: MachineReadableReporter?
 
     init(options: LiveOptions, stateDirectory: URL, overlay: CaptionOverlay?) {
@@ -481,7 +499,7 @@ private final class LiveSession {
     private func startInput() throws -> any AudioInput {
         let source: any AudioInput
         if let file = options.file {
-            source = try FileAudio(url: file, realtime: options.reprocessOf == nil)
+            source = try FileAudio(url: file, realtime: options.reprocessOf == nil && options.benchmark != .offline)
         } else if options.mic {
             source = try MicrophoneAudio()
         } else {
@@ -652,7 +670,7 @@ private final class LiveSession {
             }
         }
         let fixedLanguage = CaptionLanguage(rawValue: options.source)
-        let emitTranslationPartials = !options.headless || options.json
+        let emitTranslationPartials = !options.headless || options.json || options.benchmark == .realtime
         let translationSettings = CaptionTranslationSettings(translateDrafts: !options.translateFinalOnly)
         let hasAlignedContinuations = options.engine == .cohere
         // Cohere drafts use the primary worker unless Nano was explicitly loaded.
@@ -692,11 +710,19 @@ private final class LiveSession {
         let speakers = options.speakers ? storage.map {
             SpeakerAnalysis(state: state, storage: $0, diagnostics: diagnostics)
         } : nil
+        var children: [pid_t] = []
+        if options.benchmark != nil {
+            children = await recognizer.processIDs
+            if let mlx { children.append(await mlx.processID) }
+        }
         let source: any AudioInput
         do {
             source = try startInput()
         } catch {
             throw JimakuError(error.localizedDescription, failureReason: "input_unavailable")
+        }
+        if let mode = options.benchmark, let file = source as? FileAudio {
+            benchmark = Benchmark(mode: mode, start: file.started, children: children)
         }
         machineReporter?.state("running")
         if let wholeFileAudio {
@@ -748,7 +774,8 @@ private final class LiveSession {
                         receivedSignal = receivedSignal || samples.contains { $0.isFinite && $0 != 0 }
                     }
                     try storage?.append(samples)
-                    if options.reprocessOf != nil {
+                    benchmark?.append(samples: samples.count)
+                    if options.reprocessOf != nil || options.benchmark == .offline {
                         await session.appendOffline(samples)
                     } else {
                         await session.append(samples)
@@ -770,6 +797,7 @@ private final class LiveSession {
         do {
             try await deliver(session, fixedLanguage: fixedLanguage, translators: translators, storage: storage, encoder: encoder)
             try await feed.value
+            if !interrupted { try benchmark?.finish() }
         } catch {
             source.stop()
             feed.cancel()
@@ -845,7 +873,9 @@ private final class LiveSession {
                     .map { translators[$0] != nil } ?? false
                 overlay?.update(caption, expectsTranslation: expectsTranslation)
                 try storage?.append(caption)
-                if options.machineReadable {
+                if let benchmark {
+                    try benchmark.emit(caption)
+                } else if options.machineReadable {
                     break
                 } else if options.json {
                     var json = try encoder.encode(caption)
@@ -866,6 +896,7 @@ private final class LiveSession {
                 ))
             case .inputUnprocessed(let unprocessed):
                 let rate = Double(AudioWindows.sampleRate)
+                benchmark?.skipped(unprocessed.endSample - unprocessed.startSample)
                 try storage?.append(SessionEvent(
                     kind: "input_unprocessed",
                     start: Double(unprocessed.startSample) / rate,

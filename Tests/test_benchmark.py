@@ -1,0 +1,90 @@
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from benchmarks.asr import errors, score, summarize, units
+
+
+class BenchmarkTests(unittest.TestCase):
+    clip = {
+        "id": "short",
+        "language": "ja",
+        "reference": "はい",
+        "start": 0.25,
+        "end": 0.75,
+        "sha256": "example",
+    }
+    stats = {
+        "mode": "realtime",
+        "inputSamples": 16000,
+        "unprocessedSamples": 20,
+        "seconds": 1.5,
+    }
+
+    def update(self, at, text, stage="draft", **fields):
+        return {
+            "at": at,
+            "caption": {"block": 1, "source": text, "stage": stage, **fields},
+        }
+
+    def test_language_metrics_retain_omissions_and_repetitions(self):
+        self.assertEqual(units(" Ａ，b. ", "en"), ["a", "b"])
+        self.assertEqual(units(" はい．", "ja"), ["は", "い"])
+        self.assertEqual(errors(list("はいはい"), list("はい")), (2, 2, 0))
+        self.assertEqual(errors(["no"], ["no", "no"]), (1, 0, 1))
+
+    def test_revisions_and_translation_partials_do_not_duplicate_finals(self):
+        events = [
+            self.update(0.5, "はえ"),
+            self.update(0.75, "はい", committedSource="は"),
+            self.update(1.0, "はい", "final"),
+            self.update(1.12, "はい", "final", translation="Y"),
+            self.update(
+                1.25, "はい", "final", translation="Yes", translationComplete=True
+            ),
+            self.stats,
+        ]
+        item = score(self.clip, events)
+        self.assertEqual(item["errors"], 0)
+        self.assertEqual(item["finalBlocks"], 1)
+        self.assertEqual(item["rewrittenChars"], 1)
+        self.assertEqual(item["firstMs"], 250)
+        self.assertEqual(item["stableMs"], 500)
+        self.assertEqual(item["finalMs"], 250)
+        self.assertEqual(item["translationMs"], 500)
+        self.assertEqual(item["rtf"], 1.5)
+
+    def test_drops_and_silence_are_not_zero_latency_or_excluded_from_quality(self):
+        miss = score(self.clip, [self.stats])
+        false_alarm = score(
+            dict(self.clip, reference=""),
+            [self.update(1.0, "はい", "final"), self.stats],
+        )
+        summary = summarize([miss, false_alarm])
+        self.assertEqual(summary["dropped"], 1)
+        self.assertEqual(summary["falseSpeech"], 1)
+        self.assertEqual(summary["cer"], 1.0)
+        self.assertNotIn("finalMs", summary)
+
+    def test_offline_does_not_report_wall_clock_as_live_latency(self):
+        result = score(
+            self.clip,
+            [self.update(0.02, "はい", "final"), dict(self.stats, mode="offline")],
+        )
+        self.assertNotIn("firstMs", result)
+        self.assertNotIn("finalMs", result)
+
+    def test_missing_end_invalid_time_or_revised_commit_fails(self):
+        for invalid in (
+            [],
+            [self.update(2, "はい"), self.stats],
+            [
+                self.update(1, "はい", committedSource="はい"),
+                self.update(1.2, "え"),
+                self.stats,
+            ],
+        ):
+            with self.assertRaises(ValueError):
+                score(self.clip, invalid)
