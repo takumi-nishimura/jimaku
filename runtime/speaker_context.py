@@ -344,6 +344,45 @@ class SpeakerContext:
         result[side, section] = candidate[section]
         return result
 
+    def opening(self, audio, tracks, evidence):
+        """Recheck a missing solo opener up to the first sign of another voice."""
+        import numpy as np
+
+        for side in range(2):
+            if tracks[side].any():
+                continue
+            other = evidence[:, :, [1 - side, 2]].max(axis=(0, 2))
+            solo = (evidence[:, :, side].min(axis=0) > 0.9) & (other < 0.1)
+            edges = np.flatnonzero(np.diff(np.r_[False, solo, False]))
+            if not len(edges) or edges[0] > 10:
+                continue
+            start, stop = edges[:2] * HOP
+            section = slice(start, stop)
+            if stop - start > 3 * RATE or tracks[1 - side, section].any():
+                continue
+            # Preserve the original frame phase for the acoustic checks.
+            candidate = np.zeros_like(audio)
+            candidate[section] = audio[section]
+            frames = blocks(candidate)
+            active = level(frames) > 0.002
+            voiced = frames[active]
+            if len(voiced) < 45 or len(list(regions(active))) != 1:
+                continue
+            scores = self.matcher.references @ self.matcher.vector(voiced)
+            if decide(scores, len(voiced)) != side:
+                continue
+            # Confirm both ends on 800 ms of speech. A low score on either
+            # edge cannot be overruled by the rest of the sentence.
+            for edge in (voiced[:40], voiced[-40:]):
+                scores = self.matcher.references @ self.matcher.vector(edge)
+                if scores[side] < 0.4 or scores[side] - scores[1 - side] < 0.15:
+                    break
+            else:
+                result = tracks.copy()
+                result[side] = candidate
+                return result
+        return tracks
+
     def refine(self, audio, tracks, views, tails=(), retry=None):
         """Require a separate spectral check even for previously assigned replies."""
         import numpy as np
@@ -358,6 +397,7 @@ class SpeakerContext:
                 if retry is not None:
                     adjusted = self.overlap(adjusted, evidence, retry)
                 adjusted = self.reply(audio, adjusted, evidence)
+                adjusted = self.opening(audio, adjusted, evidence)
         # A veto must not make the same samples available for re-attribution.
         for side, profile in enumerate(self.profiles):
             cut = profile.withheld(adjusted[side])

@@ -228,6 +228,47 @@ class ContextTests(unittest.TestCase):
         out = sc.reconcile(longer, [longer, longer, tracks], scores)
         np.testing.assert_array_equal(out, tracks)
 
+    def test_missing_opener_stops_at_first_doubt_and_keeps_absolute_timing(self):
+        np = self.np
+        context = self.context([], [])
+        audio = np.full(2 * RATE, 0.2, np.float32)
+        tracks = np.zeros((2, len(audio)), np.float32)
+        scores = np.zeros((2, 200, 3))
+        scores[:, 5:, 1] = 0.99
+        scores[1, 126:128, 2] = 0.3
+        self.matcher.vector = lambda x: np.array([0.12, 0.54])
+        result = context.opening(audio, tracks, scores)
+        self.assertFalse(tracks.any())
+        self.assertFalse(result[0].any())
+        expected = np.zeros_like(audio)
+        region = slice(5 * sc.HOP, 126 * sc.HOP)
+        expected[region] = audio[region]
+        np.testing.assert_array_equal(result[1], expected)
+        tracks[0, 40 * FRAME] = 0.3
+        self.assertIs(context.opening(audio, tracks, scores), tracks)
+
+    def test_missing_opener_requires_continuity_slot_agreement_and_both_edges(self):
+        np = self.np
+        context = self.context([], [])
+        audio = np.full(2 * RATE, 0.2, np.float32)
+        tracks = np.zeros((2, len(audio)), np.float32)
+        scores = np.zeros((2, 200, 3))
+        scores[:, :, 0] = 0.95
+        for outputs in ([0.49], [0.6, 0.39], [0.6, 0.5, 0.39]):
+            values = iter(outputs)
+            self.matcher.vector = lambda x: np.array([next(values), 0.15])
+            self.assertIs(context.opening(audio, tracks, scores), tracks)
+        self.matcher.vector = lambda x: np.array([0.67, 0.15])
+        for other in (1, 2):
+            overlap = scores.copy()
+            overlap[1, 80:85, other] = 0.7
+            self.assertIs(context.opening(audio, tracks, overlap), tracks)
+        scores[0, :15, 0] = 0
+        self.assertIs(context.opening(audio, tracks, scores), tracks)
+        scores[0, :15, 0] = 0.95
+        audio[20 * FRAME : 40 * FRAME] = 0
+        self.assertIs(context.opening(audio, tracks, scores), tracks)
+
     def test_weak_tail_requires_two_estimates_and_stops_at_change_of_speaker(self):
         np = self.np
         x = np.full(2 * RATE + 19, 0.2)
