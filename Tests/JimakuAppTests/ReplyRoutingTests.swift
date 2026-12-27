@@ -105,8 +105,22 @@ final class ReplyRoutingTests: XCTestCase {
             let result = route(mix, track, empty, forced: true, continuing: true)
             XCTAssertEqual(result.replies.map(\.samples), [word])
             XCTAssertEqual(result.replies.first?.span, (87 + 16_000)..<(87 + 20_160))
+            XCTAssertEqual(result.replies.first?.decodingSamples,
+                           Array(quiet.suffix(3_200)) + word + Array(end.prefix(5_600)))
             XCTAssertEqual(result.pair.local, empty)
         }
+    }
+
+    func testContinuousReplyDoesNotUseAWeakNeighborsSpeechAsQuiet() throws {
+        // The other channel is active only in the raw window's trailing padding.
+        let low = sound(40, 0.003)
+        let word = sound(15)
+        let mix = low + word + sound(120, 0.003)
+        let other = sound(60, 0) + sound(115)
+        let result = route(mix, other, sound(175, 0), forced: true, continuing: true)
+        let first = try XCTUnwrap(result.replies.first)
+        XCTAssertTrue(first.decodingSamples.suffix(5_600).allSatisfy { $0 == 0 })
+        XCTAssertEqual(result.pair.local, other)
     }
 
     func testInteriorInterjectionLeavesContinuousSpeakerIntactAndSkipsCutEdges() {
@@ -142,6 +156,36 @@ final class ReplyRoutingTests: XCTestCase {
         XCTAssertEqual(result.replies.map(\.samples), [word])
         XCTAssertEqual(result.replies.first?.start, first.count)
         XCTAssertThrowsError(try buffer.push([], output: end, windows: 1, forced: 0))
+    }
+
+    func testOnlyObservedQuietCanPadAnIsolatedReplyWithoutChangingItsClock() throws {
+        var buffer = ReplyBuffer()
+        let room = sound(4, 0.0004)
+        let blank = sound(4, 0)
+        for i in 0..<3 {
+            let packet = AudioPair(start: i * room.count, local: blank, peer: blank)
+            _ = try buffer.push(room, output: packet, windows: 0, forced: 0)
+        }
+        let word = sound(11)
+        let tail = sound(20, 0.0007)
+        let empty = sound(31, 0)
+        let start = 3 * room.count
+        let pair = AudioPair(start: start, local: empty, peer: empty)
+        let routing = try XCTUnwrap(buffer.push(word + tail, output: pair, windows: 1, forced: 0))
+        let reply = try XCTUnwrap(routing.replies.first)
+        XCTAssertEqual(reply.span, start..<(start + word.count))
+        XCTAssertEqual(reply.decodingSamples, sound(10, 0.0004) + word + Array(tail.prefix(5_600)))
+        let next = try XCTUnwrap(buffer.push(word + tail, output: pair, windows: 1, forced: 0))
+        XCTAssertEqual(next.replies.first?.decodingSamples.prefix(3_200), ArraySlice(sound(10, 0)))
+    }
+
+    func testInterjectionsNeverBorrowRoomAudioFromTheLongSpeaker() {
+        let main = sound(135)
+        let word = sound(11, -0.06)
+        let reply = sound(100, 0) + word + sound(24, 0)
+        let routed = route(zip(main, reply).map(+), main, reply)
+        let decoded = routed.replies.first?.decodingSamples
+        XCTAssertEqual(decoded, sound(10, 0) + word + [Float](repeating: 0, count: 5_600))
     }
 
     func testForcedTailProtectionEndsAtSilence() throws {

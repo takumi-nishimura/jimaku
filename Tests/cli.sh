@@ -66,6 +66,9 @@ expect "$(printf 'launched\n<--engine>\n<whispercpp>')" --engine whispercpp
 expect "$(printf 'launched\n<--translate-final-only>')" --translate-final-only
 expect "$(printf 'launched\n<--machine-readable>')" --machine-readable
 expect "$(printf 'launched\n<duplex>\n<--mic>\n<--system>\n<--json>')" duplex --mic --system --json
+shared=$(printf 'launched\n<duplex>\n<--shared-file>\n<%s>\n<--local-reference>\n<a>\n<--peer-reference>\n<b>' "$file")
+expect "$(printf '%s\n<--unattributed-replies>\n<ja>\n<--json>' "$shared")" \
+    duplex --shared-file "$file" --local-reference a --peer-reference b --unattributed-replies ja --json
 expect "$(printf 'launched\n<--list-input-devices>')" --list-input-devices
 "$cli" --help | grep -Fqx 'Live captions and two-way English–Japanese translation for macOS'
 "$cli" --help | grep -Fq -- '[--draft-model MODEL]'

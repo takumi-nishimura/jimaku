@@ -53,10 +53,8 @@ final class UnattributedReplies {
         }
         statistics.attempted += 1
         let block = statistics.attempted
-        // Give the decoder quiet boundaries, never preceding or following voices.
-        // The public caption uses the unpadded range on the original clock.
-        let samples = [Float](repeating: 0, count: AudioPair.rate / 5) + audio.samples
-            + [Float](repeating: 0, count: AudioPair.rate * 35 / 100)
+        // Padding affects only decoding, never the public sample clock.
+        let samples = audio.decodingSamples
         let window = AudioWindow.recording(block: block, samples: samples, start: 0, owned: 0..<samples.count)
         if fixed == nil { await recognizer.resetLanguageDetection() }
         let result = try await recognizer.recognizeWithLanguage(window)

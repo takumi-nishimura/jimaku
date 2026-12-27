@@ -88,8 +88,8 @@ public struct AudioWindows {
     private static let maximumAudio = 144_000
     private static let previewLength = maximumAudio
     private static let closingSilence = 8_000
-    private static let leadingAudio = 3_200
-    private static let trailingAudio = 5_600
+    package static let leadingAudio = 3_200
+    package static let trailingAudio = 5_600
     package static let minimumSpeech = 1_920
     private static let retainedTail = 19_200
     private static let boundaryContext = 9_600

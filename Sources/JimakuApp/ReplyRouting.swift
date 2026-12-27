@@ -10,6 +10,19 @@ struct ReplyAudio {
     let samples: [Float]
     var origin: Origin = .mixture
     var span: Range<Int> { start..<(start + samples.count) }
+    var leadingQuiet: [Float] = []
+    var trailingQuiet: [Float] = []
+
+    var decodingSamples: [Float] {
+        let lead = leadingQuiet.suffix(AudioWindows.leadingAudio)
+        let tail = trailingQuiet.prefix(AudioWindows.trailingAudio)
+        var input = [Float](repeating: 0, count: AudioWindows.leadingAudio - lead.count)
+        input.append(contentsOf: lead)
+        input.append(contentsOf: samples)
+        input.append(contentsOf: tail)
+        input.append(contentsOf: repeatElement(0, count: AudioWindows.trailingAudio - tail.count))
+        return input
+    }
 }
 
 /// Decide ownership before either directional recognizer can consume the audio.
@@ -49,7 +62,8 @@ struct ReplyRouting {
         replies = []
     }
 
-    init(_ input: AudioPair, mixture: [Float], forced: Bool, continuing: Bool, residual: IsolationSpan? = nil) {
+    init(_ input: AudioPair, mixture: [Float], forced: Bool, continuing: Bool,
+         residual: IsolationSpan? = nil, leadingQuiet: [Float] = []) {
         if forced || continuing {
             self.init(continuous: input, mixture: mixture, forced: forced, continuing: continuing)
             return
@@ -65,6 +79,12 @@ struct ReplyRouting {
         if whole.span.count <= Self.maximum {
             // A held or duplicated brief mixture still has just one owner.
             retain(mixture, whole, .mixture)
+            if !pending.isEmpty {
+                // Only a complete, isolated mixture is surrounded by known
+                // quiet. Other routes must never include neighboring speech.
+                pending[0].leadingQuiet = leadingQuiet + mixture.prefix(whole.span.lowerBound)
+                pending[0].trailingQuiet = Array(mixture.dropFirst(whole.span.upperBound).prefix(AudioWindows.trailingAudio))
+            }
             self.init(pair: AudioPair(start: input.start, local: silence, peer: silence), replies: pending)
         } else {
             func separate(_ track: [Float]) -> [Float] {
@@ -117,12 +137,19 @@ struct ReplyRouting {
             }
         }
         let left = regions(input.local), right = regions(input.peer)
-        let protected = (left + right).filter { !$0.brief }
+        let projections = left + right
+        let protected = projections.filter { !$0.brief }
         let whole = regions(mixture).filter { raw in
             raw.brief && !protected.contains { $0.voiced.overlaps(raw.voiced) }
         }
-        var pending: [ReplyAudio] = whole.map {
-            ReplyAudio(start: input.start + $0.voiced.lowerBound, samples: Array(mixture[$0.voiced]))
+        func quiet(_ range: Range<Int>) -> [Float] {
+            guard !projections.contains(where: { $0.voiced.overlaps(range) }) else { return [] }
+            return Array(mixture[range])
+        }
+        var pending: [ReplyAudio] = whole.map { region in
+            ReplyAudio(start: input.start + region.voiced.lowerBound, samples: Array(mixture[region.voiced]),
+                       leadingQuiet: quiet(region.padded.lowerBound..<region.voiced.lowerBound),
+                       trailingQuiet: quiet(region.voiced.upperBound..<region.padded.upperBound))
         }
         func separate(_ track: [Float], _ regions: [Region]) -> [Float] {
             var rest = track
@@ -143,9 +170,10 @@ struct ReplyRouting {
     }
 }
 
-/// Keep only the original samples still pending in the bounded separation worker.
+/// Retain only pending mono samples and a bounded run of observed quiet.
 struct ReplyBuffer {
     private var pending: [Float] = []
+    private var quiet: [Float] = []
     private var continuing = false
 
     mutating func push(_ samples: [Float], output: AudioPair?, windows: Int, forced: Int,
@@ -163,8 +191,13 @@ struct ReplyBuffer {
             pending.removeFirst(count)
             continuing = forced > 0
         }
-        guard windows > 0 else { return ReplyRouting(silence: output) }
+        guard windows > 0 else {
+            quiet.append(contentsOf: pending.prefix(count))
+            quiet = Array(quiet.suffix(AudioWindows.leadingAudio))
+            return ReplyRouting(silence: output)
+        }
+        defer { quiet.removeAll(keepingCapacity: true) }
         return ReplyRouting(output, mixture: Array(pending.prefix(count)), forced: forced > 0,
-                            continuing: continuing, residual: residual)
+                            continuing: continuing, residual: residual, leadingQuiet: quiet)
     }
 }
