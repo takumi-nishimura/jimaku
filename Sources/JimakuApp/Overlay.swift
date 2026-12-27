@@ -17,6 +17,7 @@ final class CaptionOverlay {
 
     private struct CaptionEntry {
         let block: Int
+        let speakerSpan: Range<Double>?
         var revision: Int
         var stage: CaptionStage
         var source: String
@@ -27,7 +28,8 @@ final class CaptionOverlay {
         var updatedAt: Date
 
         func hasSameContent(as other: CaptionEntry) -> Bool {
-            stage == other.stage && source == other.source && expectsTranslation == other.expectsTranslation
+            stage == other.stage && speakerSpan == other.speakerSpan
+                && source == other.source && expectsTranslation == other.expectsTranslation
                 && translation == other.translation && translationIsStale == other.translationIsStale
         }
     }
@@ -71,6 +73,7 @@ final class CaptionOverlay {
     private var history: [CaptionEntry] = []
     private var activeEntry: CaptionEntry?
     private var presentedEntries: [CaptionRow] = []
+    private var speakerTimeline: LiveSpeakerTimeline?
     private var revisionWindow = CaptionRevisionWindow()
     private var presentationTask: Task<Void, Never>?
     private var statusText: String?
@@ -84,11 +87,13 @@ final class CaptionOverlay {
     init(
         stateDirectory: URL? = nil,
         expectsTranslation: Bool = true,
+        showsSpeakers: Bool = false,
         onQuit: (@MainActor () -> Void)? = nil
     ) {
         self.settingsURL = OverlaySettings.resolveFileURL(stateDirectory: stateDirectory)
         self.settings = OverlaySettings.load(from: settingsURL)
         self.expectsTranslation = expectsTranslation
+        self.speakerTimeline = showsSpeakers ? LiveSpeakerTimeline() : nil
         self.onQuit = onQuit
         self.preferredScreenKey = settings.lastScreenKey
 
@@ -178,6 +183,21 @@ final class CaptionOverlay {
         renderAndLayout(showPanel: true)
     }
 
+    func updateSpeakers(_ update: LiveSpeakerUpdate) {
+        guard !isClosed, speakerTimeline != nil else { return }
+        speakerTimeline?.accept(update)
+        // Label the rows actually on screen, including history. A late
+        // result must never reopen a row, refresh its age, or replay text.
+        for (slot, row) in zip(slots, presentedEntries) {
+            slot.setSpeaker(speakerLabel(for: row.entry))
+        }
+    }
+
+    private func speakerLabel(for entry: CaptionEntry) -> LiveSpeakerLabel? {
+        guard let span = entry.speakerSpan, !entry.translationIsStale else { return nil }
+        return speakerTimeline?.label(for: span, draft: entry.stage == .draft)
+    }
+
     func update(_ caption: Caption, expectsTranslation: Bool) {
         guard !isClosed else { return }
         let trimmedSource = caption.source.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -206,7 +226,8 @@ final class CaptionOverlay {
         let previous = visibleEntries()
         statusText = nil
         ingest(CaptionEntry(
-            block: caption.block, revision: caption.revision, stage: caption.stage, source: trimmedSource,
+            block: caption.block, speakerSpan: speakerTimeline == nil ? nil : caption.speakerSpan,
+            revision: caption.revision, stage: caption.stage, source: trimmedSource,
             sourceLanguage: caption.sourceLanguage, expectsTranslation: expectsTranslation,
             translation: incomingTranslation, translationIsStale: false, updatedAt: now
         ))
@@ -607,6 +628,9 @@ final class CaptionOverlay {
             originalSize = round(12.5 * fontScale)
             roleAlpha = 0.56
         }
+
+        slot.configureSpeakerColumn(enabled: speakerTimeline != nil, scale: fontScale, opacity: roleAlpha)
+        slot.setSpeaker(speakerLabel(for: entry))
 
         if !entry.expectsTranslation {
             let stageAlpha: CGFloat = entry.stage == .draft ? 0.72 : 1.0
@@ -1112,18 +1136,27 @@ private final class OverlayPanel: NSPanel {
 }
 
 @MainActor
-private final class CaptionSlotView: NSView {
+final class CaptionSlotView: NSView {
     private static let textFadeKey = "captionFade"
     private static let rowMoveKey = "captionMove"
 
     let primaryLabel = CaptionOverlay.makeLabel()
     let originalLabel = CaptionOverlay.makeLabel()
+    let speakerBadge = NSView()
+    let speakerText = NSTextField(labelWithString: "")
+    private var speakerInset: CGFloat = 0
+    private var badgeSize: NSSize = .zero
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
         primaryLabel.wantsLayer = true
         originalLabel.wantsLayer = true
+        speakerBadge.wantsLayer = true
+        speakerBadge.isHidden = true
+        speakerText.alignment = .center
+        speakerBadge.addSubview(speakerText)
+        addSubview(speakerBadge)
         addSubview(primaryLabel)
         addSubview(originalLabel)
     }
@@ -1131,6 +1164,37 @@ private final class CaptionSlotView: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    func configureSpeakerColumn(enabled: Bool, scale: CGFloat, opacity: CGFloat) {
+        // Reserve the same width for pending, anonymous and matched labels.
+        speakerInset = enabled ? round(74 * scale) : 0
+        badgeSize = enabled ? NSSize(width: round(62 * scale), height: round(24 * scale)) : .zero
+        speakerText.font = .systemFont(ofSize: round(14 * scale), weight: .semibold)
+        speakerBadge.layer?.cornerRadius = round(7 * scale)
+        speakerBadge.alphaValue = opacity
+    }
+
+    func setSpeaker(_ label: LiveSpeakerLabel?) {
+        guard speakerInset > 0, let label else {
+            speakerBadge.isHidden = true
+            speakerText.stringValue = ""
+            return
+        }
+        let color: NSColor
+        switch label {
+        case .myself:
+            color = NSColor(srgbRed: 0.51, green: 0.96, blue: 0.77, alpha: 1)
+        case .speaker(let number):
+            let hues: [CGFloat] = [0.57, 0.10, 0.77, 0.95, 0.49, 0.16, 0.69, 0.04]
+            color = NSColor(calibratedHue: hues[(number - 1) % hues.count], saturation: 0.39, brightness: 1, alpha: 1)
+        case .multiple:
+            color = .white
+        }
+        speakerText.stringValue = label.title
+        speakerText.textColor = color
+        speakerBadge.layer?.backgroundColor = color.withAlphaComponent(0.15).cgColor
+        speakerBadge.isHidden = false
     }
 
     func resetTransitions() {
@@ -1161,17 +1225,16 @@ private final class CaptionSlotView: NSView {
         layer?.add(move, forKey: Self.rowMoveKey)
     }
 
-    func measureHeight(forWidth width: CGFloat, lineSpacing: CGFloat) -> CGFloat {
+    func measureHeight(forWidth availableWidth: CGFloat, lineSpacing: CGFloat) -> CGFloat {
+        let width = availableWidth - speakerInset
         let primaryHeight = CaptionOverlay.measureLabel(primaryLabel, width: width)
         let originalHeight = CaptionOverlay.measureLabel(originalLabel, width: width)
-        if primaryHeight > 0 && originalHeight > 0 {
-            return primaryHeight + lineSpacing + originalHeight
-        }
-        return primaryHeight + originalHeight
+        let gap = primaryHeight > 0 && originalHeight > 0 ? lineSpacing : 0
+        return max(badgeSize.height, primaryHeight + gap + originalHeight)
     }
 
     func layoutLabels(lineSpacing: CGFloat) {
-        let width = bounds.width
+        let width = bounds.width - speakerInset
         let primaryHeight = CaptionOverlay.measureLabel(primaryLabel, width: width)
         let originalHeight = CaptionOverlay.measureLabel(originalLabel, width: width)
         let gap: CGFloat = (primaryHeight > 0 && originalHeight > 0) ? lineSpacing : 0
@@ -1179,8 +1242,19 @@ private final class CaptionSlotView: NSView {
         originalLabel.isHidden = originalHeight == 0
         primaryLabel.isHidden = primaryHeight == 0
 
-        originalLabel.frame = NSRect(x: 0, y: 0, width: width, height: originalHeight)
-        primaryLabel.frame = NSRect(x: 0, y: originalHeight + gap, width: width, height: primaryHeight)
+        let y = round((bounds.height - primaryHeight - gap - originalHeight) / 2)
+        originalLabel.frame = NSRect(x: speakerInset, y: y, width: width, height: originalHeight)
+        primaryLabel.frame = NSRect(x: speakerInset, y: y + originalHeight + gap, width: width, height: primaryHeight)
+        if speakerInset > 0 {
+            let topLabel = primaryHeight > 0 ? primaryLabel : originalLabel
+            let lineHeight = min(topLabel.frame.height, ceil((topLabel.font?.pointSize ?? 14) * 1.35))
+            let badgeY = min(bounds.height - badgeSize.height,
+                             max(0, round(topLabel.frame.maxY - (lineHeight + badgeSize.height) / 2)))
+            speakerBadge.frame = NSRect(origin: NSPoint(x: 0, y: badgeY), size: badgeSize)
+            let height = ceil(speakerText.cell?.cellSize.height ?? badgeSize.height)
+            speakerText.frame = NSRect(x: 0, y: round((badgeSize.height - height) / 2),
+                                       width: badgeSize.width, height: height)
+        }
     }
 }
 

@@ -96,10 +96,12 @@ final class SpeakerAnalysis {
         let samples: [Float]
     }
 
-    private static let windowSize = 5 * AudioWindows.sampleRate
+    private let windowSize: Int
     private let state: URL
-    private let storage: SessionStorage
+    private let storage: SessionStorage?
     private let diagnostics: BackendDiagnostics?
+    private let onLiveUpdate: ((LiveSpeakerUpdate) -> Void)?
+    private let liveVoice: LiveVoiceMatcher?
     private var worker: SpeakerWorker?
     private var unavailable = false
     private var writeError: Error?
@@ -110,32 +112,59 @@ final class SpeakerAnalysis {
     private var queue: [Window] = []
     private var pending: Task<Void, Never>?
 
-    init(state: URL, storage: SessionStorage, diagnostics: BackendDiagnostics? = nil) {
+    init(state: URL, storage: SessionStorage?, diagnostics: BackendDiagnostics? = nil,
+         onLiveUpdate: ((LiveSpeakerUpdate) -> Void)? = nil, voiceMode: LiveVoiceMode? = nil) {
         self.state = state
         self.storage = storage
         self.diagnostics = diagnostics
+        self.onLiveUpdate = onLiveUpdate
+        // Keep the five-second batches for saved-only and offline consumers.
+        windowSize = onLiveUpdate == nil ? 5 * AudioWindows.sampleRate : 6 * AudioWindows.sampleRate / 5
+        if let voiceMode, let onLiveUpdate {
+            liveVoice = LiveVoiceMatcher(state: state, mode: voiceMode, update: onLiveUpdate)
+        } else {
+            liveVoice = nil
+        }
     }
 
     func append(_ samples: [Float], offline: Bool) async {
+        // Start loading on the first live packet instead of waiting for a
+        // full window. Leave file reprocessing and saved-only sessions lazy.
+        if onLiveUpdate != nil, start == 0, buffer.isEmpty, !samples.isEmpty {
+            scheduleDrain()
+        }
         var offset = 0
         while offset < samples.count {
-            let count = min(Self.windowSize - buffer.count, samples.count - offset)
+            let count = min(windowSize - buffer.count, samples.count - offset)
             buffer.append(contentsOf: samples[offset..<offset + count])
             offset += count
-            if buffer.count == Self.windowSize {
+            if buffer.count == windowSize {
                 flush()
                 if offline { await pending?.value }
             }
         }
     }
 
-    func finish() async throws {
+    func finish(interrupted: Bool = false) async throws {
+        if interrupted {
+            liveVoice?.stop()
+            // A display-only session has no journal to finish. Do not wait
+            // for models still loading when the user closes the window.
+            if storage == nil {
+                unavailable = true
+                pending?.cancel()
+                worker?.stop()
+                queue.removeAll()
+                return
+            }
+        }
         flush()
         await pending?.value
         if let worker, !unavailable, !backlog {
             await analyze([], through: Double(start) / Double(AudioWindows.sampleRate), with: worker)
         }
         worker?.stop()
+        await liveVoice?.finish()
         let end = Double(start) / Double(AudioWindows.sampleRate)
         if processedThrough < end {
             annotate(start: processedThrough, end: end, status: backlog ? "backlog_skipped" : "unavailable")
@@ -149,12 +178,19 @@ final class SpeakerAnalysis {
         start += buffer.count
         buffer.removeAll(keepingCapacity: true)
         guard !unavailable, !backlog else { return }
-        guard queue.count < 2 else {
+        // Loading the live model once can take longer than a normal decode.
+        // Bound the initial queue by the startup timeout, then keep ten seconds.
+        let seconds = onLiveUpdate != nil && processedThrough == 0 ? 20 : 10
+        guard queue.count < seconds * AudioWindows.sampleRate / windowSize else {
             backlog = true
-            diagnostic("Speaker analysis is behind. Reprocess the recording for the remaining labels.")
+            diagnostic("話者分離が追いつかないため，以降は話者表示なしで字幕を続けます．")
             return
         }
         queue.append(window)
+        scheduleDrain()
+    }
+
+    private func scheduleDrain() {
         if pending == nil {
             pending = Task { await drain() }
         }
@@ -162,32 +198,36 @@ final class SpeakerAnalysis {
 
     private func drain() async {
         defer { pending = nil }
-        while !queue.isEmpty {
-            let window = queue.removeFirst()
+        guard !unavailable else { return }
+        if worker == nil {
             do {
-                if worker == nil {
-                    let launched = try SpeakerWorker(state: state, errorOutput: diagnostics?.processStandardError ?? .standardError)
-                    try await launched.waitUntilReady()
-                    worker = launched
-                }
-                guard let worker else { throw JimakuError("Speaker worker unavailable.") }
-                let end = Double(window.start + window.samples.count) / Double(AudioWindows.sampleRate)
-                await analyze(window.samples, through: end, with: worker)
-                if unavailable { return }
+                let launched = try SpeakerWorker(state: state, errorOutput: diagnostics?.processStandardError ?? .standardError)
+                worker = launched
+                try await launched.waitUntilReady()
             } catch {
                 disable(error)
                 return
             }
+        }
+        guard let worker else { return }
+        while !unavailable, !queue.isEmpty {
+            let window = queue.removeFirst()
+            let end = Double(window.start + window.samples.count) / Double(AudioWindows.sampleRate)
+            await analyze(window.samples, through: end, with: worker)
         }
     }
 
     private func analyze(_ pcm: [Float], through limit: Double, with worker: SpeakerWorker) async {
         do {
             let response = try await worker.analyze(pcm, from: processedThrough, through: limit)
+            guard !unavailable else { return }
+            let turns = response.turns ?? []
             if let end = response.end, end > processedThrough {
-                annotate(start: processedThrough, end: end, status: "ready", turns: response.turns ?? [])
+                annotate(start: processedThrough, end: end, status: "ready", turns: turns)
                 processedThrough = end
+                onLiveUpdate?(.window(through: end, turns: turns))
             }
+            liveVoice?.consume(pcm, turns: turns, through: processedThrough, final: pcm.isEmpty)
         } catch {
             disable(error)
         }
@@ -202,16 +242,18 @@ final class SpeakerAnalysis {
     }
 
     private func disable(_ error: Error) {
+        guard !unavailable else { return }
         diagnostic("Speaker analysis unavailable: \(error.localizedDescription)")
         unavailable = true
         worker?.stop()
+        liveVoice?.stop()
         queue.removeAll()
     }
 
     private func annotate(start: Double, end: Double, status: String, turns: [SpeakerTurn] = []) {
         do {
-            try storage.append(SessionEvent(kind: "speaker_window", start: start, end: end,
-                                            turns: turns, status: status))
+            try storage?.append(SessionEvent(kind: "speaker_window", start: start, end: end,
+                                             turns: turns, status: status))
         } catch {
             writeError = error
         }

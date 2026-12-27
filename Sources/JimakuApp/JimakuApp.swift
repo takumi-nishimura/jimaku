@@ -293,8 +293,11 @@ struct LiveOptions {
                 throw JimakuError("--auto-reprocess は通常の --save --record 専用です．")
             }
         }
-        if skipProfile && defaults == nil && !autoReprocess {
-            throw JimakuError("--no-profile は再処理専用です．")
+        if skipProfile && defaults == nil && !autoReprocess && !speakers {
+            throw JimakuError("--no-profile は --speakers または再処理と一緒に使います．")
+        }
+        if speakers && defaults == nil && headless && save == nil {
+            throw JimakuError("--headless で --speakers を使う場合は，話者区間の保存先に --save を指定してください．")
         }
         if mic && file != nil {
             throw JimakuError("--mic と --file は同時に指定できない．")
@@ -456,6 +459,21 @@ struct LiveOptions {
         }
     }
 
+    var showsLiveSpeakers: Bool {
+        speakers && !headless && !machineReadable && reprocessOf == nil
+    }
+
+    func liveVoiceMode(in state: URL) -> LiveVoiceMode? {
+        guard showsLiveSpeakers, !skipProfile else { return nil }
+        let files = FileManager.default
+        if files.fileExists(atPath: state.appendingPathComponent("voice-profile.json").path) {
+            return .registered
+        }
+        // Speaker-only installs still work without the optional ECAPA model.
+        let model = state.appendingPathComponent("models/ecapa-voxceleb/model.safetensors")
+        return files.isReadableFile(atPath: model.path) ? .anonymous : nil
+    }
+
     var enableDrafts: Bool {
         draftsOverride ?? (!headless || benchmark == .realtime)
     }
@@ -524,9 +542,9 @@ struct Jimaku {
                    [--benchmark realtime|offline]
                    [--speak [--speech-output UID | --speech-wav NEW_DIRECTORY] [--speech-interrupt]]
                    [--tts-profile | --voice-reference WAV --voice-transcript TEXT_FILE]
-                   [--machine-readable] [--save [DIRECTORY] [--record] [--speakers]]
+                   [--speakers [--no-profile]] [--machine-readable] [--save [DIRECTORY] [--record]]
                    [--auto-reprocess [--no-profile]]
-            jimaku record [DIRECTORY] [--mic | --file AUDIO] [--no-reprocess | --no-profile]
+            jimaku record [DIRECTORY] [--mic | --file AUDIO] [--no-reprocess] [--speakers] [--no-profile]
             jimaku audio inputs | outputs | check [--mic]
             jimaku voice tts register --file WAV --transcript TEXT_FILE | status | forget
             jimaku voice register [--file AUDIO] | status | forget
@@ -556,7 +574,7 @@ struct Jimaku {
             if arguments == ["record", "--help"] || arguments == ["record", "-h"] {
                 print("""
                 jimaku record [DIRECTORY] [--mic | --file AUDIO] [--from auto|en|ja] [--to auto|en|ja|off]
-                              [--no-reprocess | --no-profile] [--speakers | --no-speakers]
+                              [--no-reprocess] [--no-profile] [--speakers | --no-speakers]
                 Save audio and captions, then reprocess once unless --no-reprocess is set.
                 Default input is system audio, translation off. Use Ctrl+C to stop each step.
                 """)
@@ -666,9 +684,9 @@ struct Jimaku {
             } else {
                 options = try LiveOptions(arguments)
             }
-            guard (!options.record && !options.speakers) || options.save != nil,
+            guard !options.record || options.save != nil,
                   !options.checkAudio || options.save == nil else {
-                throw JimakuError("--record and --speakers require --save, which cannot be used with --check-audio.")
+                throw JimakuError("--record requires --save, which cannot be used with --check-audio.")
             }
             guard !options.machineReadable || options.save != nil else {
                 throw JimakuError("--machine-readable requires --save.")
@@ -687,6 +705,7 @@ struct Jimaku {
             let overlay: CaptionOverlay? = options.headless ? nil : CaptionOverlay(
                 stateDirectory: state,
                 expectsTranslation: options.target != nil,
+                showsSpeakers: options.showsLiveSpeakers,
                 onQuit: { runnerRef?.requestStop() }
             )
             let runner = LiveSession(options: options, stateDirectory: state, overlay: overlay)
@@ -1177,9 +1196,22 @@ private final class LiveSession {
                 translationSettings: translationSettings, onTiming: timingHandler
             )
         }
-        let speakers = options.speakers && !options.matchProfile && options.recordingPlan != .longForm ? storage.map {
-            SpeakerAnalysis(state: state, storage: $0, diagnostics: diagnostics)
-        } : nil
+        let speakers: SpeakerAnalysis?
+        if options.speakers, !options.matchProfile, options.recordingPlan != .longForm {
+            let update: ((LiveSpeakerUpdate) -> Void)?
+            if options.showsLiveSpeakers, let overlay {
+                update = { overlay.updateSpeakers($0) }
+            } else {
+                update = nil
+            }
+            speakers = SpeakerAnalysis(
+                state: state, storage: storage, diagnostics: diagnostics,
+                onLiveUpdate: update,
+                voiceMode: options.liveVoiceMode(in: state)
+            )
+        } else {
+            speakers = nil
+        }
         var children: [pid_t] = []
         if options.benchmark != nil {
             children = await recognizer.processIDs
@@ -1277,10 +1309,10 @@ private final class LiveSession {
             source.stop()
             feed.cancel()
             _ = await feed.result
-            try await speakers?.finish()
+            try await speakers?.finish(interrupted: true)
             throw error
         }
-        try await speakers?.finish()
+        try await speakers?.finish(interrupted: interrupted)
     }
 
     private func processWholeFile(

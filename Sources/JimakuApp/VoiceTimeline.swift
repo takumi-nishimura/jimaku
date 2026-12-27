@@ -7,10 +7,16 @@ struct VoiceTimeline {
     private var spans: [SpeakerTurn] = []
     var unavailable = false
 
+    private func adjacent(_ first: SpeakerTurn, _ next: SpeakerTurn) -> Bool {
+        (first.end * 16_000).rounded() == (next.start * 16_000).rounded()
+    }
+
     mutating func append(_ turns: [SpeakerTurn]) {
         for turn in turns {
             guard let speaker = turn.speaker else { continue }
-            if let last = spans.last, last.speaker == speaker, last.end == turn.start {
+            // The diarizer reports seconds. Boundaries computed from hops and
+            // frame indices can differ slightly even at the same PCM sample.
+            if let last = spans.last, last.speaker == speaker, adjacent(last, turn) {
                 spans[spans.count - 1] = SpeakerTurn(start: last.start, end: turn.end, speaker: speaker)
             } else {
                 spans.append(turn)
@@ -32,6 +38,47 @@ struct VoiceTimeline {
             }
         }
         return result
+    }
+
+    /// Keep a potentially unfinished turn across diarizer responses. Split
+    /// sustained speech with margin above ECAPA's two active seconds per
+    /// check. Natural pauses within a turn do not count as active audio.
+    mutating func takeCompleted(through end: Double, final: Bool) -> (turns: [SpeakerTurn], keepFrom: Double) {
+        var tail: [SpeakerTurn] = []
+        if !final, let last = spans.last, abs(last.end - end) < 1.0 / 32_000 {
+            if last.end - last.start >= 6 {
+                let split = last.end - 3
+                spans[spans.count - 1] = SpeakerTurn(start: last.start, end: split, speaker: last.speaker)
+                tail = [SpeakerTurn(start: split, end: last.end, speaker: last.speaker)]
+            } else {
+                // Hold a short continuous run until the next silence or
+                // overlap, even if the predicted number briefly flickers.
+                var first = spans.count - 1
+                while first > 0, last.end - spans[first - 1].start <= 6,
+                      adjacent(spans[first - 1], spans[first]) {
+                    first -= 1
+                }
+                tail = Array(spans[first...])
+                spans.removeSubrange(first...)
+            }
+        }
+        var ready: [SpeakerTurn] = []
+        var first = 0
+        for i in spans.indices {
+            if i + 1 < spans.count, adjacent(spans[i], spans[i + 1]) { continue }
+            let group = spans[first...i]
+            let duration = spans[i].end - spans[first].start
+            // Only recheck repeated switches inside one uninterrupted
+            // utterance. A nil candidate can never become a self match.
+            if group.count >= 3, (3...6).contains(duration), Set(group.map(\.speaker)).count == 2 {
+                ready.append(SpeakerTurn(start: spans[first].start, end: spans[i].end, speaker: nil))
+            } else {
+                ready += VoiceTimeline(spans: Array(group)).candidates
+            }
+            first = i + 1
+        }
+        spans = tail
+        return (ready, tail.first?.start ?? end)
     }
 
     static func read(_ span: SpeakerTurn, file: AVAudioFile, buffer: AVAudioPCMBuffer) throws -> [Float] {

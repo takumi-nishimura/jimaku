@@ -48,11 +48,12 @@ final class VoiceProfileWorker {
         if process.isRunning { process.terminate() }
     }
 
-    func exchange(_ pcm: [Float]? = nil) async throws -> String {
+    func exchange(_ pcm: [Float]? = nil, liveSpeaker: UInt8? = nil) async throws -> String {
         var packet = Data()
         if let pcm {
             var size = UInt32(pcm.count * 4).littleEndian
-            packet = Data(bytes: &size, count: 4)
+            if let liveSpeaker { packet.append(liveSpeaker) }
+            packet.append(Data(bytes: &size, count: 4))
             pcm.withUnsafeBytes { packet.append(contentsOf: $0) }
         }
         return try await exchange(packet: packet)
