@@ -143,6 +143,35 @@ class ProjectionTests(unittest.TestCase):
         self.assertTrue(tails[0, 32000:36000].any())
         self.assertFalse(tails[0, 36000:].any())
 
+    def test_independent_matches_reuse_embeddings_without_changing_audio_or_events(
+        self,
+    ):
+        np = self.np
+        calls = []
+
+        def encode(x):
+            calls.append(len(x))
+            return self.encode(x)
+
+        match = separate.Matcher(encode, [self.a, self.b])
+        mix = np.concatenate((self.a[:16_000], np.zeros(8_000), self.b[:9_600]))
+        slots = np.stack((mix, np.zeros_like(mix)))
+        calls.clear()
+        before, events = match.assign(mix, slots)
+        expected = calls.copy()
+        calls.clear()
+        seen = []
+        after, actual = match.assign(
+            mix, slots, on_match=lambda *args: seen.append(args)
+        )
+        self.assertEqual(calls, expected)
+        self.assertEqual(events, actual)
+        np.testing.assert_array_equal(before, after)
+        self.assertEqual([s[:3] for s in seen], [(0, 16_000, 0), (24_000, 33_600, 1)])
+        for _, _, side, projected, original in seen:
+            np.testing.assert_array_equal(projected, match.references[side])
+            np.testing.assert_array_equal(original, match.references[side])
+
     def test_unmasked_evidence_requires_small_residual_and_agreement(self):
         np = self.np
 

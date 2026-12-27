@@ -23,6 +23,7 @@ RATE = 16_000
 FRAME = 320
 MAX_SECONDS = 60
 SIDES = ("local", "peer")
+MIN_SIMILARITY = 0.5
 
 
 def read_pcm(path: Path, limit: int) -> bytes:
@@ -47,7 +48,7 @@ def decide(scores, voiced_frames: int) -> int | None:
     if voiced_frames < 25 or len(scores) != 2 or not all(map(math.isfinite, scores)):
         return None
     a, b = scores
-    if max(a, b) < 0.5 or abs(a - b) < 0.15:
+    if max(a, b) < MIN_SIMILARITY or abs(a - b) < 0.15:
         return None
     return 0 if a > b else 1
 
@@ -144,14 +145,21 @@ class Matcher:
             raise ValueError("Invalid speaker embedding")
         return v / size
 
-    def identify(self, frames, active, start, stop, *, original=None, split=True):
+    def identify(
+        self, frames, active, start, stop, *, original=None, split=True, on_match=None
+    ):
         """A confident long passage must not vouch for an unrelated short reply."""
         import numpy as np
 
         voiced = frames[start:stop][active[start:stop]]
         side = None
+        clean = None
         if len(voiced) >= 25:
-            scores = self.references @ self.vector(voiced)
+            projected = self.vector(voiced)
+            scores = self.references @ projected
+            projected_side = (
+                decide(scores, len(voiced)) if on_match is not None else None
+            )
             # A near-identity mask can distort weak consonants enough to change
             # the embedding. Use the unmodified recording for verification only
             # when the residual over the entire region is small.
@@ -160,7 +168,8 @@ class Matcher:
                 if np.linalg.norm(section - frames[start:stop]) < 0.05 * np.linalg.norm(
                     section
                 ):
-                    raw = self.references @ self.vector(section[active[start:stop]])
+                    clean = self.vector(section[active[start:stop]])
+                    raw = self.references @ clean
                     if (
                         np.argmax(raw) != np.argmax(scores)
                         or abs(scores[0] - scores[1]) < 0.15
@@ -207,9 +216,18 @@ class Matcher:
                             return
                 side = None
                 break
+        # Only pass independently identified, unsplit regions to the local
+        # observer. Keep embeddings out of public events and worker messages.
+        if (
+            on_match is not None
+            and clean is not None
+            and side is not None
+            and side == projected_side
+        ):
+            on_match(start * FRAME, stop * FRAME, side, projected, clean)
         yield start, stop, side
 
-    def assign(self, mixture, slots, *, tails=None):
+    def assign(self, mixture, slots, *, tails=None, on_match=None):
         import numpy as np
 
         output = np.zeros((2, len(mixture)), dtype=np.float32)
@@ -228,7 +246,7 @@ class Matcher:
                 result
                 for first, last in regions(active)
                 for result in self.identify(
-                    frames, active, first, last, original=original
+                    frames, active, first, last, original=original, on_match=on_match
                 )
             )
             for start, stop, side in decisions:
@@ -271,7 +289,7 @@ class Separator:
         self.matcher = Matcher(encoder.encode, references)
         self.model = load(str(models / SIDON.directory))
 
-    def run(self, mixture, *, tails=None):
+    def run(self, mixture, *, tails=None, on_match=None):
         import numpy as np
         from mlx_audio.utils import resample_audio
 
@@ -288,7 +306,7 @@ class Separator:
                 for y in split.speakers
             ]
         )
-        return self.matcher.assign(mixture, tracks, tails=tails)
+        return self.matcher.assign(mixture, tracks, tails=tails, on_match=on_match)
 
 
 def pcm16(audio):
