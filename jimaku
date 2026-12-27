@@ -42,7 +42,7 @@ Live captions and two-way English–Japanese translation for macOS
 字幕・録音・通訳
   jimaku live [--mic]           ライブ字幕と日英翻訳．引数なしの jimaku と同じ
   jimaku record [DIR] [--mic]   音声と字幕を保存し，停止後に自動で再文字起こし
-  jimaku duplex                 2人の音声を分けて双方向に通訳
+  jimaku duplex --help          2人の音声を分けて双方向に通訳する方法を確認
 
 保存した会話
   jimaku session open           保存先をFinderで開く
@@ -55,7 +55,8 @@ Live captions and two-way English–Japanese translation for macOS
   jimaku voice                  自分の声の登録・確認・削除
   jimaku audio                  機器一覧，入力確認，音声処理
   jimaku doctor [--meeting]     準備状態をJSONで確認
-  ./jimaku setup | install      ソースからモデルを準備・コマンドを導入
+  ./jimaku install              ソースからモデルを準備し，コマンドを導入
+  ./jimaku setup --help         追加モデルや開発環境の準備方法を確認
   jimaku dev                    開発・連携用の操作
 
 入力は既定でPCの再生音声．マイクは --mic．停止は Ctrl+C．
@@ -159,10 +160,12 @@ USAGE
         voice)
             cat <<'USAGE'
 jimaku voice register [--file AUDIO]   話者照合用に自分の声を登録
-jimaku voice status | forget           登録状態を確認・削除
+jimaku voice status                    話者照合用の登録を確認
+jimaku voice forget                    話者照合用の登録を削除
 jimaku voice tts register --file WAV --transcript TEXT_FILE
-jimaku voice tts status | forget       英語読み上げ用の参照先を確認・削除
-  register はファイルを省くとマイクを30秒間使用する．照合用の登録と読み上げ用の登録は別．
+jimaku voice tts status                英語読み上げ用の参照先を確認
+jimaku voice tts forget                参照先の登録を解除．元のファイルは残る
+  voice register はファイルを省くとマイクを30秒間使用する．照合用の登録と読み上げ用の登録は別．
 USAGE
             ;;
         duplex)
