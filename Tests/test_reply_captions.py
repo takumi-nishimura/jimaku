@@ -45,6 +45,50 @@ def caption(side="local", source="はい。", block=1, recovered=False):
 
 
 class ReplyCaptions(unittest.TestCase):
+    def test_unknown_caption_preserves_words_without_speaker_credit(self):
+        anonymous = dict(
+            side="unknown", sourceOnly=True, caption=caption()[0]["caption"]
+        )
+        main = caption("peer", "Please continue.")
+        first = main + caption()
+        after = main + [anonymous]
+        for known in (True, False):
+            counts = score([sample(known)], first, after, unattributed=True)["counts"]
+            self.assertEqual(counts["primaryMatch"]["both"], 1)
+            self.assertEqual(counts["retained"]["both"], 1)
+            self.assertEqual(counts["unattributedMatch"]["afterOnly"], 1)
+            self.assertEqual(
+                counts["match" if known else "absentText"]["beforeOnly"], 1
+            )
+        duplicate = score([sample()], first, first + [anonymous], unattributed=True)[
+            "counts"
+        ]
+        self.assertEqual(duplicate["duplicateReply"]["afterOnly"], 1)
+        self.assertEqual(duplicate["retained"]["beforeOnly"], 1)
+
+    def test_only_explicit_untranslated_anonymous_events_can_skip_translation(self):
+        a, b = caption()
+        anonymous: dict[str, object] = dict(
+            side="unknown", sourceOnly=True, caption=a["caption"]
+        )
+        with self.assertRaises(ValueError):
+            score([sample()], [], [anonymous])
+        with self.assertRaises(ValueError):
+            score([sample()], [anonymous], [], unattributed=True)
+        for events in (
+            [{**anonymous, "side": "local"}],
+            [{**anonymous, "sourceOnly": False}],
+            [{**anonymous, "to": "en"}],
+            [{**anonymous, "caption": b["caption"]}],
+            [{**anonymous, "caption": dict(a["caption"], translation="no")}],
+            [{**anonymous, "synthesis": {}}],
+            [{**anonymous, "caption": dict(a["caption"], end=3)}],
+            [anonymous, anonymous],
+            [a, anonymous],
+        ):
+            with self.subTest(events=events), self.assertRaises(ValueError):
+                score([sample()], [], events, unattributed=True)
+
     def test_primary_voice_cannot_count_as_the_absent_reply(self):
         first = caption("peer", "Please continue.")
         false = caption(recovered=True)

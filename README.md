@@ -196,7 +196,7 @@ jimaku --translate-final-only       # Translate only finalized captions to reduc
 - モデルを準備してから入力を開始し，無音が400ミリ秒続くか，連続した音が8秒に達した時点で分離を行う．直前2秒，長い区間では直前5秒を文脈に使う．無音を検出しにくい環境では，区切りを待つ分だけ字幕の表示が遅れる．
 - 2秒以上の区間で片方または両方の発声が0.5秒に満たないときは，直前1秒と0.5秒を使って再判定し，各サンプルの中央値を採る．1通りだけで割り当てた返事を抑えるためで，分離処理の時間が増える．両者が十分に発声しているときは，重なった語頭を残すために5秒の文脈での結果を使う．
 - 再判定した区間は標準エラーの `isolationChecks` に出し，重なる原文ブロックの字幕にも付ける．`start` と `end` は分離区間全体の開始・終了サンプル番号（16 kHz，終了は含まない）．`local` と `peer` は，20ミリ秒ごとの音の有無（RMSが0.002を超えるか）が3通りで一致しなかったサンプル数．本人である確率は示さない．同一区間は複数の字幕に付くことがあるので，合計は終了時の `isolation` の `recheckedWindows`，`disputedLocalFrames`，`disputedPeerFrames` を使う．
-- `--json` の字幕には `estimated: true` が付く．話者の推定に従って翻訳方向が決まる．`--pcm` では推定した2本を元と同じ長さのステレオ音声で受け取れる．入力の重複指定，`--speak`，`--drafts`，`--suppress-bleed` は併用できない．
+- `--json` の話者付き字幕には `estimated: true` が付く．話者の推定に従って翻訳方向が決まる．`--pcm` では推定した2本を元と同じ長さのステレオ音声で受け取れる．入力の重複指定，`--speak`，`--drafts`，`--suppress-bleed` は併用できない．
 - 長い発話の途中で認識区間を強制的に分けた場合，原文と時刻は各ブロックに残す．文末まで届いていなければ同じ側の原文を最大3ブロックまでつないで訳し，最後の字幕に訳文と先頭の `translationStartBlock` を付ける．
 - 標準エラーの `unassignedSamples` は，入力に音があり両方の出力が無音になった区間を16 kHzの開始・終了サンプル番号で返す（終了は含まない）．終了時の `isolation` には元の入力の診断値，分離回数 `windows`，8秒での分割回数 `forced`，保留した合計サンプル数 `heldFrames` が入る．保留がゼロでも，短い返答や重なった語を正しく割り当てられた保証はない．
 
@@ -232,6 +232,32 @@ jimaku --translate-final-only       # Translate only finalized captions to reduc
 - 補正前に片側の出力が処理区間全体で無音で，補正後に音が出た場合は，該当する側に `localRecovered` または `peerRecovered` を付ける．その区間と重なる同じ側の字幕には `recoveredFromSilence: true` が付く．従来は保留された話者の推定を含むため，短い返事の誤帰属を確認するときに使う．もともと残っていた発話の音量調整や語尾の補正には付かない．
 - 登録者2人と別の話者が同時に話すと，2本の分離音から一方または両方の発言が欠けることがある．2回の推定がともに160ミリ秒以上連続して3人の発声を示した場合，標準エラーと該当する字幕に `threeWayOverlap` を出す．元の入力上の `start` から `end` の直前までを16 kHzのサンプル番号で示す．字幕を生成できなかった場合も標準エラーと終了時の `isolation.speakerContext.threeWayOverlapSamples` に残る．これは録音を確認する目安で，実際の人数や認識の成否は確定できない．
 - 追加判定で処理時間が増える．似た声，短い語，強い重なり，参照時から声の高さや音質が大きく変わる場合には，誤帰属や欠落が起こり得る．推定結果は本人確認に使えず，自動読み上げも使えない．
+
+#### 短い返事を話者未確定のまま残す（実験用）
+
+声の似た人の相づちを誤って本人の発言として訳したくないときは，単一入力の `--json` に `--unattributed-replies auto` を加える．既定は無効．**未登録の人の声も字幕に含まれる**ため，その場の発言を記録してよいときだけ使う．
+
+```sh
+./jimaku duplex --shared-file mix.wav --local-reference me.wav --peer-reference other.wav \
+    --engine speechcpp --speech-model cohere-transcribe-2.0-nano \
+    --speaker-context --unattributed-replies auto --json
+```
+
+- `--shared-mic` と `--shared-input UID` でも使える．上の例は分離と話者照合に加え，Nanoと通訳用の翻訳モデルを使う．`--speaker-context` は任意．未確定字幕用に認識モデルをもう1つ起動し，入力開始前に準備する．
+- `auto` は返事ごとに言語を判定する．日英で別のモデルを指定した場合は英語側のモデルを使う．`ja` または `en` はその言語のモデルで返事の認識言語を固定する．長い発話の翻訳方向は変わらない．
+- 20ミリ秒ごとの音から，発声の始まりから終わりまでが1.5秒以内で，通常の字幕に必要な音量の発声が計120ミリ秒以上ある区間を選ぶ．長さに基づく保守的な扱いで，登録者本人の短い返事も未確定になる．話者の確信度は算出しない．
+- 単独の短い区間は混合音から1回だけ認識する．長い発話に重なる短い声は分離した側だけを取り出し，長い発話を残す．`--speaker-context` では，参照順を替えた2回の判定が別の話者の発声を示し，先行話者の後に120ミリ秒以上その声が続く場合に，先行話者の音を引いた残りも調べる．
+- 背景音で8秒ごとに分割される場合は，通常の字幕の発話検出を使い，分割点をまたぐ可能性のある断片を避ける．強い重なり，弱い声，分割点付近では欠落や誤帰属が残る．単音に近い音を除外しても雑音が言葉になることがある．
+
+未確定の返事では，例えば次の1行で字幕が完結する．
+
+```json
+{"side":"unknown","sourceOnly":true,"replyAudio":"mixture","from":"ja","caption":{"stage":"final","block":1,"revision":1,"start":11.4,"end":11.58,"sourceLanguage":"ja","source":"はい。","translationComplete":false}}
+```
+
+- `sourceOnly: true` のときは訳文の後続通知を待たない．`to` は付かず，両側の認識・翻訳履歴と読み上げには入らない．認識できなければ字幕を作らない．自動判定で言語が分からない場合は `from` と `sourceLanguage` も省略する．
+- `block` は `side` ごとに数え，`start` と `end` は元の入力の秒数で表す．発話順に並べるときは時刻を使う．`replyAudio` には混合音の `mixture`，分離音の `separated`，先行話者の音を引いた `residual` のいずれかを出す．
+- 終了時の `isolation.unattributedReplies` に認識に渡した件数 `attempted`，字幕になった件数 `emitted`，単音として除いた件数 `rejectedTones` を出す．`unassignedSamples` と分離の診断値は，未確定字幕への振り分け前の値である．
 
 ### 訳文を読み上げる
 
@@ -520,6 +546,15 @@ uv run --no-project --python "$python" python benchmarks/reply_captions.py lobby
 `reply_captions.py` は，試行の間に6秒の無音を入れ，入力フレーム内での発声位置を保つ．各原文と翻訳完了の通知を対応付け，訳文が欠けた場合や入力の長さが変わった場合は採点を中止する．`match` は登録者の返事の原文一致，`absentText` は未登録者の試行で不在の登録者側に字幕が出た件数．それぞれのうち，該当する側に `recoveredFromSilence` が付いた件数が `recoveredMatch` と `recoveredAbsent`．復元の印は正しい返事と誤帰属の両方に付く．訳文の意味は採点しない．
 
 `--by-voice` を付けると，返事をした合成音声の名前・言語・登録の有無ごとに，同じ項目を `byVoice` にも出す．未登録者全体の `absentText` が少ない場合でも，特定の声に誤りが集中していないかを確認できる．
+
+未確定字幕を評価するときは，両条件で `--speaker-context` を有効にし，片方だけに `--unattributed-replies auto` を加える．
+
+```sh
+uv run --no-project --python "$python" python benchmarks/reply_captions.py lobby "$scratch/lobby.zip" \
+    --unattributed-replies --by-voice
+```
+
+`retained` は返事側の原文または未確定字幕で正規化後の返事が1回だけ一致した件数，`duplicateReply` は複数回一致した件数．話者付きの原文一致 `match`，未確定の原文一致 `unattributedMatch`，不在側の字幕 `absentText`，先行文の一致 `primaryMatch` を分けて確認する．`beforeOnly` は追加前だけ，`afterOnly` は追加後だけ，`both` は両方，`neither` はどちらにも該当しなかった試行を数える．訳の意味や実際の話者の本人性は判定しない．
 
 通常は言語ごとに未登録者4人の単独発声を調べ，うち1人を全タイミングで先行文に重ねる．`--all-offsets` を付けると4人とも全タイミングで評価する（各組の未登録者160件）．`--quiet-replies` を付けると登録者，未登録者とも返事の振幅だけを半分にする．単独音声による認識と係数の計算にも同じ振幅を使う．
 

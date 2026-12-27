@@ -80,21 +80,35 @@ def validate_stream(report, frames, context):
         raise ValueError("duplex input, coverage or speaker mode differs")
 
 
-def assign(cases, events):
-    """Require one complete translation for each source before counting its words."""
+def assign(cases, events, *, unattributed=False):
+    """Require a translation pair or an explicit, terminal source-only event."""
     grouped = [[] for _ in cases]
     pending = {}
     finished = set()
     for event in events:
         c = event["caption"]
-        direction = (event["side"], event["from"], event["to"])
-        if (
-            direction not in (("local", "ja", "en"), ("peer", "en", "ja"))
-            or event.get("estimated") is not True
-            or c["stage"] != "final"
-            or not c["source"].strip()
-        ):
+        anonymous = event["side"] == "unknown"
+        if c["stage"] != "final" or not c["source"].strip():
             raise ValueError("unexpected shared-input caption")
+        if anonymous:
+            if (
+                not unattributed
+                or event.get("sourceOnly") is not True
+                or "to" in event
+                or "synthesis" in event
+                or event.get("from") not in (None, *LANGUAGES)
+                or c["translationComplete"] is not False
+                or c.get("translation") is not None
+                or c["end"] - c["start"] > 1.500001
+            ):
+                raise ValueError("unexpected source-only caption")
+        elif (
+            (event["side"], event.get("from"), event.get("to"))
+            not in (("local", "ja", "en"), ("peer", "en", "ja"))
+            or event.get("estimated") is not True
+            or "sourceOnly" in event
+        ):
+            raise ValueError("unexpected direction")
         key = (event["side"], c["block"], c["revision"])
         identity = (
             c["start"],
@@ -104,11 +118,15 @@ def assign(cases, events):
         )
         if key in finished or (not c["translationComplete"] and key in pending):
             raise ValueError("duplicate caption")
-        if not c["translationComplete"]:
-            pending[key] = identity
-            continue
-        if pending.pop(key, None) != identity or not c.get("translation", "").strip():
-            raise ValueError("translation does not match the original caption")
+        if not anonymous:
+            if not c["translationComplete"]:
+                pending[key] = identity
+                continue
+            if (
+                pending.pop(key, None) != identity
+                or not c.get("translation", "").strip()
+            ):
+                raise ValueError("translation does not match the original caption")
         finished.add(key)
         # Permit VAD padding, but never silently assign a caption in a long gap.
         matches = [
@@ -125,7 +143,10 @@ def assign(cases, events):
     return grouped
 
 
-def outcomes(case, events):
+def outcomes(case, events, *, unattributed=False):
+    replies = [e["caption"]["source"] for e in events if e["side"] == "unknown"]
+    events = [e for e in events if e["side"] != "unknown"]
+
     def text(language):
         return " ".join(
             e["caption"]["source"]
@@ -137,6 +158,17 @@ def outcomes(case, events):
     primary = "en" if language == "ja" else "ja"
     gap = case["gap"]
     match = units(text(language), language) == units(case["word"], language)
+    if unattributed:
+        exact = [units(r, language) == units(case["word"], language) for r in replies]
+        kept = int(match) + sum(exact)
+        yield "retained", kept == 1
+        yield "duplicateReply", kept > 1
+        yield "unattributedMatch", any(exact)
+        yield "unattributedText", bool(replies)
+        yield "extraUnattributed", len(replies) > 1
+        yield "enrolledRetained" if case["enrolled"] else "outsiderRetained", kept == 1
+        if gap is not None and gap < 0:
+            yield "overlapRetained", kept == 1
     if gap is not None:
         yield (
             "primaryMatch",
@@ -166,19 +198,34 @@ def outcomes(case, events):
         )
 
 
-def score(cases, before, after, *, by_voice=False):
+def score(cases, before, after, *, by_voice=False, unattributed=False):
     """Preserve the trial denominator for each synthetic reply voice."""
     counts = {}
     voices = {}
-    for c, a, b in zip(cases, assign(cases, before), assign(cases, after), strict=True):
+    for c, a, b in zip(
+        cases,
+        assign(cases, before),
+        assign(cases, after, unattributed=unattributed),
+        strict=True,
+    ):
         targets = [counts]
         if by_voice:
             group = (c["language"], c["voice"], c["enrolled"])
             targets.append(voices.setdefault(group, {}))
-        original = dict(outcomes(c, a))
-        for key, value in outcomes(c, b):
+        original = dict(outcomes(c, a, unattributed=unattributed))
+        for key, value in outcomes(c, b, unattributed=unattributed):
             for target in targets:
-                count_pair(target, key, original[key], value)
+                if unattributed:
+                    row = target.setdefault(
+                        key, dict(total=0, beforeOnly=0, afterOnly=0, both=0, neither=0)
+                    )
+                    row["total"] += 1
+                    label = (("neither", "afterOnly"), ("beforeOnly", "both"))[
+                        original[key]
+                    ][value]
+                    row[label] += 1
+                else:
+                    count_pair(target, key, original[key], value)
     result = {"counts": counts}
     if by_voice:
         result["byVoice"] = [
@@ -188,7 +235,7 @@ def score(cases, before, after, *, by_voice=False):
     return result
 
 
-def replay(binary, folder, frames, context):
+def replay(binary, folder, frames, context, *, unattributed=False):
     cmd = [
         str(binary),
         "duplex",
@@ -206,6 +253,8 @@ def replay(binary, folder, frames, context):
     ]
     if context:
         cmd.append("--speaker-context")
+    if unattributed:
+        cmd.extend(["--unattributed-replies", "auto"])
     run = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
     if run.returncode:
         print(run.stderr, file=sys.stderr)
@@ -215,7 +264,16 @@ def replay(binary, folder, frames, context):
     ]
     (report,) = (r for r in reports if "isolation" in r)
     validate_stream(report, frames, context)
-    return [json.loads(line) for line in run.stdout.splitlines()]
+    events = [json.loads(line) for line in run.stdout.splitlines()]
+    stats = report["isolation"].get("unattributedReplies")
+    if (stats is not None) != unattributed or (
+        stats is not None
+        and not sum(e["side"] == "unknown" for e in events)
+        == stats["emitted"]
+        <= stats["attempted"]
+    ):
+        raise ValueError("source-only mode or event count differs")
+    return events
 
 
 def main():
@@ -224,6 +282,11 @@ def main():
     parser.add_argument("cast", choices=sorted(sets))
     parser.add_argument("archive", type=Path)
     parser.add_argument("--jimaku", type=Path, default=ROOT / "jimaku")
+    parser.add_argument(
+        "--unattributed-replies",
+        action="store_true",
+        help="compare speaker context with and without source-only replies (auto)",
+    )
     parser.add_argument(
         "--by-voice",
         action="store_true",
@@ -241,10 +304,10 @@ def main():
         cases, n = prepare(folder, pair, gaps, source)
         with (folder / "dialogue.wav").open("rb") as f:
             digest = hashlib.file_digest(f, "sha256").hexdigest()
-        before, after = (
-            replay(args.jimaku.resolve(), folder, n, context)
-            for context in (False, True)
-        )
+        binary = args.jimaku.resolve()
+        compare = args.unattributed_replies
+        before = replay(binary, folder, n, compare)
+        after = replay(binary, folder, n, True, unattributed=compare)
         print(
             json.dumps(
                 dict(
@@ -253,7 +316,14 @@ def main():
                     trials=len(cases),
                     wavSHA256=digest,
                     referenceSHA256=refs,
-                    **score(cases, before, after, by_voice=args.by_voice),
+                    **({"unattributedReplies": "auto"} if compare else {}),
+                    **score(
+                        cases,
+                        before,
+                        after,
+                        by_voice=args.by_voice,
+                        unattributed=compare,
+                    ),
                 )
             )
         )
