@@ -50,6 +50,8 @@ def ordinary_session(directory: Path) -> tuple[Path, dict]:
                 continue
             raise ValueError("This recording is reserved for local minutes")
     metadata = read_session_object(directory / "session.json")
+    if metadata.get("privacy") == "confidential":
+        raise ValueError("This recording is reserved for local minutes")
     schema = metadata["schema"]
     if type(schema) is not int or not (
         (schema == 1 and "provider" not in metadata)
@@ -57,6 +59,39 @@ def ordinary_session(directory: Path) -> tuple[Path, dict]:
     ):
         raise ValueError("Unsupported session schema")
     return directory, metadata
+
+
+def reprocessed_session(directory: Path) -> Path:
+    """Resolve one complete child without guessing which run owns a cursor."""
+    parent, metadata = ordinary_session(directory)
+    identity = metadata.get("id")
+    if not isinstance(identity, str) or not identity or not metadata.get("recording"):
+        raise ValueError("--reprocessed requires the original recording directory")
+    runs = parent / "reprocessed"
+    if runs.is_symlink():
+        raise ValueError("Unexpected link in reprocessed directory")
+    try:
+        children = [p for p in runs.iterdir() if p.is_symlink() or p.is_dir()]
+    except FileNotFoundError:
+        children = []
+    if not children:
+        raise ValueError("No reprocessing result yet. Check the recording status.")
+    if len(children) != 1:
+        raise ValueError(
+            "Multiple runs. Specify reprocessed/<id> without --reprocessed."
+        )
+    child = children[0]
+    if child.is_symlink():
+        raise ValueError("Unexpected link to a reprocessing result")
+    try:
+        result, info = ordinary_session(child)
+        if info.get("reprocessOf") != identity:
+            raise ValueError("Reprocessing result belongs to another recording")
+        if read_session_object(result / "end.json").get("status") == "complete":
+            return result
+    except FileNotFoundError:
+        pass
+    raise ValueError("Reprocessing is incomplete. Inspect reprocessed/<id> directly.")
 
 
 def watch(directory: Path, cursor: int, wait: float, limit: int) -> dict:
@@ -103,8 +138,13 @@ def watch(directory: Path, cursor: int, wait: float, limit: int) -> dict:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="jimaku watch")
+    parser = argparse.ArgumentParser(prog="jimaku session watch")
     parser.add_argument("directory", type=Path)
+    parser.add_argument(
+        "--reprocessed",
+        action="store_true",
+        help="Read the sole completed replay of this recording.",
+    )
     parser.add_argument("--cursor", type=int, default=0)
     parser.add_argument("--wait", type=float, default=0)
     parser.add_argument("--limit", type=int, default=200)
@@ -118,9 +158,14 @@ def main() -> None:
             "Use a nonnegative cursor, wait of up to 30 seconds, and limit of 1–1000."
         )
     try:
+        directory = (
+            reprocessed_session(options.directory)
+            if options.reprocessed
+            else options.directory
+        )
         print(
             json.dumps(
-                watch(options.directory, options.cursor, options.wait, options.limit),
+                watch(directory, options.cursor, options.wait, options.limit),
                 ensure_ascii=False,
             )
         )

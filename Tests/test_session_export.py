@@ -12,6 +12,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from runtime.session_export import export_session  # noqa: E402
+from runtime.session_watch import reprocessed_session  # noqa: E402
 
 SCRIPT_PATH = Path(__file__).resolve().parents[1] / "runtime" / "session_export.py"
 
@@ -294,7 +295,7 @@ class SessionExportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
             unclosed = self.write_session(root / "open", [], closed=False)
-            with self.assertRaisesRegex(ValueError, "jimaku recover"):
+            with self.assertRaisesRegex(ValueError, "jimaku session recover"):
                 export_session(unclosed)
 
             incomplete = self.write_session(root / "incomplete", [])
@@ -359,6 +360,55 @@ class SessionExportTests(unittest.TestCase):
             (session / "end.json").write_text('{"kind":"end","seq":3}')
             with self.assertRaisesRegex(ValueError, "disagree"):
                 export_session(session)
+
+    def test_reprocessed_requires_one_complete_related_ordinary_session(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            parent = self.write_session(root / "parent", [])
+            with self.assertRaisesRegex(ValueError, "No reprocessing"):
+                reprocessed_session(parent)
+            child = parent / "reprocessed" / "first"
+            metadata = dict(
+                schema=2, provider="jimaku", id="replay", reprocessOf="session-1"
+            )
+            self.write_session(child, [], metadata=metadata, closed=False)
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                reprocessed_session(parent)
+            self.write_session(child, [], metadata=metadata)
+            self.assertEqual(reprocessed_session(parent), child.resolve())
+            (child / "end.json").write_text('{"status":"stopped"}')
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                reprocessed_session(parent)
+            self.write_session(child, [], metadata={**metadata, "reprocessOf": "other"})
+            with self.assertRaisesRegex(ValueError, "another recording"):
+                reprocessed_session(parent)
+            self.write_session(
+                child, [], metadata={**metadata, "privacy": "confidential"}
+            )
+            with self.assertRaisesRegex(ValueError, "reserved"):
+                reprocessed_session(parent)
+            self.write_session(child, [], metadata=metadata)
+            (parent / ".confidential").touch()
+            with self.assertRaisesRegex(ValueError, "reserved"):
+                reprocessed_session(parent)
+            (parent / ".confidential").unlink()
+            (child.parent / "second").mkdir()
+            with self.assertRaisesRegex(ValueError, "Multiple"):
+                reprocessed_session(parent)
+
+    def test_reprocessed_rejects_symlinks_to_other_directories(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            parent = self.write_session(root / "parent", [])
+            runs = parent / "reprocessed"
+            runs.symlink_to(root)
+            with self.assertRaisesRegex(ValueError, "link"):
+                reprocessed_session(parent)
+            runs.unlink()
+            runs.mkdir()
+            (runs / "first").symlink_to(root)
+            with self.assertRaisesRegex(ValueError, "link"):
+                reprocessed_session(parent)
 
     def test_individual_files_cannot_link_to_a_confidential_recording(self):
         with tempfile.TemporaryDirectory() as scratch:

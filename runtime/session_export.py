@@ -13,9 +13,19 @@ from dataclasses import dataclass
 from pathlib import Path
 
 if __package__:
-    from .session_watch import open_session_file, ordinary_session, read_session_object
+    from .session_watch import (
+        open_session_file,
+        ordinary_session,
+        read_session_object,
+        reprocessed_session,
+    )
 else:
-    from session_watch import open_session_file, ordinary_session, read_session_object
+    from session_watch import (
+        open_session_file,
+        ordinary_session,
+        read_session_object,
+        reprocessed_session,
+    )
 
 
 @dataclass(frozen=True)
@@ -128,7 +138,7 @@ def _records(directory: Path, schema: int):
         terminal = read_session_object(directory / "end.json")
     except FileNotFoundError:
         raise ValueError(
-            "Session is not closed. Stop it or run jimaku recover first."
+            "Session is not closed. Stop it or run jimaku session recover first."
         ) from None
 
     ended = False
@@ -378,8 +388,13 @@ def write_new_file(destination: Path, rendered: str) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="jimaku export", description=__doc__)
+    parser = argparse.ArgumentParser(prog="jimaku session export", description=__doc__)
     parser.add_argument("directory", type=Path)
+    parser.add_argument(
+        "--reprocessed",
+        action="store_true",
+        help="Export the sole completed replay of this recording.",
+    )
     parser.add_argument(
         "--format",
         dest="fmt",
@@ -394,9 +409,12 @@ def main() -> None:
     parser.add_argument("--output", type=Path)
     options = parser.parse_args()
     try:
-        rendered = export_session(
-            options.directory, fmt=options.fmt, content=options.content
+        directory = (
+            reprocessed_session(options.directory)
+            if options.reprocessed
+            else options.directory
         )
+        rendered = export_session(directory, fmt=options.fmt, content=options.content)
         if options.output is not None:
             write_new_file(options.output, rendered)
         else:
