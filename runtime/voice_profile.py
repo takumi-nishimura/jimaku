@@ -1,0 +1,191 @@
+"""One device-local ECAPA reference for speaker matching, never for synthesis."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import resource
+import stat
+import struct
+import sys
+import tempfile
+from contextlib import redirect_stdout
+from pathlib import Path
+
+if __package__:
+    from .separation_model import ECAPA, assets
+else:
+    from separation_model import ECAPA, assets
+
+PROFILE = "voice-profile.json"
+DIMENSIONS = 192
+RATE = 16_000
+MAX_BYTES = 30 * RATE * 4
+
+
+def validate(vector) -> list[float]:
+    if (
+        not isinstance(vector, list)
+        or len(vector) != DIMENSIONS
+        or any(type(x) not in (int, float) or not -1 <= x <= 1 for x in vector)
+        or not math.isclose(math.hypot(*vector), 1, abs_tol=1e-4)
+    ):
+        raise ValueError("Invalid voice profile vector")
+    return vector
+
+
+def private_file(info) -> None:
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_mode & 0o077
+        or info.st_nlink != 1
+    ):
+        raise ValueError("Unsafe voice profile")
+
+
+def load_profile(state: Path) -> list[float]:
+    fd = os.open(state / PROFILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as handle:
+        private_file(os.fstat(fd))
+        data = handle.read(16385)
+    if len(data) > 16384:
+        raise ValueError("Oversized profile")
+    record = json.loads(data)
+    if (
+        not isinstance(record, dict)
+        or record.get("model") != ECAPA.weights_sha256
+        or record.get("schema") != 1
+    ):
+        raise ValueError("Incompatible voice profile")
+    return validate(record.get("embedding"))
+
+
+def save_profile(state: Path, vector: list[float]) -> None:
+    record = {"schema": 1, "model": ECAPA.weights_sha256, "embedding": validate(vector)}
+    # Publish atomically without replacing a concurrent enrolment or a symlink.
+    fd, name = tempfile.mkstemp(dir=state, prefix=".voice-")
+    try:
+        with os.fdopen(fd, "w") as handle:
+            json.dump(record, handle, allow_nan=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.link(name, state / PROFILE)
+    finally:
+        os.unlink(name)
+
+
+def forget(state: Path) -> None:
+    path = state / PROFILE
+    try:
+        private_file(path.lstat())
+        path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def load_encoder(state: Path):
+    from importlib.metadata import version
+
+    model = state / "models" / ECAPA.directory
+    if (
+        version("mlx-audio") != assets.MLX_AUDIO_VERSION
+        or assets.verify(model, ECAPA)[1]
+    ):
+        raise RuntimeError("Missing ECAPA runtime")
+    from mlx_audio.codec.models.ecapa_tdnn.speaker import EcapaSpeakerEmbeddingExtractor
+
+    return EcapaSpeakerEmbeddingExtractor.from_pretrained(model).encode
+
+
+def active_frames(pcm: bytes):
+    import numpy as np
+
+    audio = np.frombuffer(pcm, dtype="<f4")
+    if not np.isfinite(audio).all() or (np.abs(audio) >= 0.999).mean() > 0.05:
+        raise ValueError("Invalid or clipped samples")
+    frames = audio[: len(audio) // 320 * 320].reshape(-1, 320)
+    return frames[frames.std(axis=1) > 0.003]
+
+
+def vector(encode, frames):
+    import numpy as np
+
+    result = np.asarray(encode(frames.reshape(-1)), dtype=np.float32).reshape(-1)
+    validate(result.tolist())
+    return result
+
+
+def enroll(encode, pcm: bytes) -> list[float]:
+    frames = active_frames(pcm)
+    if len(frames) < 150:
+        raise ValueError("Insufficient speech")
+    mid = len(frames) // 2
+    left, right = vector(encode, frames[:mid]), vector(encode, frames[mid:])
+    if float(left @ right) < 0.5:
+        raise ValueError("Inconsistent reference")
+    return vector(encode, frames).tolist()
+
+
+def read_pcm(stream, limit: int) -> bytes:
+    header = stream.read(4)
+    if not header:
+        return b""
+    (size,) = struct.unpack("<I", header)
+    if not 0 < size <= limit or size % 4:
+        raise ValueError("Invalid audio frame")
+    pcm = stream.read(size)
+    if len(pcm) != size:
+        raise EOFError
+    return pcm
+
+
+def serve(action: str, state: Path, stream, emit) -> None:
+    if action == "forget":
+        forget(state)
+        emit("absent")
+        return
+    if action == "status":
+        try:
+            load_profile(state)
+        except FileNotFoundError:
+            emit("absent")
+        else:
+            emit("registered")
+        return
+    if action != "register":
+        raise ValueError("Unknown action")
+    if os.path.lexists(state / PROFILE):
+        emit("exists")
+        return
+    encode = load_encoder(state)
+    emit("ready")
+    pcm = read_pcm(stream, MAX_BYTES)
+    if not pcm:
+        return
+    try:
+        reference = enroll(encode, pcm)
+    except ValueError:
+        emit("unsuitable")
+        return
+    save_profile(state, reference)
+    emit("registered")
+
+
+if __name__ == "__main__":
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    output = sys.stdout
+
+    def reply(code):
+        print(code, file=output, flush=True)
+
+    try:
+        with redirect_stdout(sys.stderr):
+            serve(
+                sys.argv[1], Path(os.environ["JIMAKU_STATE"]), sys.stdin.buffer, reply
+            )
+    except Exception:
+        # Do not return audio, model diagnostics, embeddings or paths.
+        reply("unavailable")
+        raise SystemExit(1) from None

@@ -63,6 +63,8 @@ jimaku reprocess DIRECTORY [--engine whispercpp|cohere|speechcpp] [--from auto|e
        [--segmentation live|fixed|long-form] [--window SECONDS] [--context SECONDS]
 jimaku setup-speakers  Prepare optional local speaker diarization
 jimaku setup-speech MODEL...  Prepare the optional speech.cpp runtime and selected models
+jimaku voice register [--file AUDIO] | status | forget    Manage a private speaker profile
+jimaku setup-profile          Prepare speaker matching and anonymous diarization
 jimaku setup-voice            Prepare Qwen3-TTS Base for Japanese reference audio
 jimaku setup-separation       Prepare offline two-speaker isolation and matching
 jimaku separate --help        Estimate two tracks from a mono WAV and reference clips
@@ -310,7 +312,7 @@ prepare_audio_model() (
         python="$JIMAKU_STATE/python/bin/python"
     fi
     export HF_HOME="${HF_HOME:-$cache_dir/huggingface}" HF_HUB_DISABLE_XET="${HF_HUB_DISABLE_XET:-1}"
-    "$python" -B "$script_dir/runtime/$1" "$JIMAKU_STATE" setup
+    "$python" -B "$script_dir/runtime/$1" "$JIMAKU_STATE" "${2:-setup}"
 )
 
 prepare_speakers() (
@@ -470,7 +472,7 @@ case "${1:-}" in
         shift
         exec python3 -B "$speech_runtime" --cache "$cache_dir/speech" setup "$JIMAKU_STATE" "$@"
         ;;
-    setup-voice|setup-separation)
+    setup-voice|setup-separation|setup-profile)
         require_source_repo "$1"
         if [ "$#" -ne 1 ]; then
             printf 'Usage: ./jimaku %s\n' "$1" >&2
@@ -478,6 +480,10 @@ case "${1:-}" in
         fi
         case "$1" in
             setup-voice) prepare_audio_model voice_model.py ;;
+            setup-profile)
+                prepare_audio_model separation_model.py setup-profile
+                prepare_speakers "$JIMAKU_STATE" "$cache_dir"
+                ;;
             setup-separation) prepare_audio_model separation_model.py ;;
         esac
         ;;
@@ -522,7 +528,7 @@ case "${1:-}" in
         fi
         exec python3 -B "$runtime_dir/session_export.py" "$@"
         ;;
-    recover|reprocess)
+    voice|recover|reprocess)
         launch "$@"
         ;;
     doctor)
@@ -621,6 +627,9 @@ def speaker_context_ready():
     return True
 
 report["speaker_context_ready"] = speaker_context_ready()
+ecapa = separation.get("ecapa-voxceleb", {})
+report["voice_profile_ready"] = bool(ecapa.get("runtime_ready") and ecapa.get("model_error") is None
+    and (app_bin.parent.parent / "Resources" / "voice_profile.py").is_file())
 print(json.dumps(report, ensure_ascii=False, indent=2))
 sys.exit(0 if report["ready"] else 1)
 PY

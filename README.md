@@ -444,6 +444,22 @@ jimaku reprocess ./meeting --engine cohere --whole-file --from ja --to off --jso
 - `recognition.jsonl` は各窓の元の認識文，対象としたサンプル範囲，時刻付きの行，再試行と採否，境界補正を含む非公開の中間データ．録音と同様に取り扱う．`jimaku watch` からは採用した `utterance` と `speaker_window` を読む．`recognition_review` は時刻・反復や，対応する文字がない信号を再確認するための目印で，雑音を含み得る．音声の処理範囲は `asr_coverage`，未処理範囲は `input_unprocessed` で確認する．
 - 会議後は新しい子セッションを `watch` で読み，必要な区間だけ `recognition.jsonl` と原音を照合できる．同じ録音の固定窓処理を別のツールでもう一度走らせる必要はない．既存の `--whole-file` はSilero VAD方式のまま利用できる．
 
+### 自分の声を登録する（実験用）
+
+```sh
+./jimaku setup-profile             # 初回に話者照合と匿名の話者分離を準備
+jimaku voice register              # 既定のマイクで30秒間収録
+# 手元の音声を使う場合は上の register の代わりに次を実行
+# jimaku voice register --file me.wav
+jimaku voice status                # registered または absent
+jimaku voice forget                # 端末内の登録を削除
+```
+
+- 自分だけが話す静かな場所で，普段の声で数文話す．ファイルは30秒以内で，発声を合計3秒以上含める．無音や音割れ，前後半の声が大きく異なる場合は登録を見送る．1件だけ登録でき，入れ替えには先に `forget` を使う．
+- 音声を16 kHzモノラルに変換し，ECAPAで照合用の特徴量を求める．保存するのはモデル識別子，形式の版，特徴量だけ．音声や入力パスを登録ファイルに残さない．指定した元ファイルはそのまま残る．
+- 特徴量も個人に関わる情報として扱う．`JIMAKU_STATE`（既定は `~/Library/Application Support/jimaku`）の `voice-profile.json` は所有者だけが読み書きできる平文ファイル．共有アカウントでは個人別の保存先を使う．`forget` は過去の字幕・書き出しやバックアップを変更しない．
+- 本人認証には使えない．読み上げ用の声は別設定で，この登録から音声を合成することはない．`doctor` の `voice_profile_ready` は照合に必要なモデルとランタイムの準備状態を示す．
+
 ### 匿名の話者分離
 
 ```sh

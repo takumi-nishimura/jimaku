@@ -475,6 +475,7 @@ struct Jimaku {
                    [--voice-reference WAV --voice-transcript TEXT_FILE]
                    [--machine-readable] [--save [DIRECTORY] [--record] [--speakers]]
             jimaku --list-input-devices | --list-output-devices
+            jimaku voice register [--file AUDIO] | status | forget
             jimaku duplex --help
             jimaku recover DIRECTORY [--copy-to NEW_DIRECTORY] [--json | --machine-readable]
             jimaku reprocess DIRECTORY [--engine whispercpp|cohere|speechcpp] [--from auto|en|ja]
@@ -497,6 +498,19 @@ struct Jimaku {
                 result.append(10)
                 try FileHandle.standardOutput.write(contentsOf: result)
                 return
+            }
+            if arguments.first == "voice" {
+                let args = Array(arguments.dropFirst())
+                Task { @MainActor in
+                    do {
+                        try await VoiceProfileWorker.command(args, state: RuntimePaths.resolveStateDirectory())
+                        exit(0)
+                    } catch {
+                        printError(error.localizedDescription)
+                        exit(1)
+                    }
+                }
+                dispatchMain()
             }
             if arguments.first == "duplex" {
                 if arguments == ["duplex", "--help"] || arguments == ["duplex", "-h"] {

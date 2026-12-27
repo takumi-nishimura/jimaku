@@ -61,20 +61,21 @@ def require_models(models: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("state", type=Path)
-    parser.add_argument("action", choices=("setup", "status"))
+    parser.add_argument("action", choices=("setup", "setup-profile", "status"))
     args = parser.parse_args()
     python = args.state / "voice-python/bin/python"
     if not python.is_file():
         python = args.state / "python/bin/python"
     version = assets.mlx_audio_version(python)
     models = args.state / "models"
-    if args.action == "setup":
+    specs = (ECAPA,) if args.action == "setup-profile" else SPECS
+    if args.action != "status":
         if version != assets.MLX_AUDIO_VERSION:
             raise SystemExit("Missing MLX Audio runtime")
         models.mkdir(parents=True, exist_ok=True)
-        for spec in SPECS:
+        for spec in specs:
             assets.install_snapshot(models, spec)
-    print(json.dumps({s.directory: assets.status(models, s, version) for s in SPECS}))
+    print(json.dumps({s.directory: assets.status(models, s, version) for s in specs}))
 
 
 if __name__ == "__main__":
