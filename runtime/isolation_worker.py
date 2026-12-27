@@ -127,9 +127,10 @@ def resolve(separate, signal, prefix, count, *, refine=None):
 class Utterances:
     """Commit each input sample once and bound latency during continuous speech."""
 
-    def __init__(self, separate, *, refine=None):
+    def __init__(self, separate, *, refine=None, residual_replies=False):
         self.separate = separate
         self.refine = refine
+        self.residual_replies = residual_replies
         self.context = b""
         self.pending = bytearray()
         self.scanned = 0
@@ -148,6 +149,7 @@ class Utterances:
         checks = []
         adjustments = []
         three_way = []
+        residuals = []
         windows = forced = 0
 
         def commit(count, speech, *, ended=False):
@@ -163,9 +165,27 @@ class Utterances:
                     if self.refine is None:
                         return tracks
                     overlaps = []
+                    spans = []
                     updated = self.refine(
-                        current, tracks, views, tails, retry, overlaps=overlaps
+                        current,
+                        tracks,
+                        views,
+                        tails,
+                        retry,
+                        overlaps=overlaps,
+                        **({"residuals": spans} if self.residual_replies else {}),
                     )
+                    if len(spans) > 1:
+                        raise ValueError("multiple residual replies")
+                    for first, stop in spans:
+                        if not (
+                            0 <= first < stop <= count
+                            and 6 * FRAME <= stop - first <= 75 * FRAME
+                        ):
+                            raise ValueError("bad residual reply interval")
+                        residuals.append(
+                            dict(start=self.start + first, end=self.start + stop)
+                        )
                     previous = 0
                     for first, stop in overlaps:
                         if not previous <= first < stop <= count:
@@ -259,6 +279,7 @@ class Utterances:
             checks=checks,
             windows=windows,
             forced=forced,
+            **({"residualReplies": residuals} if self.residual_replies else {}),
             **(
                 {"adjustments": adjustments, "threeWayOverlap": three_way}
                 if self.refine is not None
@@ -287,7 +308,11 @@ def load(config):
 
         context = load_context(models, model.matcher, references)
         context.observe(warmup)
-        return Utterances(model.run, refine=context.refine)
+        return Utterances(
+            model.run,
+            refine=context.refine,
+            residual_replies=config.get("residualReplies", False),
+        )
     return Utterances(model.run)
 
 
@@ -306,10 +331,15 @@ def serve(stream, emit, initialize=load):
     enabled = config.get("speakerContext", False)
     if not isinstance(enabled, bool):
         raise ValueError("invalid speaker context option")
+    residuals = config.get("residualReplies", False)
+    if not isinstance(residuals, bool) or (residuals and not enabled):
+        raise ValueError("invalid residual reply option")
     processor = initialize(config)
     if enabled != (processor.refine is not None):
         raise ValueError("speaker context unavailable")
-    emit(dict(type="ready", version=5 if enabled else 2, rate=RATE))
+    if processor.residual_replies != residuals:
+        raise ValueError("residual replies unavailable")
+    emit(dict(type="ready", version=6 if residuals else 5 if enabled else 2, rate=RATE))
     seq = 0
     while True:
         message = read()

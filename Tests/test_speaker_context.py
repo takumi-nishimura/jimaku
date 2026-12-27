@@ -63,6 +63,45 @@ class ContextTests(unittest.TestCase):
         self.audio = np.linspace(0.05, 0.15, 11 * FRAME + 7, dtype=np.float32)
         self.blank = np.zeros((2, len(self.audio)), np.float32)
 
+    def test_unassigned_reply_needs_two_orderings_and_an_independent_tail(self):
+        np = self.np
+        n = 126 * FRAME - 13
+        tracks = np.zeros((2, n), np.float32)
+        tracks[0, : 100 * FRAME] = 0.08
+        word = slice(93 * FRAME, n)
+        mix = tracks[0].copy()
+        mix[word] += 0.12
+        evidence = np.zeros((2, 252, 3), np.float32)
+        evidence[:, :200, 0] = 0.99
+        evidence[0, 186:, 1] = 0.99
+        self.assertIsNone(sc.residual_reply(mix, tracks, evidence))
+        # The new voice need not have an agreed identity.
+        evidence[1, 186:, 2] = 0.99
+        self.assertEqual(sc.residual_reply(mix, tracks, evidence), (word.start, n))
+        for end in (106 * FRAME - 1, 106 * FRAME):
+            result = sc.residual_reply(mix[:end], tracks[:, :end], evidence[:, :212])
+            self.assertEqual(result, None if end % FRAME else (word.start, end))
+        self.assertIsNone(sc.residual_reply(tracks[0], tracks, evidence))
+        self.assertIsNone(sc.residual_reply(mix, tracks, None))
+        evidence[:, 200:, 0] = 0.99
+        self.assertIsNone(sc.residual_reply(mix, tracks, evidence))
+        evidence[:, 200:, 0] = 0
+        tracks[1, word] = 0.12
+        self.assertIsNone(sc.residual_reply(mix, tracks, evidence))
+
+    def test_solo_long_or_ambiguous_residual_does_not_create_a_reply(self):
+        np = self.np
+        tracks = np.zeros((2, 200 * FRAME), np.float32)
+        tracks[1, : 100 * FRAME] = 0.15
+        evidence = np.zeros((2, 400, 3), np.float32)
+        evidence[:, 200:, 2] = 0.99
+        for spans in [[(100, 104)], [(100, 182)], [(100, 125), (150, 180)]]:
+            mix = tracks[1].copy()
+            for a, b in spans:
+                mix[a * FRAME : b * FRAME] = 0.2
+            self.assertIsNone(sc.residual_reply(mix, tracks, evidence))
+            self.assertIsNone(sc.residual_reply(mix, tracks * 0, evidence))
+
     def context(self, slots, current, *, anchors=(0.99, 0.99)):
         np = self.np
         orders = iter(zip(slots, current, strict=True))

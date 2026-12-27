@@ -20,6 +20,19 @@ def commands(*messages):
 
 
 class IsolationProtocolTests(unittest.TestCase):
+    def test_residual_reply_requires_explicit_context_and_support(self):
+        for row in (
+            dict(residualReplies=True),
+            dict(residualReplies=1, speakerContext=True),
+            dict(residualReplies=True, speakerContext=True),
+        ):
+            with self.assertRaises(ValueError):
+                iso.serve(
+                    commands(dict(type="configure", **row)),
+                    self.fail,
+                    lambda _: iso.Utterances(None, refine=lambda *args: None),
+                )
+
     def test_context_negotiation_does_not_silently_fall_back(self):
         for value in (True, "true", 1, None):
             with self.assertRaises(ValueError):
@@ -71,6 +84,46 @@ class StreamingTests(unittest.TestCase):
         import numpy as np
 
         self.np = np
+
+    def test_residual_ranges_use_absolute_samples_and_leave_both_tracks_alone(self):
+        np = self.np
+        raw = iso.pcm16(np.full(iso.PACKET, 0.1)).tobytes()
+
+        def serve(spans):
+            def refine(current, tracks, *args, overlaps, residuals):
+                residuals.extend(spans)
+                return tracks
+
+            worker = iso.Utterances(
+                lambda s: (np.zeros((2, len(s))), []),
+                refine=refine,
+                residual_replies=True,
+            )
+            out = []
+            stream = commands(
+                dict(type="configure", speakerContext=True, residualReplies=True),
+                dict(
+                    type="pcm",
+                    seq=0,
+                    pcm=base64.b64encode(bytes(iso.FRAME * 2)).decode(),
+                ),
+                *(
+                    dict(type="pcm", seq=i, pcm=base64.b64encode(raw).decode())
+                    for i in (1, 2)
+                ),
+                dict(type="finish", seq=3, pcm=""),
+            )
+            iso.serve(stream, out.append, lambda _: worker)
+            return out
+
+        out = serve([(0, iso.PACKET * 2)])
+        self.assertEqual(out[0]["version"], 6)
+        self.assertEqual(out[1]["residualReplies"], [])
+        self.assertEqual(out[-1]["residualReplies"], [dict(start=320, end=2880)])
+        self.assertEqual(base64.b64decode(out[-1]["pcm"]), bytes(2 * iso.PACKET * 4))
+        for bad in [[(0, 1)], [(-1, 2000)], [(0, 2600)], [(0, 2000)] * 2]:
+            with self.assertRaises(ValueError):
+                serve(bad)
 
     def process(self, data, size, reject=False):
         calls = []

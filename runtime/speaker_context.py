@@ -354,6 +354,47 @@ def three_way_overlap(evidence, length):
     return result
 
 
+def residual_reply(audio, tracks, evidence):
+    """Find one short second voice without assigning its residual to a speaker."""
+    import numpy as np
+
+    if evidence is None:
+        return None
+    live = [i for i, track in enumerate(tracks) if track.any()]
+    if len(live) != 1:
+        return None
+    side = live[0]
+    speech = np.flatnonzero(level(blocks(tracks[side])) > 0.002)
+    if not speech.size or speech[-1] - speech[0] < 75:
+        return None
+
+    # Both reference orderings must hear someone else. They need not agree
+    # whether that person is the other participant or a third voice.
+    challenge = evidence[:, :, [1 - side, 2]].max(axis=2).min(axis=0)
+    starts = np.arange(0, len(challenge), 2)
+    other = np.maximum.reduceat(challenge, starts)
+    current = np.maximum.reduceat(evidence[:, :, side].max(axis=0), starts)
+    residual = level(blocks(audio - tracks[side]))
+    signal = level(blocks(audio))
+    active = (
+        (other >= 0.5)
+        & (signal > 0.002)
+        & (residual > 0.002)
+        & (residual > 0.5 * signal)
+    )
+    hits = np.flatnonzero(active)
+    if len(hits) < 6 or hits[-1] - hits[0] >= 75 or other[active].mean() < 0.8:
+        return None
+    # Never infer the reply from a clipped word ending alone. Require 120 ms
+    # of independent speech after the long projection, and only one utterance.
+    alone = hits[(hits > speech[-1]) & (current[hits] < 0.2)]
+    duration = np.minimum(FRAME, len(audio) - alone * FRAME).sum()
+    if duration < 6 * FRAME or np.diff(hits).max() > 6:
+        return None
+    end = min(len(audio), (int(hits[-1]) + 1) * FRAME)
+    return int(hits[0]) * FRAME, end
+
+
 def weak_ending(audio, side, track, views, tails, certain, result):
     """Restore a quiet ending only where two projections support it."""
     import numpy as np
@@ -1016,7 +1057,17 @@ class SpeakerContext:
             return result
         return tracks
 
-    def refine(self, audio, tracks, views, tails=(), retry=None, *, overlaps=None):
+    def refine(
+        self,
+        audio,
+        tracks,
+        views,
+        tails=(),
+        retry=None,
+        *,
+        overlaps=None,
+        residuals=None,
+    ):
         """Require a separate spectral check even for previously assigned replies."""
         import numpy as np
 
@@ -1072,6 +1123,10 @@ class SpeakerContext:
                     and target.challenged(track, other)
                 ):
                     adjusted[side] = 0
+        if residuals is not None:
+            span = residual_reply(audio, adjusted, observe())
+            if span is not None:
+                residuals.append(span)
         return adjusted
 
 
