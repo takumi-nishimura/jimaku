@@ -183,6 +183,42 @@ class ReplyUpdateAuditTests(unittest.TestCase):
                 reply_updates.summarize(jsonl(events))
             self.assertEqual(ctx.exception.line, len(events))
 
+    def test_update_possibility_is_not_a_promise_and_absence_is_not_a_veto(self):
+        events = [
+            dict(unknown_event(1, end=1.22), speakerUpdatePossible=False),
+            dict(unknown_event(2), speakerUpdatePossible=True),
+            dict(unknown_event(3), speakerUpdatePossible=False),
+            unknown_event(4),
+            update_event(4),
+            dict(unknown_event(5), speakerUpdatePossible=True),
+            update_event(5),
+        ]
+        summary = reply_updates.summarize(jsonl(events))
+        self.assertEqual(summary["resolved"], 2)
+        self.assertEqual(summary["unresolved"], 3)
+        self.assertEqual(
+            summary["byEligibility"],
+            dict(possible=2, finalUnknown=2, unspecified=1),
+        )
+        self.assertNotIn(SENTINEL, json.dumps(summary))
+
+    def test_rejects_contradictory_or_misplaced_update_decisions(self):
+        for events in [
+            [dict(unknown_event(), speakerUpdatePossible=False), update_event()],
+            [dict(unknown_event(end=1.48), speakerUpdatePossible=True)],
+            [dict(unknown_event(origin="residual"), speakerUpdatePossible=True)],
+            [dict(attributed_pair("peer")[0], speakerUpdatePossible=False)],
+            [dict(unknown_event(), speakerUpdatePossible=None)],
+            [dict(unknown_event(), speakerUpdatePossible=1)],
+            [dict(unknown_event(), speakerUpdatePossible="false")],
+        ]:
+            with (
+                self.subTest(events=events),
+                self.assertRaises(reply_updates.StreamValidationError) as ctx,
+            ):
+                reply_updates.summarize(jsonl(events))
+            self.assertEqual(ctx.exception.line, len(events))
+
     def test_errors_carry_line_numbers_and_never_disclose_text_or_raw_lines(self):
         base_unknown = json.dumps(unknown_event(1, start=1.0, end=1.5)) + "\n"
         valid_upd = update_event()

@@ -270,7 +270,13 @@ jimaku --translate-final-only       # Translate only finalized captions to reduc
     --speaker-context --unattributed-replies ja --resolve-replies --json
 ```
 
-例えば，0.50〜3.10秒の「午後から装置の動作を確かめます」に続いて，3.84〜4.66秒に「お願いします」と話した場合を考える．返事はまず `side: "unknown"` の字幕として出す．直前の発話と返事の両方が同じ登録者と判断できれば，次の発話を待たずに話者の推定を1回だけ出す．
+返事はまず `side: "unknown"` の字幕として表示する．`--resolve-replies` を指定すると，初回の字幕に `speakerUpdatePossible` が付く．
+
+- `false` なら話者不明で確定する．例えば0.18秒の「はい」はここで処理を終えられる．無音を挟んで字幕の長さが0.5秒以上あっても，実際の発声が計0.5秒に満たない場合は同じ扱いになる．
+- `true` ならその字幕を後から更新できるようにする．推定できた場合だけ `speakerUpdate` が届く．次の未確定字幕が出た時点，または入力終了時点で通知がなければ，元の字幕は話者不明のまま確定する．
+- この項目がない過去の出力では，更新の有無を初回の字幕だけで判断できない．
+
+例えば，0.50〜3.10秒の「午後から装置の動作を確かめます」に続いて，3.84〜4.66秒に「お願いします」と話した場合を考える．直前の発話と返事の両方が同じ登録者と判断できれば，`speakerUpdatePossible: true` の字幕に続いて，次の発話を待たずに話者の推定を1回だけ出す．
 
 ```json
 {"speakerUpdate":{"side":"unknown","block":1,"revision":1},"estimatedSide":"local","estimated":true,"sourceOnly":true,"anchor":{"start":8000,"end":49600}}
@@ -299,7 +305,9 @@ uv run --no-project python benchmarks/reply_updates.py duplex.jsonl
 
 ファイル名を `-` にすると標準入力からも読める．Python標準ライブラリだけで動作し，出力は集計値のみ．`unattributed` は最初に未確定で出した字幕数，`resolved` は話者の更新数，`unresolved` は未確定のまま残った数を示す．`byAnchor.before` と `byAnchor.after` で根拠が直前か直後かを，`bySide` と `byAnchorSide` で推定した話者ごとの件数を確認できる．
 
-元の字幕がない更新，二重更新，対象外の返事や時刻の矛盾などは行番号と理由を出して停止する．点検できるのは字幕と更新の対応関係であり，話者が正しかったかを調べるには別途正解が必要になる．
+`speakerUpdatePossible` を含む出力では，`byEligibility` に初回の時点で更新の可能性があった件数 `possible`，話者不明で確定した件数 `finalUnknown`，項目のない件数 `unspecified` も出す．`possible` には，照合の結果，話者を推定できなかった返事も含まれる．
+
+元の字幕がない更新，二重更新，`speakerUpdatePossible: false` の字幕への更新や時刻の矛盾などは行番号と理由を出して停止する．点検できるのは字幕と更新の対応関係であり，話者が正しかったかを調べるには別途正解が必要になる．
 
 ### 訳文を読み上げる
 

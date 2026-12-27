@@ -109,7 +109,9 @@ def _caption(record: dict[str, Any], line: int) -> _ReplySlot | None:
         raise StreamValidationError(line, "invalid final caption")
     if side != "unknown":
         # Source and translation may have the same block and revision as a reply.
-        if "sourceOnly" in record or "estimatedSide" in record:
+        if {"sourceOnly", "estimatedSide", "speakerUpdatePossible"}.intersection(
+            record
+        ):
             raise StreamValidationError(line, "conflicting channel metadata")
         return None
 
@@ -117,7 +119,15 @@ def _caption(record: dict[str, Any], line: int) -> _ReplySlot | None:
         record.get("sourceOnly") is not True
         or record.get("replyAudio") not in REPLY_ORIGINS
         or not set(record)
-        <= {"side", "sourceOnly", "replyAudio", "threeWayOverlap", "from", "caption"}
+        <= {
+            "side",
+            "sourceOnly",
+            "replyAudio",
+            "speakerUpdatePossible",
+            "threeWayOverlap",
+            "from",
+            "caption",
+        }
         or record.get("from") not in (None, "ja", "en")
         or record.get("from") != caption.get("sourceLanguage")
         or not source.strip()
@@ -185,6 +195,7 @@ def summarize(lines: Iterable[str | bytes]) -> dict[str, Any]:
     by_anchor = {"before": 0, "after": 0}
     by_side = {"local": 0, "peer": 0}
     by_anchor_side = {key: by_side.copy() for key in by_anchor}
+    eligibility = {"possible": 0, "finalUnknown": 0, "unspecified": 0}
     pending = None
     last_block = unattributed = 0
     for line, raw in enumerate(lines, 1):
@@ -206,6 +217,15 @@ def summarize(lines: Iterable[str | bytes]) -> dict[str, Any]:
                 and not record.get("threeWayOverlap")
                 and slot.end - slot.start >= RATE // 2
             )
+            if "speakerUpdatePossible" in record:
+                possible = record["speakerUpdatePossible"]
+                if type(possible) is not bool or (possible and not eligible):
+                    raise StreamValidationError(line, "invalid speakerUpdatePossible")
+                eligible = possible
+                eligibility["possible" if possible else "finalUnknown"] += 1
+            else:
+                # Older streams lack the worker's decision. Never guess it from duration.
+                eligibility["unspecified"] += 1
             pending = slot if eligible else None
     resolved = sum(by_anchor.values())
     return {
@@ -215,6 +235,11 @@ def summarize(lines: Iterable[str | bytes]) -> dict[str, Any]:
         "byAnchor": by_anchor,
         "bySide": by_side,
         "byAnchorSide": by_anchor_side,
+        **(
+            {"byEligibility": eligibility}
+            if eligibility["unspecified"] < unattributed
+            else {}
+        ),
     }
 
 
