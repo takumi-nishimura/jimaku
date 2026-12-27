@@ -163,6 +163,30 @@ class SessionExportTests(unittest.TestCase):
             },
         ]
 
+    def test_local_identity_requires_full_evidence_in_the_current_turn(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            events = self.sample_events()
+            events.append(
+                {
+                    "kind": "speaker_match",
+                    "status": "self",
+                    "turns": [
+                        {"speaker": 1, "start": 0.5, "end": 10.5},
+                        {"speaker": 2, "start": 12, "end": 16},
+                        {"speaker": 1, "start": 59.9996, "end": 61.2},
+                    ],
+                }
+            )
+            session = self.write_session(Path(scratch) / "meeting", events)
+            for fmt in ("text", "srt", "vtt"):
+                result = export_session(session, fmt)
+                self.assertEqual(result.count("自分"), 1)
+            events[-1]["turns"][0]["end"] = 9
+            session = self.write_session(Path(scratch) / "partial", events)
+            result = export_session(session)
+            self.assertNotIn("自分", result)
+            self.assertIn("Speaker 1", result)
+
     def test_exports_grouped_translations_and_unambiguous_speakers_across_formats(self):
         with tempfile.TemporaryDirectory() as scratch:
             session = self.write_session(

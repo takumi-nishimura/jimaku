@@ -128,6 +128,22 @@ def enroll(encode, pcm: bytes) -> list[float]:
     return vector(encode, frames).tolist()
 
 
+def matches(encode, pcm: bytes, reference: list[float]) -> bool:
+    """Abstain unless both nonoverlapping halves support the same reference."""
+    try:
+        frames = active_frames(pcm)
+        if len(frames) < 100:
+            return False
+        mid = len(frames) // 2
+        left = vector(encode, frames[:mid])
+        if float(left @ reference) < 0.55:
+            return False
+        right = vector(encode, frames[mid:])
+        return float(right @ reference) >= 0.55 and float(left @ right) >= 0.5
+    except ValueError:
+        return False
+
+
 def read_pcm(stream, limit: int) -> bytes:
     header = stream.read(4)
     if not header:
@@ -153,6 +169,13 @@ def serve(action: str, state: Path, stream, emit) -> None:
             emit("absent")
         else:
             emit("registered")
+        return
+    if action == "match":
+        reference = load_profile(state)
+        encode = load_encoder(state)
+        emit("ready")
+        while pcm := read_pcm(stream, 6 * RATE * 4):
+            emit("self" if matches(encode, pcm, reference) else "unknown")
         return
     if action != "register":
         raise ValueError("Unknown action")

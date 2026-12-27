@@ -42,6 +42,13 @@ class ExportCue:
     speaker: int | None
     source: str | None
     translation: str | None
+    is_self: bool = False
+
+    @property
+    def label(self) -> str:
+        if self.is_self:
+            return "自分"
+        return f"Speaker {self.speaker}" if self.speaker is not None else ""
 
 
 def normalize_line(text: str) -> str:
@@ -77,7 +84,7 @@ class SpeakerIndex:
             latest = max(latest, end)
             self.ends.append(latest)
 
-    def speaker(self, start: float, end: float) -> int | None:
+    def evidence(self, start: float, end: float) -> tuple[int | None, float]:
         # More than half the cue must be supported by one speaker. Do not
         # label a group spanning a hand-off or a simultaneous unknown voice.
         candidate = None
@@ -90,11 +97,15 @@ class SpeakerIndex:
             if right <= start:
                 continue
             if speaker is None or (candidate is not None and candidate != speaker):
-                return None
+                return None, 0.0
             candidate = speaker
             coverage += max(0.0, min(end, right) - max(cursor, left))
             cursor = max(cursor, right)
-        return candidate if coverage > (end - start) / 2 + 1e-9 else None
+        return (
+            (candidate, coverage)
+            if coverage > (end - start) / 2 + 1e-9
+            else (None, 0.0)
+        )
 
 
 def _require_span(event: dict) -> tuple[float, float]:
@@ -164,11 +175,13 @@ def load_session_records(
     list[UtteranceRecord],
     list[TranslationRecord],
     list[tuple[float, float, int | None]],
+    list[tuple[float, float, int | None]],
 ]:
     directory, metadata = ordinary_session(directory)
     utterances: dict[int, UtteranceRecord] = {}
     translations: dict[int, TranslationRecord] = {}
     turns: list[tuple[float, float, int | None]] = []
+    matches: list[tuple[float, float, int | None]] = []
 
     for event in _records(directory, metadata["schema"]):
         kind = event["kind"]
@@ -192,18 +205,22 @@ def load_session_records(
                 if type(first) is not int or not 1 <= first <= block:
                     raise ValueError("Invalid translation block range")
                 translations[block] = TranslationRecord(first, block, start, end, text)
-        elif kind == "speaker_window" and event.get("status") == "ready":
+        elif (kind == "speaker_window" and event.get("status") == "ready") or (
+            kind == "speaker_match" and event.get("status") == "self"
+        ):
             for turn in event.get("turns") or ():
                 start, end = _require_span(turn)
                 speaker = turn.get("speaker")
                 if speaker is not None and (type(speaker) is not int or speaker < 1):
                     raise ValueError("Invalid speaker identifier")
                 if end > start:
-                    turns.append((start, end, speaker))
+                    destination = matches if kind == "speaker_match" else turns
+                    destination.append((start, end, speaker))
     return (
         [utterances[key] for key in sorted(utterances)],
         [translations[key] for key in sorted(translations)],
         turns,
+        matches,
     )
 
 
@@ -212,10 +229,25 @@ def build_cues(
     translations: list[TranslationRecord],
     speaker_turns: list[tuple[float, float, int | None]],
     content: str,
+    matches: list[tuple[float, float, int | None]] | None = None,
 ) -> list[ExportCue]:
     if content not in ("source", "translation", "both"):
         raise ValueError("Unsupported content selection")
     speakers = SpeakerIndex(speaker_turns)
+    identity = SpeakerIndex(matches or [])
+
+    def cue(start, end, source, translation):
+        speaker, covered = speakers.evidence(start, end)
+        local, matched = identity.evidence(start, end)
+        # An anonymous ID elsewhere never inherits the local label. Withhold
+        # it even for a partial match inside a grouped translation.
+        confirmed = (
+            speaker is not None
+            and speaker == local
+            and abs(covered - matched) <= 1 / 16000
+        )
+        return ExportCue(start, end, speaker, source, translation, confirmed)
+
     positions = {u.block: i for i, u in enumerate(utterances)}
     groups: dict[int, tuple[int, TranslationRecord]] = {}
     if content != "source":
@@ -242,17 +274,11 @@ def build_cues(
             source = (
                 join_sources([m.source for m in members]) if content == "both" else None
             )
-            cues.append(
-                ExportCue(start, end, speakers.speaker(start, end), source, t.text)
-            )
+            cues.append(cue(start, end, source, t.text))
             i = last + 1
         else:
             if content != "translation":
-                cues.append(
-                    ExportCue(
-                        u.start, u.end, speakers.speaker(u.start, u.end), u.source, None
-                    )
-                )
+                cues.append(cue(u.start, u.end, u.source, None))
             i += 1
     return sorted(cues, key=lambda cue: cue.start)
 
@@ -276,7 +302,7 @@ def render_text(cues: list[ExportCue]) -> str:
         start_ms = to_milliseconds(cue.start)
         end_ms = max(start_ms, to_milliseconds(cue.end))
         stamp = f"[{format_timestamp(start_ms, '.')} - {format_timestamp(end_ms, '.')}]"
-        prefix = f"Speaker {cue.speaker}: " if cue.speaker is not None else ""
+        prefix = f"{cue.label}: " if cue.label else ""
         if cue.source and cue.translation:
             lines.append(f"{stamp} {prefix}{cue.source}")
             lines.append(f"  {cue.translation}")
@@ -296,8 +322,8 @@ def render_srt(cues: list[ExportCue]) -> str:
         payload = [
             line.replace("-->", "->") for line in (cue.source, cue.translation) if line
         ]
-        if cue.speaker is not None and payload:
-            payload[0] = f"[Speaker {cue.speaker}] {payload[0]}"
+        if cue.label and payload:
+            payload[0] = f"[{cue.label}] {payload[0]}"
         header = (
             f"{index}\n"
             f"{format_timestamp(start_ms, ',')} --> {format_timestamp(end_ms, ',')}"
@@ -318,8 +344,8 @@ def render_vtt(cues: list[ExportCue]) -> str:
         start_ms = to_milliseconds(cue.start)
         end_ms = max(start_ms + 1, to_milliseconds(cue.end))
         payload = [escape_vtt(line) for line in (cue.source, cue.translation) if line]
-        if cue.speaker is not None and payload:
-            payload[0] = f"[Speaker {cue.speaker}] {payload[0]}"
+        if cue.label and payload:
+            payload[0] = f"[{cue.label}] {payload[0]}"
         header = (
             f"{format_timestamp(start_ms, '.')} --> {format_timestamp(end_ms, '.')}"
         )
@@ -328,8 +354,8 @@ def render_vtt(cues: list[ExportCue]) -> str:
 
 
 def export_session(directory: Path, fmt: str = "text", content: str = "both") -> str:
-    utterances, translations, speaker_turns = load_session_records(directory)
-    cues = build_cues(utterances, translations, speaker_turns, content)
+    utterances, translations, speaker_turns, matches = load_session_records(directory)
+    cues = build_cues(utterances, translations, speaker_turns, content, matches)
     if fmt == "text":
         return render_text(cues)
     if fmt == "srt":

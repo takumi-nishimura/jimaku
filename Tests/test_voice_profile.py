@@ -68,6 +68,32 @@ class ProfileTests(unittest.TestCase):
                 profile.save_profile(self.state, bad)
         self.assertFalse(self.path.exists())
 
+    @unittest.skipUnless(
+        importlib.util.find_spec("numpy"), "optional MLX runtime uses NumPy"
+    )
+    def test_only_complete_supported_spans_are_labeled(self):
+        import numpy as np
+
+        profile.save_profile(self.state, self.vector)
+
+        def encode(audio):
+            return self.vector if audio[0] > 0 else self.vector[::-1]
+
+        one = np.tile(np.array([0.03, -0.03], dtype="<f4"), 8000)
+        packets = [
+            one,
+            np.tile(one, 2),
+            np.tile(-one, 2),
+            np.concatenate((one, -one)),
+            np.zeros_like(one),
+        ]
+        data = b"".join(struct.pack("<I", x.nbytes) + x.tobytes() for x in packets)
+        with patch.object(profile, "load_encoder", return_value=encode):
+            self.assertEqual(
+                self.command("match", data),
+                ["ready", "unknown", "self", "unknown", "unknown", "unknown"],
+            )
+
     def test_invalid_or_interrupted_frame_never_writes(self):
         with patch.object(profile, "load_encoder", return_value=None):
             self.assertEqual(self.command("register"), ["ready"])

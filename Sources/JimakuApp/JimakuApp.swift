@@ -89,6 +89,8 @@ struct LiveOptions {
     var save: SessionDestination?
     var record = false
     var speakers = false
+    var matchProfile = false
+    var skipProfile = false
     var reprocessOf: String?
     var wholeFile = false
     var automaticReplay = false
@@ -152,6 +154,9 @@ struct LiveOptions {
                 record = true
             case "--speakers":
                 speakers = true
+            case "--no-profile":
+                guard defaults != nil else { throw JimakuError("--no-profile は reprocess 専用です．") }
+                skipProfile = true
             case "--no-speakers":
                 speakers = false
             case "--mic":
@@ -479,7 +484,7 @@ struct Jimaku {
             jimaku duplex --help
             jimaku recover DIRECTORY [--copy-to NEW_DIRECTORY] [--json | --machine-readable]
             jimaku reprocess DIRECTORY [--engine whispercpp|cohere|speechcpp] [--from auto|en|ja]
-                   [--to auto|en|ja|off] [--speakers|--no-speakers] [--json] [--timing]
+                   [--to auto|en|ja|off] [--speakers|--no-speakers] [--no-profile] [--json] [--timing]
                    [--machine-readable] [--whole-file] [--cohere-transcript-mode verbatim|clean]
                    [--segmentation live|fixed|long-form] [--window SECONDS] [--context SECONDS]
 
@@ -726,12 +731,54 @@ private final class LiveSession {
             }
         }
         input?.stop()
-        if let asr = asrWorker { await asr.stop() }
-        if let mlx { await mlx.stop() }
+        await stopModels()
         overlay?.close()
         diagnostics?.close()
         signals.forEach { $0.cancel() }
         return status
+    }
+
+    private func stopModels() async {
+        if let asr = asrWorker { await asr.stop() }
+        if let mlx { await mlx.stop() }
+        asrWorker = nil
+        mlx = nil
+    }
+
+    private func matchProfile(storage: SessionStorage, audio: URL) async throws {
+        // Release ASR and translation before running either speaker model.
+        if options.recordingPlan != .longForm {
+            let analysis = SpeakerAnalysis(state: stateDirectory, storage: storage, diagnostics: diagnostics)
+            do {
+                let reader = try FileAudio(url: audio, realtime: false)
+                input = reader
+                defer { reader.stop() }
+                for try await packet in reader.samples {
+                    if interrupted { break }
+                    await analysis.append(packet.samples, offline: true)
+                }
+            } catch {
+                diagnostic("話者分離用の録音を最後まで読み込めなかった．")
+                storage.voiceTimeline?.unavailable = true
+            }
+            try await analysis.finish()
+        }
+        guard !interrupted, let timeline = storage.voiceTimeline else { return }
+        let matches: [SpeakerTurn]
+        do {
+            matches = try await timeline.match(audio: audio, state: stateDirectory, interrupted: { self.interrupted })
+        } catch {
+            if let hint = error as? JimakuError { diagnostic(hint.message) }
+            diagnostic("自分の声を照合できなかったため，匿名の話者番号を保持します．")
+            try storage.append(SessionEvent(kind: "speaker_match", status: "unavailable"))
+            return
+        }
+        if interrupted { return }
+        for turn in matches {
+            try storage.append(SessionEvent(kind: "speaker_match", start: turn.start, end: turn.end,
+                                            turns: [turn], status: "self"))
+        }
+        try storage.append(SessionEvent(kind: "speaker_match", status: timeline.unavailable ? "partial" : "complete"))
     }
 
     private func installSignals() {
@@ -821,6 +868,7 @@ private final class LiveSession {
                 transcriptMode: options.cohereTranscriptMode, replayReason: options.replayReason
             )
         }
+        if options.matchProfile { storage?.voiceTimeline = VoiceTimeline() }
         diagnostics = BackendDiagnostics(sessionDirectory: storage?.directory, machineReadable: options.machineReadable)
         if let storage {
             machineReporter?.sessionOpened(storage.id)
@@ -832,6 +880,10 @@ private final class LiveSession {
         }
         do {
             try await stream(storage: storage)
+            if options.matchProfile, !interrupted, let storage, let audio = options.file {
+                await stopModels()
+                try await matchProfile(storage: storage, audio: audio)
+            }
         } catch {
             try finishStorage(
                 storage,
@@ -1018,7 +1070,7 @@ private final class LiveSession {
                 translationSettings: translationSettings, onTiming: timingHandler
             )
         }
-        let speakers = options.speakers && options.recordingPlan != .longForm ? storage.map {
+        let speakers = options.speakers && !options.matchProfile && options.recordingPlan != .longForm ? storage.map {
             SpeakerAnalysis(state: state, storage: $0, diagnostics: diagnostics)
         } : nil
         var children: [pid_t] = []

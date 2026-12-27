@@ -58,7 +58,7 @@ jimaku watch DIRECTORY [--cursor BYTES] [--wait SECONDS] [--limit COUNT]
 jimaku export DIRECTORY [--format text|srt|vtt] [--content both|source|translation] [--output NEW_FILE]
 jimaku recover DIRECTORY [--copy-to NEW_DIRECTORY] [--json | --machine-readable]
 jimaku reprocess DIRECTORY [--engine whispercpp|cohere|speechcpp] [--from auto|en|ja]
-       [--to auto|en|ja|off] [--speakers|--no-speakers] [--json] [--timing]
+       [--to auto|en|ja|off] [--speakers|--no-speakers] [--no-profile] [--json] [--timing]
        [--machine-readable] [--whole-file] [--cohere-transcript-mode verbatim|clean]
        [--segmentation live|fixed|long-form] [--window SECONDS] [--context SECONDS]
 jimaku setup-speakers  Prepare optional local speaker diarization

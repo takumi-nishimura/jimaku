@@ -108,7 +108,7 @@ private struct RecoveryJournal {
                 guard event.translation != nil else { throw Self.invalid }
                 translations += 1
             }
-        case "speaker_window", "recognition_review":
+        case "speaker_window", "speaker_match", "recognition_review":
             break
         case "end":
             guard Self.validTerminal(event, schema: schema), let duration = event.end,

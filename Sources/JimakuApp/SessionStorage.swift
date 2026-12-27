@@ -108,6 +108,7 @@ final class SessionStorage {
     private let encoder = JSONEncoder()
     private var audio: AVAudioFile?
     private let buffer: AVAudioPCMBuffer?
+    var voiceTimeline: VoiceTimeline?
     private var sequence = 0
     private var coverageIntervals: [Range<Int>] = []
     private var unprocessedIntervals: [Range<Int>] = []
@@ -194,6 +195,12 @@ final class SessionStorage {
                 coverageIntervals.append(start..<end)
             } else {
                 unprocessedIntervals.append(start..<end)
+            }
+        case "speaker_window":
+            if event.status == "ready" {
+                voiceTimeline?.append(event.turns ?? [])
+            } else {
+                voiceTimeline?.unavailable = true
             }
         case "input_gap":
             inputGapCount += 1

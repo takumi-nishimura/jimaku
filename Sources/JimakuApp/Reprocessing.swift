@@ -104,6 +104,12 @@ extension LiveOptions {
         }
         guard !options.mic, options.file == nil, options.save == nil, !options.record, !options.checkAudio
         else { throw JimakuError("Reprocessing uses the stored recording and its own output directory.") }
+        // Never opt machine-readable or explicitly anonymous consumers into personalisation.
+        if !machine, !options.skipProfile, !arguments.contains("--no-speakers"),
+           FileManager.default.fileExists(atPath: state.appendingPathComponent("voice-profile.json").path) {
+            options.matchProfile = true
+            options.speakers = true
+        }
         if options.automaticReplay {
             options.selectReplay(.inspect(state: state, audio: audio, options: options))
         }
