@@ -12,7 +12,7 @@ final class BackendDiagnostics {
             if !FileManager.default.fileExists(atPath: path.path) {
                 FileManager.default.createFile(atPath: path.path, contents: nil, attributes: [.posixPermissions: 0o600])
             }
-            let descriptor = open(path.path, O_WRONLY | O_APPEND, 0o600)
+            let descriptor = open(path.path, O_WRONLY | O_APPEND | O_CLOEXEC, 0o600)
             fileHandle = descriptor >= 0 ? FileHandle(fileDescriptor: descriptor, closeOnDealloc: true) : nil
         } else {
             fileHandle = nil

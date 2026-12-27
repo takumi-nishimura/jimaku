@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import JimakuCore
 
@@ -267,7 +268,7 @@ final class RecordingPass {
         self.plan = plan
         self.speakers = speakers
         let file = storage.directory.appendingPathComponent("recognition.jsonl")
-        let fd = open(file.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+        let fd = open(file.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         attempts = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     }

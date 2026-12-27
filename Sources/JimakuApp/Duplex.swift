@@ -258,7 +258,7 @@ final class DuplexRun {
     init(_ options: DuplexOptions) { self.options = options }
 
     func run() async -> Int32 {
-        let signals = [SIGINT, SIGTERM].map { number in
+        let signals = [SIGINT, SIGTERM, SIGHUP].map { number in
             signal(number, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
             source.setEventHandler { [weak self] in

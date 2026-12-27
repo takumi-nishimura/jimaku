@@ -22,6 +22,7 @@ struct SessionMetadata: Codable {
     var windowSeconds: Int?
     var contextSeconds: Int?
     var transcriptMode: String?
+    var journalLock: String?
 }
 
 struct SpeakerTurn: Codable {
@@ -30,7 +31,7 @@ struct SpeakerTurn: Codable {
     let speaker: Int?
 }
 
-struct SessionEvent: Encodable {
+struct SessionEvent: Codable {
     let kind: String
     var seq: Int = 0
     var utterance: Int?
@@ -126,7 +127,8 @@ final class SessionStorage {
             recording: record, speakers: speakers, reprocessOf: reprocessOf, segmentation: segmentation,
             speechModel: speech?.model.rawValue, speechDevice: speech?.device,
             speechStreaming: speech?.streaming, windowSeconds: plan?.seconds, contextSeconds: plan?.context,
-            transcriptMode: engine == .cohere || speech?.model.isCohere == true ? (transcriptMode ?? .verbatim).rawValue : nil
+            transcriptMode: engine == .cohere || speech?.model.isCohere == true ? (transcriptMode ?? .verbatim).rawValue : nil,
+            journalLock: "flock"
         )
         buffer = record ? AVAudioPCMBuffer(
             pcmFormat: AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!,
@@ -135,8 +137,13 @@ final class SessionStorage {
         guard !record || buffer != nil else { throw JimakuError("Cannot allocate the recording buffer.") }
         directory = try destination.create(startedAt: startedAt)
         let events = directory.appendingPathComponent("events.jsonl")
-        let fd = open(events.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+        let fd = open(events.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            let code = POSIXErrorCode(rawValue: errno) ?? .EIO
+            close(fd)
+            throw POSIXError(code)
+        }
         journal = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         if let buffer {
             audio = try AVAudioFile(
@@ -197,7 +204,7 @@ final class SessionStorage {
         }
     }
 
-    private static func merged(_ ranges: [Range<Int>]) -> [Range<Int>] {
+    static func merged(_ ranges: [Range<Int>]) -> [Range<Int>] {
         var merged: [Range<Int>] = []
         for range in ranges.sorted(by: { $0.lowerBound < $1.lowerBound }) where !range.isEmpty {
             if let last = merged.last, range.lowerBound <= last.upperBound {
@@ -209,12 +216,14 @@ final class SessionStorage {
         return merged
     }
 
-    private static func seconds(_ samples: Int) -> Double {
+    static func seconds(_ samples: Int) -> Double {
         Double(samples) / Double(AudioWindows.sampleRate)
     }
 
-    private func unaccountedRanges() -> [Range<Int>] {
-        let accounted = Self.merged(coverageIntervals + unprocessedIntervals)
+    static func unaccountedRanges(
+        samples: Int, coverage: [Range<Int>], unprocessed: [Range<Int>]
+    ) -> [Range<Int>] {
+        let accounted = merged(coverage + unprocessed)
         var missing: [Range<Int>] = []
         var cursor = 0
         for range in accounted {
@@ -225,6 +234,12 @@ final class SessionStorage {
         }
         if cursor < samples { missing.append(cursor..<samples) }
         return missing
+    }
+
+    private func unaccountedRanges() -> [Range<Int>] {
+        Self.unaccountedRanges(
+            samples: samples, coverage: coverageIntervals, unprocessed: unprocessedIntervals
+        )
     }
 
     private func explicitUnprocessedEvent(for range: Range<Int>, reason: String) -> SessionEvent {
@@ -283,7 +298,10 @@ final class SessionStorage {
             try Data(message.utf8).write(to: path, options: .atomic)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path.path)
         }
-        try encoder.encode(event).write(to: directory.appendingPathComponent("end.json"), options: .atomic)
+        let endPath = directory.appendingPathComponent("end.json")
+        try encoder.encode(event).write(to: endPath, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: endPath.path)
+        try? journal.close()
         return SessionEndSummary(
             status: status,
             reason: terminalReason,
@@ -325,15 +343,19 @@ final class SessionStorage {
         if allowLegacy, probe.schema == 1,
            var legacy = try JSONSerialization.jsonObject(with: data) as? [String: Any],
            legacy["provider"] == nil {
-            // Only ordinary reprocessing may supply the original v1 defaults.
+            // Only ordinary readers may supply the original v1 defaults.
             // Never upgrade evidence or infer missing coverage in the source.
             legacy["provider"] = "jimaku"
             if legacy["engine"] == nil || legacy["engine"] is NSNull { legacy["engine"] = "whispercpp" }
             return try decoder.decode(SessionMetadata.self, from: JSONSerialization.data(withJSONObject: legacy))
         }
-        guard probe.schema == 2 else { throw JimakuError("Unsupported session schema.") }
+        guard probe.schema == 2 else {
+            throw JimakuError("Unsupported session schema.", failureReason: "invalid_arguments")
+        }
         let metadata = try decoder.decode(SessionMetadata.self, from: data)
-        guard metadata.provider == "jimaku" else { throw JimakuError("Unsupported session provider.") }
+        guard metadata.provider == "jimaku" else {
+            throw JimakuError("Unsupported session provider.", failureReason: "invalid_arguments")
+        }
         return metadata
     }
 }

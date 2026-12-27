@@ -464,6 +464,7 @@ struct Jimaku {
                    [--machine-readable] [--save [DIRECTORY] [--record] [--speakers]]
             jimaku --list-input-devices | --list-output-devices
             jimaku duplex --help
+            jimaku recover DIRECTORY [--copy-to NEW_DIRECTORY] [--json | --machine-readable]
             jimaku reprocess DIRECTORY [--engine whispercpp|cohere|speechcpp] [--from auto|en|ja]
                    [--to auto|en|ja|off] [--speakers|--no-speakers] [--json] [--timing]
                    [--machine-readable] [--whole-file] [--cohere-transcript-mode verbatim|clean]
@@ -492,6 +493,76 @@ struct Jimaku {
                 let runner = try DuplexRun(DuplexOptions(Array(arguments.dropFirst())))
                 Task { @MainActor in exit(await runner.run()) }
                 dispatchMain()
+            }
+            if arguments.first == "recover" {
+                if arguments == ["recover", "--help"] || arguments == ["recover", "-h"] {
+                    print("""
+                    Usage: jimaku recover DIRECTORY [--copy-to NEW_DIRECTORY] [--json | --machine-readable]
+                    Close an interrupted saved session. Stop recording first.
+                    --copy-to keeps the original untouched and is required for older sessions.
+                    Omitting it updates the interrupted session in place.
+                    --json prints the recovery summary. --machine-readable emits status events.
+                    """)
+                    return
+                }
+                var directoryArgument: String?
+                var jsonOutput = false
+                var machineReadable = false
+                var destination: URL?
+                var remaining = arguments.dropFirst().makeIterator()
+                while let argument = remaining.next() {
+                    switch argument {
+                    case "--copy-to":
+                        guard destination == nil, let path = remaining.next(), !path.isEmpty, !path.hasPrefix("-") else {
+                            throw JimakuError("--copy-to には未作成の復旧先を1つ指定してください．")
+                        }
+                        destination = URL(fileURLWithPath: path, isDirectory: true)
+                    case "--json":
+                        jsonOutput = true
+                    case "--machine-readable":
+                        machineReadable = true
+                    default:
+                        guard !argument.hasPrefix("-"), directoryArgument == nil else {
+                            throw JimakuError("Usage: jimaku recover DIRECTORY [--copy-to NEW_DIRECTORY] [--json | --machine-readable]")
+                        }
+                        directoryArgument = argument
+                    }
+                }
+                guard !(jsonOutput && machineReadable) else {
+                    throw JimakuError("--machine-readable と --json は同時に指定できない．")
+                }
+                guard let directoryArgument, !directoryArgument.isEmpty else {
+                    throw JimakuError("Specify the saved session directory.")
+                }
+                let directory = URL(fileURLWithPath: directoryArgument, isDirectory: true)
+                let reporter = machineReadable ? MachineReadableReporter() : nil
+                reporter?.state("starting")
+                do {
+                    let recovered = try SessionStorage.recover(in: directory, copyTo: destination, machineReadable: machineReadable) {
+                        reporter?.sessionOpened($0)
+                    }
+                    if let reporter {
+                        reporter.end(recovered.endSummary)
+                    } else if jsonOutput {
+                        var line = try JSONEncoder().encode(recovered)
+                        line.append(10)
+                        try FileHandle.standardOutput.write(contentsOf: line)
+                    } else {
+                        let seconds = String(format: "%.2f", recovered.end)
+                        print("\((destination ?? directory).path) を復旧しました（\(seconds) 秒，発話 \(recovered.utterances) 件）．")
+                        if recovered.truncatedBytes > 0 {
+                            print("書きかけの末尾 \(recovered.truncatedBytes) バイトを events.partial-* に保存しました．")
+                        }
+                    }
+                    return
+                } catch {
+                    if let reporter {
+                        let reason = (error as? JimakuError)?.failureReason ?? "storage_failure"
+                        reporter.end(status: "failed", reason: reason)
+                        exit(1)
+                    }
+                    throw error
+                }
             }
             var options: LiveOptions
             if arguments.first == "reprocess" {
@@ -560,7 +631,7 @@ struct Jimaku {
 }
 
 func printError(_ message: String) {
-    FileHandle.standardError.write(Data(("jimaku: " + message + "\n").utf8))
+    try? FileHandle.standardError.write(contentsOf: Data(("jimaku: " + message + "\n").utf8))
 }
 
 @MainActor
@@ -657,7 +728,7 @@ private final class LiveSession {
     }
 
     private func installSignals() {
-        for number in [SIGINT, SIGTERM] {
+        for number in [SIGINT, SIGTERM, SIGHUP] {
             signal(number, SIG_IGN)
             let watcher = DispatchSource.makeSignalSource(signal: number, queue: .main)
             watcher.setEventHandler { [weak self] in
@@ -877,7 +948,7 @@ private final class LiveSession {
                     let model: SpeechModel = timing.stage == .draft && draftModel == "nano" ? .nano : speech.model
                     message += " model=\(model.rawValue)"
                 }
-                FileHandle.standardError.write(Data((message + "\n").utf8))
+                try? FileHandle.standardError.write(contentsOf: Data((message + "\n").utf8))
             }
         } else {
             timingHandler = nil
@@ -1148,7 +1219,10 @@ private final class LiveSession {
                     try FileHandle.standardOutput.write(contentsOf: json)
                 } else if options.headless && caption.stage == .final &&
                     (!expectsTranslation || caption.translation != nil) {
-                    print(caption.translation ?? caption.source)
+                    let text = caption.translation ?? caption.source
+                    if !text.isEmpty {
+                        print(text)
+                    }
                 }
             case .asrCoverage(let coverage):
                 let rate = Double(AudioWindows.sampleRate)
