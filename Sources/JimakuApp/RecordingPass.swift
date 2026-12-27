@@ -38,6 +38,18 @@ enum RecordingPlan: Equatable {
             }
         }
 
+        func repairs(warning: String, samples: [Float]) -> [Region] {
+            if warning == "suspect_timing" { return alignmentRetries(samples) }
+            let spans = retries()
+            guard warning == "empty" else { return spans }
+            // The primary pass already saw every sample. Skip only digital
+            // silence, never quiet speech, and ignore neighbouring context.
+            return spans.filter { span in
+                let first = span.owned.lowerBound - input.lowerBound
+                return samples[first..<(first + span.owned.count)].contains { $0 != 0 }
+            }
+        }
+
         /// Split a suspect alignment without discarding any input. Preserve
         /// external context on both sides of the original ownership boundary.
         func alignmentRetries(_ samples: [Float]) -> [Region] {
@@ -294,9 +306,8 @@ final class RecordingPass {
             let samples = try audio.samples(in: region.input)
             let primary = try await recognize(region, samples: samples)
             var retries: [RecordingAttempt] = []
-            if plan != .longForm, primary.warning != nil, region.owned.count >= 320 {
-                let repairs = primary.warning == "suspect_timing" ? region.alignmentRetries(samples) : region.retries()
-                for retry in repairs {
+            if plan != .longForm, let warning = primary.warning, region.owned.count >= 320 {
+                for retry in region.repairs(warning: warning, samples: samples) {
                     if interrupted() { return }
                     retries.append(try await recognize(retry, samples: audio.samples(in: retry.input)))
                 }

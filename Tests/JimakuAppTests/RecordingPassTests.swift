@@ -19,6 +19,18 @@ final class RecordingPassTests: XCTestCase {
         XCTAssertEqual(RecordingPlan.longForm.regions(total: 3600 * rate + 1).count, 2)
     }
 
+    func testOnlyDigitalSilenceSkipsAnEmptyRetryWithoutUsingNeighbouringContext() {
+        let region = RecordingPlan.Region(input: 0..<(30 * rate), owned: (3 * rate)..<(27 * rate))
+        var samples = Array(repeating: Float.zero, count: 30 * rate)
+        samples[3 * rate - 1] = 1
+        samples[27 * rate] = 1
+        XCTAssertTrue(region.repairs(warning: "empty", samples: samples).isEmpty)
+        XCTAssertEqual(region.repairs(warning: "repetition", samples: samples), region.retries())
+        samples[15 * rate] = 1e-9
+        XCTAssertEqual(region.repairs(warning: "empty", samples: samples).map(\.owned),
+                       [(15 * rate)..<(27 * rate)])
+    }
+
     func testBadAlignmentCannotSilentlyRemoveWordsAndNeverSpillsIntoContext() {
         let region = RecordingPlan.Region(input: 0..<(6 * rate), owned: rate..<(4 * rate))
         let pieces = [RecordingPiece(word: "first", start: 0.9, end: 1.3),
