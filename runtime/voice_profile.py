@@ -158,6 +158,57 @@ def matches(encode, pcm: bytes, reference: list[float]) -> bool:
         return False
 
 
+class LiveVoices:
+    """Keep at most eight anonymous anchors in this worker, for this run only."""
+
+    def __init__(self, encode, reference):
+        self.encode = encode
+        self.reference = reference
+        self.guests = {}
+
+    def classify(self, pcm: bytes, number: int) -> str:
+        import numpy as np
+
+        # Zero denotes rapid switches between two numbers without silence or
+        # overlap. All thirds must agree and none may resemble the user.
+        count = 2 if number else 3
+        try:
+            frames = active_frames(pcm)
+            if len(frames) < 50 * count:
+                return "unknown"
+            mid = len(frames) // 2
+            chunks = (
+                (frames[:mid], frames[mid:]) if number else np.array_split(frames, 3)
+            )
+            parts = np.array([vector(self.encode, x) for x in chunks])
+        except ValueError:
+            return "unknown"
+        if np.min(parts @ parts.T) < 0.5:
+            return "unknown"
+        if self.reference is not None:
+            similarity = parts @ self.reference
+            if number and min(similarity) >= 0.55:
+                return "self"
+            if max(similarity) >= 0.35:
+                return "unknown"
+
+        # Keep an uncertainty band between reuse and creating a new label.
+        # Do not update anchors with later guesses or return vectors to the UI.
+        scores = {i: parts @ anchor for i, anchor in self.guests.items()}
+        possible = [i for i, score in scores.items() if max(score) >= 0.35]
+        if possible:
+            if len(possible) == 1 and min(scores[possible[0]]) >= 0.55:
+                return f"guest:{possible[0]}"
+            return "unknown"
+        if not number or number in self.guests:
+            number = next((i for i in range(1, 9) if i not in self.guests), 0)
+        if not number:
+            return "unknown"
+        anchor = parts.mean(axis=0)
+        self.guests[number] = anchor / np.linalg.norm(anchor)
+        return f"guest:{number}"
+
+
 def read_pcm(stream, limit: int) -> bytes:
     header = stream.read(4)
     if not header:
@@ -206,6 +257,16 @@ def serve(action: str, state: Path, stream, emit) -> None:
             emit("absent")
         else:
             emit("registered")
+        return
+    if action in ("live", "live-anonymous"):
+        reference = load_profile(state) if action == "live" else None
+        voices = LiveVoices(load_encoder(state), reference)
+        emit("ready")
+        while header := stream.read(1):
+            pcm = read_pcm(stream, 6 * RATE * 4)
+            if not pcm or header[0] > 8:
+                raise ValueError("Invalid live speaker frame")
+            emit(voices.classify(pcm, header[0]))
         return
     if action == "match":
         reference = load_profile(state)

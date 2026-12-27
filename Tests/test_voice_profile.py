@@ -94,6 +94,57 @@ class ProfileTests(unittest.TestCase):
                 ["ready", "unknown", "self", "unknown", "unknown", "unknown"],
             )
 
+    @unittest.skipUnless(
+        importlib.util.find_spec("numpy"), "optional MLX runtime uses NumPy"
+    )
+    def test_live_guests_are_local_to_one_stream_and_disjoint_from_self(self):
+        import numpy as np
+
+        profile.save_profile(self.state, self.vector)
+        before = self.path.read_bytes()
+
+        def encode(audio):
+            return np.eye(192, dtype=np.float32)[round(audio[0] * 100) - 1]
+
+        def packet(number, *speakers):
+            data = b"".join(
+                np.tile(np.array([i, -i], dtype="<f4") / 100, 8000).tobytes()
+                for i in speakers
+            )
+            return struct.pack("<BI", number, len(data)) + data
+
+        with patch.object(profile, "load_encoder", return_value=encode):
+            data = b"".join(
+                [
+                    packet(1, 1, 1),
+                    packet(0, 2, 2, 2),
+                    packet(2, 3, 3),
+                    packet(2, 2, 2),
+                    packet(0, 1, 1, 1),
+                    packet(0, 2, 3, 2),
+                    packet(1, 2, 3),
+                    packet(1, 1),
+                ]
+            )
+            self.assertEqual(
+                self.command("live", data),
+                ["ready", "self", "guest:1", "guest:2", "guest:1"] + ["unknown"] * 4,
+            )
+            self.assertEqual(
+                self.command("live", packet(4, 2, 2)), ["ready", "guest:4"]
+            )
+            with patch.object(profile, "load_profile", side_effect=AssertionError):
+                self.assertEqual(
+                    self.command("live-anonymous", packet(3, 1, 1)),
+                    ["ready", "guest:3"],
+                )
+            with self.assertRaises(ValueError):
+                self.command("live", packet(9, 1, 1))
+            with self.assertRaises(EOFError):
+                self.command("live", packet(1, 1, 1)[:-1])
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(list(self.state.iterdir()), [self.path])
+
     def test_invalid_or_interrupted_frame_never_writes(self):
         with patch.object(profile, "load_encoder", return_value=None):
             self.assertEqual(self.command("register"), ["ready"])
