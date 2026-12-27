@@ -1,7 +1,7 @@
 import Foundation
 
 struct IsolationReferences {
-    let local: URL
+    let local: URL?
     let peer: URL
     let speakerContext: Bool
     let resolveReplies: Bool
@@ -338,12 +338,19 @@ final class IsolationWorker {
     }
 
     func prepare(_ references: IsolationReferences, residualReplies: Bool) async throws {
-        let hello = try await request(["type": "configure", "local": references.local.path, "peer": references.peer.path,
-                                       "speakerContext": references.speakerContext, "residualReplies": residualReplies,
-                                       "resolveReplies": references.resolveReplies])
-        let version = references.resolveReplies ? 9 : (residualReplies ? 6 : (references.speakerContext ? 5 : 2))
+        var config: [String: Any] = ["type": "configure", "peer": references.peer.path,
+                                     "speakerContext": references.speakerContext, "residualReplies": residualReplies,
+                                     "resolveReplies": references.resolveReplies]
+        if let local = references.local { config["local"] = local.path }
+        else { config["localProfile"] = true }
+        let hello = try await request(config)
+        let version = references.local == nil ? 10 :
+            (references.resolveReplies ? 9 : (residualReplies ? 6 : (references.speakerContext ? 5 : 2)))
         guard hello.type == "ready", hello.version == version,
               hello.rate == AudioPair.rate else {
+            if references.local == nil {
+                throw JimakuError("jimaku voice status で自分の登録と，別人の --peer-reference および setup-separation を確認する．")
+            }
             let hint = references.speakerContext ? " --speaker-context には setup-speakers も必要です．" : ""
             throw JimakuError("話者分離の準備に失敗した．異なる2人の参照音声と jimaku doctor を確認する．" + hint)
         }

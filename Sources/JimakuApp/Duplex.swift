@@ -8,13 +8,14 @@ struct DuplexOptions {
                   [--local-channel N] [--peer-channel N] (--pcm | --json) [--seconds N]
     jimaku duplex --local-file AUDIO --peer-file AUDIO (--pcm | --json) [--seconds N]
     jimaku duplex (--shared-mic | --shared-input UID | --shared-file AUDIO)
-                  --local-reference WAV --peer-reference WAV [--speaker-context] (--pcm | --json) [--seconds N]
+                  (--local-reference WAV | --local-profile) --peer-reference WAV [--speaker-context] (--pcm | --json) [--seconds N]
 
     --mic pins the current default input. Channels start at 1 (default 1).
     --shared-mic pins one microphone for experimental, estimated speaker labels.
     Use --shared-channel N with one microphone. Supply authorized 16 kHz mono PCM16
     references of two different voices. Unassigned intervals are muted and reported
     on stderr. Shared input does not support drafts, synthesis or bleed suppression.
+    --local-profile uses your registered embedding instead of a local WAV (no --speaker-context).
     --speaker-context cross-checks brief replies and disputed speech with the
     optional diarization model (setup-speakers). Shared input only.
     --unattributed-replies auto|ja|en keeps brief replies as source-only captions
@@ -63,7 +64,7 @@ struct DuplexOptions {
 
     init(_ arguments: [String]) throws {
         let flags: Set<String> = ["--mic", "--system", "--pcm", "--suppress-bleed", "--shared-mic",
-                                  "--speaker-context", "--resolve-replies"]
+                                  "--speaker-context", "--resolve-replies", "--local-profile"]
         let values: Set<String> = ["--local-input", "--peer-input", "--local-file", "--peer-file",
                                    "--local-channel", "--peer-channel", "--seconds", "--peer-pid",
                                    "--shared-input", "--shared-file", "--shared-channel",
@@ -119,19 +120,22 @@ struct DuplexOptions {
             throw JimakuError("--resolve-replies には --speaker-context と --unattributed-replies が必要です．")
         }
         let shared = ["--shared-mic", "--shared-input", "--shared-file"].filter { options[$0] != nil }
-        if !shared.isEmpty || options["--local-reference"] != nil || options["--peer-reference"] != nil ||
+        let profile = options["--local-profile"] != nil
+        if profile && context { throw JimakuError("--speaker-context には2人分の参照音声ファイルが必要です．") }
+        if profile || !shared.isEmpty || options["--local-reference"] != nil || options["--peer-reference"] != nil ||
             options["--shared-channel"] != nil || context {
             let incompatible = ["--local-file", "--peer-file", "--mic", "--system", "--peer-pid",
                                 "--local-input", "--peer-input", "--local-channel", "--peer-channel",
                                 "--local-gain-db", "--peer-gain-db", "--suppress-bleed",
                                 "--speak", "--drafts", "--voice-reference", "--voice-transcript"]
             guard shared.count == 1, incompatible.allSatisfy({ options[$0] == nil }),
-                  let first = options["--local-reference"], let second = options["--peer-reference"] else {
-                throw JimakuError("単一入力には2人の参照音声が必要です．読み上げ，暫定字幕，複数入力は併用できない．")
+                  profile != (options["--local-reference"] != nil), let second = options["--peer-reference"] else {
+                throw JimakuError("単一入力には --local-profile または --local-reference と，--peer-reference が必要です．読み上げ，暫定字幕，複数入力は併用できない．")
             }
-            let x = URL(fileURLWithPath: first), y = URL(fileURLWithPath: second)
+            let x = options["--local-reference"].map { URL(fileURLWithPath: $0) }
+            let y = URL(fileURLWithPath: second)
             let source = options["--shared-file"].map { URL(fileURLWithPath: $0) }
-            let urls = [x, y] + [source].compactMap { $0 }
+            let urls = [x, y, source].compactMap { $0 }
             var ids: [NSObjectProtocol] = []
             for url in urls {
                 let metadata = try url.resourceValues(forKeys: [.isRegularFileKey, .fileResourceIdentifierKey])

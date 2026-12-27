@@ -189,9 +189,13 @@ jimaku --translate-final-only       # Translate only finalized captions to reduc
 ```sh
 ./jimaku setup-separation
 ./jimaku duplex --shared-file mix.wav --local-reference me.wav --peer-reference other.wav --json
+# voice register 済みの自分と，許可を得た相手の声で通訳字幕を作る
+./jimaku duplex --shared-mic --local-profile --peer-reference other.wav --json
 ./jimaku duplex --shared-input "$ROOM_MIC" --local-reference me.wav --peer-reference other.wav --json
 ```
 
+- `--local-profile` は登録した特徴量を自分側に使う．自分の音声ファイルは不要だが，話者ごとに翻訳の向きを決めるので，別人の `--peer-reference` は必要．自分の声を登録していても，このオプションがない限り通訳では使わない．
+- `--speaker-context` は参照音声そのものと比較するため，両者のWAVファイルが必要．`--local-profile` との併用はできない．
 - 上と同じ条件の参照音声を用意する．`--shared-input UID` は1本のマイクの指定チャンネル（`--shared-channel N`，既定は1）を選ぶ．`--shared-mic` は開始時の既定入力を使う．`--shared-file` では将来の音を参照せず，ライブと同じ順序でファイルを処理する．
 - モデルを準備してから入力を開始し，無音が400ミリ秒続くか，連続した音が8秒に達した時点で分離を行う．直前2秒，長い区間では直前5秒を文脈に使う．無音を検出しにくい環境では，区切りを待つ分だけ字幕の表示が遅れる．
 - 2秒以上の区間で片方または両方の発声が0.5秒に満たないときは，直前1秒と0.5秒を使って再判定し，各サンプルの中央値を採る．1通りだけで割り当てた返事を抑えるためで，分離処理の時間が増える．両者が十分に発声しているときは，重なった語頭を残すために5秒の文脈での結果を使う．

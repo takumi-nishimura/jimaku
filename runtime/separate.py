@@ -119,13 +119,15 @@ def project(mixture, slots):
 
 
 class Matcher:
-    """Keep both reference embeddings in memory for this process only."""
+    """Compare two distinct identities. Never write the peer embedding to disk."""
 
-    def __init__(self, encode, references):
+    def __init__(self, encode, references, *, local_profile=None):
         import numpy as np
 
         self.encode = encode
         vectors = []
+        if local_profile is not None:
+            vectors.append(np.asarray(local_profile, dtype=np.float32))
         for audio in references:
             frames = blocks(audio)
             speech = frames[level(frames) > 0.003]
@@ -276,7 +278,7 @@ class Matcher:
 
 
 class Separator:
-    def __init__(self, models: Path, references):
+    def __init__(self, models: Path, references, *, local_profile=None):
         require_models(models)
         from mlx_audio.codec.models.ecapa_tdnn.speaker import (
             EcapaSpeakerEmbeddingExtractor,
@@ -286,7 +288,7 @@ class Separator:
         encoder = EcapaSpeakerEmbeddingExtractor.from_pretrained(
             models / ECAPA.directory
         )
-        self.matcher = Matcher(encoder.encode, references)
+        self.matcher = Matcher(encoder.encode, references, local_profile=local_profile)
         self.model = load(str(models / SIDON.directory))
 
     def run(self, mixture, *, tails=None, on_match=None):

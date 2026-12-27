@@ -88,6 +88,13 @@ class ProjectionTests(unittest.TestCase):
     def encode(self, audio):
         return self.np.array([1.0, 0.0] if audio.mean() > 0 else [0.0, 1.0])
 
+    def test_profile_is_always_local_and_cannot_be_the_peer(self):
+        local = self.match.references[0].tolist()
+        matcher = separate.Matcher(self.encode, [self.b], local_profile=local)
+        self.np.testing.assert_allclose(matcher.references, self.match.references)
+        with self.assertRaises(ValueError):
+            separate.Matcher(self.encode, [self.a], local_profile=local)
+
     def test_reject_silent_and_indistinguishable_references(self):
         for ref in (self.a, self.a * 0, self.b[:5000]):
             with self.assertRaises(ValueError):

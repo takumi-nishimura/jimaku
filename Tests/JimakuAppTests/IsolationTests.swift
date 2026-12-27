@@ -14,6 +14,16 @@ final class IsolationTests: XCTestCase {
         XCTAssertEqual(inputs.peer, .separated)
         XCTAssertEqual(inputs.references?.peer.path, files[1].path)
         XCTAssertEqual(inputs.references?.speakerContext, false)
+        let registered = ["--shared-mic", "--local-profile", "--peer-reference", files[1].path, "--json"]
+        let registeredInput = try DuplexOptions(registered)
+        XCTAssertEqual(registeredInput.references?.peer.path, files[1].path)
+        XCTAssertNil(registeredInput.references?.local)
+        XCTAssertEqual(registeredInput.translation?.estimated, true)
+        for conflict in [["--local-reference", files[0].path], ["--speaker-context"], ["--speak"], ["--drafts"]] {
+            XCTAssertThrowsError(try DuplexOptions(registered + conflict))
+        }
+        XCTAssertThrowsError(try DuplexOptions(["--shared-mic", "--local-profile", "--json"]))
+        XCTAssertThrowsError(try DuplexOptions(["--mic", "--system", "--local-profile", "--json"]))
         let context = try DuplexOptions(["--shared-file", files[2].path, "--speaker-context"] + options)
         XCTAssertEqual(context.references?.speakerContext, true)
         XCTAssertEqual(context.translation?.estimated, true)

@@ -20,6 +20,21 @@ def commands(*messages):
 
 
 class IsolationProtocolTests(unittest.TestCase):
+    def test_profile_negotiation_requires_peer_and_forbids_raw_context(self):
+        config = dict(type="configure", localProfile=True, peer="other.wav")
+        for extra in (
+            dict(localProfile=1),
+            dict(peer=None),
+            dict(speakerContext=True),
+            dict(local="me.wav"),
+        ):
+            with self.assertRaises(ValueError):
+                iso.serve(commands(config | extra), self.fail, self.fail)
+        events = []
+        with self.assertRaises(EOFError):
+            iso.serve(commands(config), events.append, lambda _: iso.Utterances(None))
+        self.assertEqual(events, [dict(type="ready", version=10, rate=16000)])
+
     def test_delayed_attribution_requires_both_prior_modes_and_explicit_support(self):
         config = dict(type="configure", speakerContext=True, residualReplies=True)
         for changes in (

@@ -482,12 +482,23 @@ class Utterances:
 
 
 def load(config):
-    refs = [read_pcm(Path(config[key]), 30) for key in ("local", "peer")]
-    if refs[0] == refs[1]:
-        raise ValueError("duplicate references")
-    models = Path(os.environ["JIMAKU_STATE"]).resolve() / "models"
+    state = Path(os.environ["JIMAKU_STATE"]).resolve()
+    models = state / "models"
+    local = None
+    if config.get("localProfile"):
+        if __package__:
+            from .voice_profile import load_profile
+        else:
+            from voice_profile import load_profile
+
+        local = load_profile(state)
+        refs = [read_pcm(Path(config["peer"]), 30)]
+    else:
+        refs = [read_pcm(Path(config[key]), 30) for key in ("local", "peer")]
+        if refs[0] == refs[1]:
+            raise ValueError("duplicate references")
     references = [samples(raw) for raw in refs]
-    model = Separator(models, references)
+    model = Separator(models, references, local_profile=local)
     # Initialize the MLX kernels before starting a bounded live audio queue.
     import numpy as np
 
@@ -525,6 +536,11 @@ def serve(stream, emit, initialize=load):
     enabled = config.get("speakerContext", False)
     if not isinstance(enabled, bool):
         raise ValueError("invalid speaker context option")
+    profile = config.get("localProfile", False)
+    if not isinstance(profile, bool) or (
+        profile and (enabled or "local" in config or not config.get("peer"))
+    ):
+        raise ValueError("invalid profile request")
     residuals = config.get("residualReplies", False)
     if not isinstance(residuals, bool) or (residuals and not enabled):
         raise ValueError("invalid residual reply option")
@@ -538,7 +554,17 @@ def serve(stream, emit, initialize=load):
         raise ValueError("residual replies unavailable")
     if processor.resolve_replies != resolve_replies:
         raise ValueError("delayed attribution unavailable")
-    version = 9 if resolve_replies else 6 if residuals else 5 if enabled else 2
+    version = (
+        10
+        if profile
+        else 9
+        if resolve_replies
+        else 6
+        if residuals
+        else 5
+        if enabled
+        else 2
+    )
     emit(dict(type="ready", version=version, rate=RATE))
     seq = 0
     while True:
