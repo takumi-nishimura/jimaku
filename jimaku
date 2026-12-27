@@ -60,7 +60,7 @@ jimaku recover DIRECTORY [--copy-to NEW_DIRECTORY] [--json | --machine-readable]
 jimaku reprocess DIRECTORY [--engine whispercpp|cohere|speechcpp] [--from auto|en|ja]
        [--to auto|en|ja|off] [--speakers|--no-speakers] [--json] [--timing]
        [--machine-readable] [--whole-file] [--cohere-transcript-mode verbatim|clean]
-       [--segmentation fixed|long-form] [--window SECONDS] [--context SECONDS]
+       [--segmentation live|fixed|long-form] [--window SECONDS] [--context SECONDS]
 jimaku setup-speakers  Prepare optional local speaker diarization
 jimaku setup-speech MODEL...  Prepare the optional speech.cpp runtime and selected models
 jimaku setup-voice            Prepare Qwen3-TTS Base for Japanese reference audio
@@ -82,6 +82,7 @@ jimaku worker [--language ja|en|auto] [--model GGML_MODEL] [--draft-model MODEL]
 Whisper.cpp is the default ASR engine. Use --engine cohere --draft-model nano for Nano drafts.
 Cohere transcript mode defaults to verbatim.
 Drafts are enabled in the overlay and require --drafts with --headless.
+Reprocess selects a local method automatically. Use --segmentation live for the original pipeline.
 Whole-file reprocessing requires Cohere with translation and drafts disabled.
 Stop with Ctrl+C or the menu bar's Quit (終了) action.
 USAGE

@@ -316,7 +316,9 @@ while header := incoming.read(24):
             state = Path(scratch)
             runtime = state / "speech/0.20.1"
             runtime.mkdir(parents=True)
-            (runtime / "cohere-transcribe-2.0.gguf").touch()
+            weights = state / "full.gguf"
+            weights.write_bytes(b"fixture")
+            (runtime / "cohere-transcribe-2.0.gguf").symlink_to(weights)
             worker = runtime / "jimaku-speech-worker"
             worker.write_text(
                 "#!"
@@ -411,6 +413,22 @@ for index, expected in enumerate([27, 12, 12, 6]):
             ]
             self.assertTrue(attempts[0]["useRetries"])
             self.assertEqual(attempts[0]["primary"]["warning"], "empty")
+            self.assertEqual(
+                json.loads((source / "session.json").read_text()), metadata
+            )
+
+            # Exercise the bare command with a different engine in the parent.
+            automatic = subprocess.run(
+                command[:3], env=env, text=True, capture_output=True, timeout=15
+            )
+            self.assertEqual(automatic.returncode, 0, automatic.stderr)
+            (selected,) = set((source / "reprocessed").iterdir()) - {run}
+            info = json.loads((selected / "session.json").read_text())
+            self.assertEqual(info["engine"], "speechcpp")
+            self.assertEqual(info["speechModel"], "cohere-transcribe-2.0")
+            self.assertEqual(info["segmentation"], "fixed")
+            self.assertEqual(info["replayReason"], "full_coverage")
+            self.assertEqual(automatic.stdout.splitlines(), ["PRIVATE_TEXT"] * 2)
             self.assertEqual(
                 json.loads((source / "session.json").read_text()), metadata
             )

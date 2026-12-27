@@ -405,7 +405,16 @@ jimaku export ./restored --output restored.txt
 - `end` の `status` は `complete`・`stopped`・`failed` のいずれか，`reason` は固定値である．`complete` は全入力が coverage または明示的な未処理区間で説明できることだけを意味し，全入力が coverage の場合だけ `input_processed`，未処理入力を伴う場合は `unprocessed_input` になる．`stopped` は `SIGINT`・`SIGTERM` や端末終了時の `SIGHUP` による `user_stop`，失敗は `asr_worker_failure`，`translator_failure`，`asr_worker_unavailable`，`translator_unavailable`，`input_unavailable`，`storage_failure`，`processing_failure`，復旧時の `unexpected_termination` などの固定 reason を使う．終了イベントに自由文 `message` は保存せず，詳細な診断はローカルファイルだけに残す．
 - 保存付きヘッドレス実行や復旧で `--machine-readable` を指定できる．stdout は `protocol:"jimaku-machine-readable"`，`version:1`，`provider:"jimaku"`，ライフサイクル `state`，不透明な `session` ID，終了時の `status`／`reason` と秒数・件数だけを持つ1行JSONに限る．発話本文，訳文，backend の自由文，保存先パスは stdout／stderr に出さない．backend の stderr と詳細エラーはセッション内の `backend-diagnostics.log`／`error.txt` にだけ記録する．
 - 機密会議用の保存先は起動前に親フォルダへ `.<保存先名>.confidential` を置く．通常の `watch`，`export`，`recover`，`reprocess` はこの印，セッション内の `.confidential`，または `jimaku-providers` 配下を検出すると子セッションも含めて拒否する．これは誤操作を防ぐための確認であり，同一ユーザーによるファイルの直接閲覧は制限しない．
-- `reprocess` は終了済みの録音を使い，`reprocessed/<id>/` に別の発話記録を作る．元の言語・翻訳先・認識エンジン・話者分離設定を引き継ぎ，コマンドのオプションで上書きできる．出力パスは標準エラーに表示する．
+### 録音後の再文字起こし
+
+```sh
+jimaku reprocess ./meeting
+```
+
+- 元の録音を残し，`reprocessed/<id>/` に別の発話記録を作る．言語・翻訳先・話者分離設定を引き継ぐ．翻訳を省く場合だけ `--to off` を付ける．
+- 文字起こしだけの場合，準備済みの Cohere Full があれば固定窓方式で全区間を処理し，空出力や異常な時刻・反復のある部分だけを再試行する．speech.cpp で録音した場合は同じランタイムを優先し，CPU 指定を維持する．それ以外では MLX 版を優先する．モデルの自動取得や全方式の比較実行はしない．
+- 翻訳が必要な場合，低電力モード，高温時，一時領域不足，Full 未導入時はライブと同じ区切り方を使う．元のエンジンが使えなければ準備済みの Whisper などを選ぶ．起動後の失敗で録音全体を別のモデルにかけ直すことはない．
+- 出力パスと選択結果を標準エラーに表示し，子セッションの `session.json` にエンジンと自動選択理由（`replayReason`）を残す．機械可読モードの診断は子セッション内に限る．従来の処理は `--segmentation live` で指定できる．エンジン・認識モデル・分割方式や逐次認識，逐語モードなどを明示した場合も手動指定を優先する．
 
 ### Cohere で録音全体から再文字起こし
 
@@ -413,7 +422,7 @@ jimaku export ./restored --output restored.txt
 jimaku reprocess ./meeting --engine cohere --whole-file --from ja --to off --json
 ```
 
-通常の `reprocess` は録音をライブと同じ時系列順の区切りで処理する．`--whole-file` は録音全体を16 kHz・モノラルの一時PCMに読み込み，Silero VADで全区間を確定してから，発話ごとに Cohere Full で1回ずつ認識する．セットアップで取得する Silero VAD と既存のネイティブワーカーを使う．
+`reprocess --segmentation live` は録音をライブと同じ時系列順の区切りで処理する．`--whole-file` は録音全体を16 kHz・モノラルの一時PCMに読み込み，Silero VADで全区間を確定してから，発話ごとに Cohere Full で1回ずつ認識する．セットアップで取得する Silero VAD と既存のネイティブワーカーを使う．
 
 - Silero VADはCPUで動かし，開始しきい値0.50，終了しきい値0.35，最短発話の設定値120 ms，区切りの無音160 ms，検出区間の上限設定60秒を使う．ワーカー内部の余白と重なりは0で，固定版 whisper.cpp は200 ms未満の隣接区間をまとめ，境界を10 ms単位で返す．
 - 14秒を超える検出区間は先頭から14秒ずつ分ける．前の区間との間隔が420 ms以下で，結合後が14秒以内なら結合する．前後に各150 msを足し，録音の端と隣の区間との中点で余白を切る．短い相づちや小さい声が検出されない場合がある．

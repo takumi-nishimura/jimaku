@@ -91,6 +91,8 @@ struct LiveOptions {
     var speakers = false
     var reprocessOf: String?
     var wholeFile = false
+    var automaticReplay = false
+    var replayReason: String?
     var recordingPlan: RecordingPlan?
     var draftsOverride: Bool?
     var draftModel: String?
@@ -112,6 +114,7 @@ struct LiveOptions {
         var voiceAudio: URL?
         var voiceText: URL?
         var lowPower = false
+        var engineSpecified = false
         var segmentation: String?
         var window: Int?
         var context: Int?
@@ -215,6 +218,7 @@ struct LiveOptions {
                         throw JimakuError("認識エンジンは whispercpp，cohere，speechcpp を指定する．")
                     }
                     engine = selected
+                    engineSpecified = true
                 case "--speech-model": speechName = value
                 case "--speech-device": speechDevice = value
                 case "--speech-keywords": keywords = URL(fileURLWithPath: value)
@@ -319,7 +323,11 @@ struct LiveOptions {
         guard (source == "auto" || supported.contains(source)), target.map({ $0 == "auto" || supported.contains($0) }) ?? true else {
             throw JimakuError("認識言語は auto・en・ja，翻訳先は auto・en・ja・off を指定する．")
         }
-        if let segmentation {
+        if segmentation == "live" {
+            guard defaults != nil, !wholeFile else {
+                throw JimakuError("--segmentation live は reprocess 専用で，--whole-file と同時に指定できない．")
+            }
+        } else if let segmentation {
             guard defaults != nil, !wholeFile, !record, !mic, file == nil, save == nil, !checkAudio,
                   draftsOverride != true, draftModel == nil, !translateFinalOnly, target == nil else {
                 throw JimakuError("--segmentation は reprocess 専用です．--to off を指定し，--whole-file，暫定認識，入力・保存先の指定を外す．")
@@ -336,7 +344,7 @@ struct LiveOptions {
                 }
                 recordingPlan = .longForm
             default:
-                throw JimakuError("--segmentation には fixed または long-form を指定する．")
+                throw JimakuError("--segmentation には live，fixed または long-form を指定する．")
             }
             enableVad = false
         }
@@ -370,6 +378,10 @@ struct LiveOptions {
         } else if source != "auto", source == target {
             target = nil
         }
+        automaticReplay = defaults != nil && segmentation == nil && !wholeFile && !engineSpecified
+            && speechName == nil && speechDevice == nil && streaming == nil && keywords == nil
+            && draftModel == nil && draftsOverride != true && enableVad && !translateFinalOnly
+            && cohereTranscriptMode == nil
         if voiceAudio != nil || voiceText != nil {
             guard speak, source == "ja", target == "en", let voiceAudio, let voiceText else {
                 throw JimakuError("--voice-reference WAV と --voice-transcript FILE には --speak --from ja --to en を指定する．")
@@ -468,11 +480,12 @@ struct Jimaku {
             jimaku reprocess DIRECTORY [--engine whispercpp|cohere|speechcpp] [--from auto|en|ja]
                    [--to auto|en|ja|off] [--speakers|--no-speakers] [--json] [--timing]
                    [--machine-readable] [--whole-file] [--cohere-transcript-mode verbatim|clean]
-                   [--segmentation fixed|long-form] [--window SECONDS] [--context SECONDS]
+                   [--segmentation live|fixed|long-form] [--window SECONDS] [--context SECONDS]
 
             Use --engine cohere --draft-model nano for Nano drafts.
             Cohere transcript mode defaults to verbatim.
             Drafts are enabled in the overlay and require --drafts with --headless.
+            Reprocess selects a local method automatically. Use --segmentation live for the original pipeline.
             Whole-file reprocessing requires Cohere with translation and drafts disabled.
             """)
             return
@@ -570,29 +583,9 @@ struct Jimaku {
                     throw JimakuError("Specify the saved session directory.")
                 }
                 let directory = URL(fileURLWithPath: arguments[1], isDirectory: true)
-                if !arguments.contains("--machine-readable") {
-                    try SessionStorage.requireOrdinarySession(directory)
-                }
-                let metadata = try SessionStorage.metadata(
-                    in: directory, allowLegacy: !arguments.contains("--machine-readable")
+                options = try LiveOptions.reprocessing(
+                    directory: directory, arguments: Array(arguments.dropFirst(2)), state: RuntimePaths.resolveStateDirectory()
                 )
-                let audio = directory.appendingPathComponent("audio.caf")
-                guard metadata.recording, FileManager.default.isReadableFile(atPath: audio.path),
-                      FileManager.default.isReadableFile(atPath: directory.appendingPathComponent("end.json").path)
-                else { throw JimakuError("Reprocessing requires a closed session with a recording.") }
-                options = try LiveOptions(Array(arguments.dropFirst(2)), defaults: metadata)
-                if options.engine != .whispercpp, options.draftModel != nil {
-                    throw JimakuError("Cohere Nano の --draft-model はライブ認識で指定する．")
-                }
-                guard !options.mic, options.file == nil, options.save == nil, !options.record, !options.checkAudio
-                else { throw JimakuError("Reprocessing uses the stored recording and its own output directory.") }
-                let runs = directory.appendingPathComponent("reprocessed", isDirectory: true)
-                try FileManager.default.createDirectory(at: runs, withIntermediateDirectories: true,
-                                                        attributes: [.posixPermissions: 0o700])
-                options.file = audio
-                options.save = .directory(runs.appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true))
-                options.headless = true
-                options.reprocessOf = metadata.id
             } else {
                 options = try LiveOptions(arguments)
             }
@@ -811,12 +804,16 @@ private final class LiveSession {
                 speakers: options.speakers, reprocessOf: options.reprocessOf,
                 segmentation: options.wholeFile ? "whole-file" : options.recordingPlan?.name,
                 speech: options.speech, plan: options.recordingPlan,
-                transcriptMode: options.cohereTranscriptMode
+                transcriptMode: options.cohereTranscriptMode, replayReason: options.replayReason
             )
         }
         diagnostics = BackendDiagnostics(sessionDirectory: storage?.directory, machineReadable: options.machineReadable)
         if let storage {
             machineReporter?.sessionOpened(storage.id)
+            if let reason = options.replayReason {
+                let method = options.recordingPlan?.name ?? "live"
+                diagnostic("再処理の自動選択 \(options.engine.displayName) / \(method) (\(reason))")
+            }
             diagnostic("Session: \(storage.directory.path)")
         }
         do {
