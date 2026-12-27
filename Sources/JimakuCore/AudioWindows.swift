@@ -14,6 +14,7 @@ public enum AudioWindowCloseReason: String, Sendable, Equatable {
 }
 
 public struct AudioWindowDiagnostics: Sendable, Equatable {
+    public let speechStart: Int?
     public let speechEnd: Int
     public let decisionPosition: Int
     public let closeReason: AudioWindowCloseReason?
@@ -21,12 +22,14 @@ public struct AudioWindowDiagnostics: Sendable, Equatable {
     public let forcedBoundaryFallback: Int?
 
     public init(
+        speechStart: Int? = nil,
         speechEnd: Int,
         decisionPosition: Int,
         closeReason: AudioWindowCloseReason?,
         closingSilence: Int?,
         forcedBoundaryFallback: Int? = nil
     ) {
+        self.speechStart = speechStart
         self.speechEnd = speechEnd
         self.decisionPosition = decisionPosition
         self.closeReason = closeReason
@@ -74,7 +77,7 @@ public struct AudioWindow: Sendable {
 public struct AudioWindows {
     public static let sampleRate = 16_000
 
-    private static let frame = 320
+    package static let frame = 320
     private static let initialPreviewHop = 9_600
     private static let mediumPreviewHop = 16_000
     private static let longPreviewHop = 24_000
@@ -87,7 +90,7 @@ public struct AudioWindows {
     private static let closingSilence = 8_000
     private static let leadingAudio = 3_200
     private static let trailingAudio = 5_600
-    private static let minimumSpeech = 1_920
+    package static let minimumSpeech = 1_920
     private static let retainedTail = 19_200
     private static let boundaryContext = 9_600
     private static let forcedBoundarySearchNearestTail = 9_600
@@ -104,7 +107,7 @@ public struct AudioWindows {
     private static let terminalPunctuationClosingSilence = 3_840
     private static let terminalPunctuationMaximumDraftLag = 9_600
 
-    private static let minimumThreshold: Float = 0.000025
+    package static let minimumThreshold: Float = 0.000025
     private static let noiseFloorMultiplier: Float = 4.0
     private static let maximumNoiseFloor: Float = 0.0003
     private static let noiseFloorFallRate: Float = 0.15
@@ -328,6 +331,7 @@ public struct AudioWindows {
             audioStart: audioStart, span: first..<position, retainsTail: false,
             requiresWholeWindowDecoding: block.requiresWholeWindowDecoding,
             diagnostics: AudioWindowDiagnostics(
+                speechStart: block.speechStart,
                 speechEnd: block.lastSpeechEnd,
                 decisionPosition: position,
                 closeReason: nil,
@@ -532,6 +536,7 @@ public struct AudioWindows {
             span: span, retainsTail: retainsTail,
             requiresWholeWindowDecoding: requiresWholeWindowDecoding ?? block.requiresWholeWindowDecoding,
             diagnostics: AudioWindowDiagnostics(
+                speechStart: block.speechStart,
                 speechEnd: block.lastSpeechEnd,
                 decisionPosition: position,
                 closeReason: closeReason,

@@ -17,6 +17,8 @@ struct DuplexOptions {
     on stderr. Shared input does not support drafts, synthesis or bleed suppression.
     --speaker-context cross-checks brief replies and disputed speech with the
     optional diarization model (setup-speakers). Shared input only.
+    --unattributed-replies auto|ja|en keeps brief replies as source-only captions
+    with side "unknown", including brief unassigned voices. Shared --json only.
     --system captures system playback. --peer-pid captures only one playing process.
     Use headphones to avoid acoustic echo.
     --pcm writes raw stereo PCM16LE at 16 kHz to stdout, local then peer.
@@ -237,6 +239,7 @@ final class DuplexRun {
     private let options: DuplexOptions
     private var input: PairedInput?
     private var isolation: IsolationWorker?
+    private var replyRecognizer: ASRWorkerRecognizer?
     private var turns: TurnWorker?
     private var interrupted = false
     private var channels: [TranslationChannel] = []
@@ -272,6 +275,7 @@ final class DuplexRun {
         }
         stop()
         for channel in channels { await channel.close() }
+        await replyRecognizer?.stop()
         if interrupted { return 130 }
         if let failure {
             printError(failure.localizedDescription)
@@ -283,6 +287,7 @@ final class DuplexRun {
     private func stop() {
         input?.stop()
         isolation?.stop()
+        if let replyRecognizer { Task { await replyRecognizer.stop() } }
         turns?.stop()
         for channel in channels { channel.stop() }
     }
@@ -296,7 +301,7 @@ final class DuplexRun {
         if let references = options.references {
             let worker = try IsolationWorker(state: state)
             isolation = worker
-            try await worker.prepare(references)
+            try await worker.prepare(references, residualReplies: references.speakerContext && options.translation?.replies != nil)
             if interrupted { throw CancellationError() }
         }
         guard let config = options.translation else {
@@ -335,6 +340,18 @@ final class DuplexRun {
         for channel in channels {
             try await channel.prepare(state: state, fail: fail)
             if interrupted { throw CancellationError() }
+        }
+        if let options = config.replies {
+            guard let isolation else { throw JimakuError("未確定の発話の字幕には単一入力が必要です．") }
+            let asr = try ASRWorkerRecognizer(
+                engine: options.engine, state: state, models: state.appendingPathComponent("models"),
+                language: options.source, enableVad: false, draftModel: nil,
+                cohereTranscriptMode: .verbatim, speech: options.speech
+            )
+            replyRecognizer = asr
+            try await asr.waitUntilReady()
+            if interrupted { throw CancellationError() }
+            isolation.unattributed = UnattributedReplies(recognizer: asr, language: options.source)
         }
         guard let left = local.session, let right = peer.session else {
             throw JimakuError("双方向通訳の準備が完了しなかった．")

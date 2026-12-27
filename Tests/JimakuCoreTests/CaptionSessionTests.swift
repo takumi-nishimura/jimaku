@@ -105,6 +105,7 @@ final class CaptionSessionTests: XCTestCase {
         XCTAssertEqual(finals.count, 1)
         XCTAssertEqual(finals[0].diagnostics?.closeReason, .silence)
         XCTAssertEqual(finals[0].diagnostics?.closingSilence, 8_000)
+        XCTAssertEqual(finals[0].diagnostics?.speechStart, 0)
         XCTAssertEqual(finals[0].diagnostics?.speechEnd, AudioWindows.sampleRate)
         XCTAssertEqual(finals[0].diagnostics?.decisionPosition, Int(1.5 * Double(AudioWindows.sampleRate)))
     }

@@ -7,11 +7,13 @@ struct DuplexTranslation {
     ]
     static let values: Set<String> = [
         "--local-language", "--engine", "--speech-device", "--speech-model", "--local-model", "--peer-model",
-        "--local-output", "--peer-output", "--speech-wav", "--voice-reference", "--voice-transcript"
+        "--local-output", "--peer-output", "--speech-wav", "--voice-reference", "--voice-transcript",
+        "--unattributed-replies"
     ]
 
     let local: LiveOptions
     let peer: LiveOptions
+    let replies: LiveOptions?
     let localOutput: String?
     let peerOutput: String?
     let directory: URL?
@@ -78,6 +80,17 @@ struct DuplexTranslation {
         }
         local = try direction(language, other, isLocal: true)
         peer = try direction(other, language, isLocal: false)
+        if let source = options["--unattributed-replies"] {
+            guard estimated, ["auto", "ja", "en"].contains(source) else {
+                throw JimakuError("--unattributed-replies は単一入力の --json 専用です．auto，ja，en を指定する．")
+            }
+            // For auto detection use the model that accepts English. The
+            // Japanese direction may be configured with a Japanese-only model.
+            let modelLanguage = source == "auto" ? "en" : source
+            replies = try direction(source, "off", isLocal: language == modelLanguage)
+        } else {
+            replies = nil
+        }
     }
 
     func validateRoutes(inputs: [SpeechDevice]) throws {

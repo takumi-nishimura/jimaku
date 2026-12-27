@@ -22,6 +22,7 @@ struct IsolationTiming: Encodable {
     var disputedLocalFrames = 0
     var disputedPeerFrames = 0
     var speakerContext: SpeakerContext?
+    var unattributedReplies: UnattributedReplies.Statistics?
 }
 
 /// Absolute sample range and counts of disputed or changed samples per side.
@@ -34,8 +35,8 @@ struct IsolationCheck: Codable, Equatable {
     var peerRecovered: Bool?
 }
 
-/// A suspected three-speaker interval, even if neither track survived.
-struct IsolationOverlap: Codable, Equatable {
+/// A half-open interval on the original, mono sample clock.
+struct IsolationSpan: Codable, Equatable {
     let start: Int
     let end: Int
 }
@@ -54,7 +55,8 @@ struct IsolationCursor {
         let held: [[Int]]?
         let checks: [IsolationCheck]?
         let adjustments: [IsolationCheck]?
-        let threeWayOverlap: [IsolationOverlap]?
+        let threeWayOverlap: [IsolationSpan]?
+        let residualReplies: [IsolationSpan]?
     }
 
     private(set) var sequence = 0
@@ -66,9 +68,12 @@ struct IsolationCursor {
     private(set) var peakPeer = Float(0)
     private var recent: [IsolationCheck] = []
     private var adjustments: [IsolationCheck] = []
-    private var overlaps: [IsolationOverlap] = []
+    private var overlaps: [IsolationSpan] = []
 
-    init(speakerContext: Bool = false) {
+    private let residualReplies: Bool
+
+    init(speakerContext: Bool = false, residualReplies: Bool = false) {
+        self.residualReplies = residualReplies
         if speakerContext { timing.speakerContext = .init() }
     }
 
@@ -79,7 +84,7 @@ struct IsolationCursor {
         return overlapping.isEmpty ? nil : overlapping
     }
 
-    func threeWayOverlap(start: Double, end: Double) -> [IsolationOverlap]? {
+    func threeWayOverlap(start: Double, end: Double) -> [IsolationSpan]? {
         let matching = overlaps.filter {
             Double($0.start) / Double(AudioPair.rate) < end && Double($0.end) / Double(AudioPair.rate) > start
         }
@@ -97,9 +102,15 @@ struct IsolationCursor {
               let checks = message.checks, checks.count <= windows,
               (message.adjustments != nil) == (timing.speakerContext != nil),
               (message.threeWayOverlap != nil) == (timing.speakerContext != nil),
+              (message.residualReplies != nil) == residualReplies,
+              (message.residualReplies?.count ?? 0) <= min(windows, 1),
               (message.adjustments?.count ?? 0) <= windows,
               submitted + inputCount - received - count <= (final ? 0 : 8 * AudioPair.rate) else {
             throw error
+        }
+        if let span = message.residualReplies?.first {
+            guard received <= span.start, span.start < span.end, span.end <= received + count,
+                  (1_920...24_000).contains(span.end - span.start) else { throw error }
         }
         for (spans, changed) in [(checks, false), (message.adjustments ?? [], true)] {
             var previous = received
@@ -208,6 +219,8 @@ final class IsolationWorker {
     private var stopped = false
     private var cursor = IsolationCursor()
     private var pending: [Float] = []
+    private var replyBuffer = ReplyBuffer()
+    var unattributed: UnattributedReplies?
 
     init(state: URL) throws {
         let isolated = state.appendingPathComponent("voice-python/bin/python")
@@ -249,22 +262,23 @@ final class IsolationWorker {
         return try JSONDecoder().decode(IsolationCursor.Message.self, from: body)
     }
 
-    func prepare(_ references: IsolationReferences) async throws {
+    func prepare(_ references: IsolationReferences, residualReplies: Bool) async throws {
         let hello = try await request(["type": "configure", "local": references.local.path, "peer": references.peer.path,
-                                       "speakerContext": references.speakerContext])
-        guard hello.type == "ready", hello.version == (references.speakerContext ? 5 : 2),
+                                       "speakerContext": references.speakerContext, "residualReplies": residualReplies])
+        let version = residualReplies ? 6 : (references.speakerContext ? 5 : 2)
+        guard hello.type == "ready", hello.version == version,
               hello.rate == AudioPair.rate else {
             let hint = references.speakerContext ? " --speaker-context には setup-speakers も必要です．" : ""
             throw JimakuError("話者分離の準備に失敗した．異なる2人の参照音声と jimaku doctor を確認する．" + hint)
         }
-        cursor = IsolationCursor(speakerContext: references.speakerContext)
+        cursor = IsolationCursor(speakerContext: references.speakerContext, residualReplies: residualReplies)
     }
 
     func checks(start: Double, end: Double, changed: Bool = false) -> [IsolationCheck]? {
         cursor.checks(start: start, end: end, changed: changed)
     }
 
-    func threeWayOverlap(start: Double, end: Double) -> [IsolationOverlap]? {
+    func threeWayOverlap(start: Double, end: Double) -> [IsolationSpan]? {
         cursor.threeWayOverlap(start: start, end: end)
     }
 
@@ -272,7 +286,23 @@ final class IsolationWorker {
         let pcm = samples.map { Int16(clamping: Int((min(1, max(-1, $0)) * 32768).rounded())).littleEndian }
         let encoded = pcm.withUnsafeBytes { Data($0).base64EncodedString() }
         let reply = try await request(["type": final ? "finish" : "pcm", "seq": cursor.sequence, "pcm": encoded])
-        if let pair = try cursor.accept(reply, inputCount: samples.count, final: final) {
+        var output = try cursor.accept(reply, inputCount: samples.count, final: final)
+        if let unattributed, let routed = try replyBuffer.push(
+            samples, output: output, windows: reply.windows ?? 0, forced: reply.forced ?? 0,
+            residual: reply.residualReplies?.first
+        ) {
+            output = routed.pair
+            for audio in routed.replies {
+                let rate = Double(AudioPair.rate)
+                let overlaps = cursor.threeWayOverlap(start: Double(audio.start) / rate, end: Double(audio.span.upperBound) / rate)
+                if let update = try await unattributed.transcribe(audio, overlaps: overlaps) {
+                    var data = try JSONEncoder().encode(update)
+                    data.append(10)
+                    try FileHandle.standardOutput.write(contentsOf: data)
+                }
+            }
+        }
+        if let pair = output {
             var diagnostics: [String: [IsolationCheck]] = [:]
             if let checks = reply.checks, !checks.isEmpty { diagnostics["isolationChecks"] = checks }
             if let changes = reply.adjustments, !changes.isEmpty { diagnostics["isolationAdjustments"] = changes }
@@ -314,7 +344,9 @@ final class IsolationWorker {
             pending.removeAll()
         }
         try await exchange([], final: true, deliver: deliver)
-        return try cursor.report(input)
+        var timing = try cursor.report(input)
+        timing.isolation?.unattributedReplies = unattributed?.statistics
+        return timing
     }
 
     func stop() {

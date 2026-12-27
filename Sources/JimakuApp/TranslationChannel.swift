@@ -25,7 +25,7 @@ final class TranslationChannel {
         let isolationChecks: [IsolationCheck]?
         let isolationAdjustments: [IsolationCheck]?
         let recoveredFromSilence: Bool?
-        let threeWayOverlap: [IsolationOverlap]?
+        let threeWayOverlap: [IsolationSpan]?
         let from: CaptionLanguage
         let to: CaptionLanguage
         let caption: Caption

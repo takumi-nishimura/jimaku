@@ -17,6 +17,23 @@ final class IsolationTests: XCTestCase {
         let context = try DuplexOptions(["--shared-file", files[2].path, "--speaker-context"] + options)
         XCTAssertEqual(context.references?.speakerContext, true)
         XCTAssertEqual(context.translation?.estimated, true)
+        XCTAssertNil(context.translation?.replies)
+        let brief = ["--unattributed-replies", "auto"]
+        let paired = ["--engine", "speechcpp", "--local-language", "en",
+                      "--local-model", "cohere-transcribe-2.0-nano", "--peer-model", "haas-ja-v1.5"]
+        let auto = try DuplexOptions(["--shared-mic"] + options + paired + brief)
+        XCTAssertEqual(auto.translation?.replies?.source, "auto")
+        XCTAssertEqual(auto.translation?.replies?.speech?.model, .nano)
+        let fixed = try DuplexOptions(["--shared-input", "mic", "--speaker-context"] + options + paired
+                                      + ["--unattributed-replies", "ja"])
+        XCTAssertEqual(fixed.translation?.replies?.speech?.model, .haas)
+        XCTAssertEqual(fixed.translation?.replies?.source, "ja")
+        XCTAssertNil(fixed.translation?.replies?.target)
+        XCTAssertThrowsError(try DuplexOptions(["--mic", "--system", "--json"] + brief))
+        XCTAssertThrowsError(try DuplexOptions(["--shared-mic", "--pcm"] + Array(options.dropLast()) + brief))
+        XCTAssertThrowsError(try DuplexOptions(["--shared-mic"] + options + ["--unattributed-replies", "de"]))
+        XCTAssertThrowsError(try DuplexOptions(["--shared-mic"] + options + brief + ["--speak"]))
+        XCTAssertThrowsError(try DuplexOptions(["--shared-mic"] + options + brief + ["--drafts"]))
         XCTAssertThrowsError(try DuplexOptions(["--mic", "--system", "--speaker-context", "--json"]))
         XCTAssertThrowsError(try DuplexOptions(["--shared-mic", "--speaker-context", "--speaker-context"] + options))
         XCTAssertTrue(inputs.live)
@@ -182,6 +199,26 @@ final class IsolationTests: XCTestCase {
         XCTAssertEqual(timing.speakerContext?.threeWayOverlapSamples, 0)
     }
 
+    func testResidualsAreNegotiatedBoundedAndCannotEscapeTheirWindow() throws {
+        let empty: [String: Any] = ["adjustments": [], "threeWayOverlap": [], "residualReplies": []]
+        var legacy = IsolationCursor(speakerContext: true)
+        XCTAssertThrowsError(try legacy.accept(record(empty), inputCount: 1, final: false))
+        var cursor = IsolationCursor(speakerContext: true, residualReplies: true)
+        XCTAssertThrowsError(try cursor.accept(record(["adjustments": [], "threeWayOverlap": []]),
+                                                     inputCount: 1, final: false))
+        XCTAssertNil(try cursor.accept(record(empty), inputCount: 1_280, final: false))
+        let span = ["start": 320, "end": 2_560]
+        func message(_ rows: [[String: Int]]) throws -> IsolationCursor.Message {
+            try record(["seq": 1, "windows": 1, "count": 2_560, "pcm": Data(count: 10_240).base64EncodedString(),
+                        "adjustments": [], "threeWayOverlap": [], "residualReplies": rows])
+        }
+        for bad in [[span, span], [["start": -1, "end": 2_560]], [["start": 0, "end": 2_561]],
+                    [["start": 10, "end": 20]]] {
+            XCTAssertThrowsError(try cursor.accept(message(bad), inputCount: 1_280, final: false))
+        }
+        XCTAssertNotNil(try cursor.accept(message([span]), inputCount: 1_280, final: false))
+    }
+
     func testThirdVoiceWarningSurvivesSilenceAndDoesNotExtendIntoAdjacentCaptions() throws {
         var cursor = IsolationCursor(speakerContext: true)
         for i in 0..<3 {
@@ -202,7 +239,7 @@ final class IsolationTests: XCTestCase {
         XCTAssertEqual(cursor.sequence, 3)
         XCTAssertNotNil(try cursor.accept(flush([span]), inputCount: 0, final: true))
         XCTAssertNil(cursor.threeWayOverlap(start: 0, end: 0.02))
-        XCTAssertEqual(cursor.threeWayOverlap(start: 0.02, end: 0.03), [IsolationOverlap(start: 320, end: 2_880)])
+        XCTAssertEqual(cursor.threeWayOverlap(start: 0.02, end: 0.03), [IsolationSpan(start: 320, end: 2_880)])
         XCTAssertNil(cursor.threeWayOverlap(start: 0.18, end: 0.24))
         let timing = try XCTUnwrap(cursor.report(PairTiming(frames: 3_840)).isolation)
         XCTAssertEqual(timing.heldFrames, 3_840)
