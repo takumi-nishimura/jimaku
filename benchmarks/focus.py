@@ -39,7 +39,7 @@ def main():
     sdk = state / "speech/0.20.1"
     model = sdk / "haas-ja-v1.5.gguf"
     if not model.is_file() or not (sdk / "speech").is_file():
-        parser.error("run ./jimaku setup-speech haas-ja-v1.5")
+        parser.error("run ./jimaku setup speech haas-ja-v1.5")
     command = [
         str(sdk / "speech"),
         "asr",

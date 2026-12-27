@@ -20,7 +20,7 @@ private final class SpeakerWorker {
         guard FileManager.default.isExecutableFile(atPath: python.path),
               FileManager.default.isReadableFile(atPath: model.appendingPathComponent("model.safetensors").path),
               let script = Bundle.main.url(forResource: "speakers", withExtension: "py") else {
-            throw JimakuError("Run ./jimaku setup-speakers to prepare anonymous speaker labels.")
+            throw JimakuError("Run ./jimaku setup speakers to prepare anonymous speaker labels.")
         }
         let requests = Pipe()
         let replies = Pipe()

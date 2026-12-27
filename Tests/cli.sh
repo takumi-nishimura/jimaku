@@ -54,6 +54,8 @@ expect_usage_error() {
 
 expect 'launched'
 expect "$(printf 'launched\n<record>\n<session folder>\n<--mic>')" record 'session folder' --mic
+expect "$(printf 'launched\n<record>\n<--mic>\n<session folder>\n<--no-reprocess>')" \
+    record --mic 'session folder' --no-reprocess
 expect "$(printf 'launched\n<voice>\n<register>\n<--file>\n<my voice.wav>')" voice register --file 'my voice.wav'
 file='sample audio.wav'
 forwarded=$(printf 'launched\n<--file>\n<%s>\n<--check-audio>' "$file")
@@ -72,19 +74,59 @@ shared=$(printf 'launched\n<duplex>\n<--shared-file>\n<%s>\n<--local-reference>\
 expect "$(printf '%s\n<--unattributed-replies>\n<ja>\n<--json>' "$shared")" \
     duplex --shared-file "$file" --local-reference a --peer-reference b --unattributed-replies ja --json
 expect "$(printf 'launched\n<--list-input-devices>')" --list-input-devices
+expect "$(printf 'launched\n<--list-input-devices>')" audio inputs
+expect "$(printf 'launched\n<--list-output-devices>')" audio outputs
+expect "$(printf 'launched\n<--check-audio>\n<--headless>\n<--mic>')" audio check --mic
+expect "$(printf 'launched\n<--check-audio>\n<--headless>')" audio check
+expect "$(printf 'launched\n<--machine-readable>\n<--save>\n<dir>\n<--record>')" \
+    live --machine-readable --save dir --record
+expect "$(printf 'launched\n<reprocess>\n<session folder>\n<--no-profile>')" \
+    session reprocess 'session folder' --no-profile
+expect "$(printf 'launched\n<recover>\n<session folder>\n<--copy-to>\n<new folder>')" \
+    session recover 'session folder' --copy-to 'new folder'
+cp "$app_bin" "$state/jimaku-asr-worker"
+expect "$(printf 'launched\n<--language>\n<ja>')" dev worker --language ja
+expect "$(printf 'launched\n<--language>\n<ja>')" worker --language ja
+
+reject() {
+    status=0
+    result=$("$cli" "$@" 2>/dev/null) || status=$?
+    if [ "$status" != 2 ] || [ -n "$result" ]; then
+        printf 'Expected a usage error without launching for %s\n' "$*" >&2
+        exit 1
+    fi
+}
+reject live voice forget
+reject audio check --save
+reject audio inputs --mic
+reject session record --mic
+reject setup invalid
+reject dev build unexpected
+reject doctor --unknown
+reject help unknown
+
+expect "$("$cli" help)" --help
+expect "$("$cli" help record)" record --mic --help
+expect "$("$cli" help voice)" voice forget --help
+expect "$("$cli" session --help)" session
+expect "$("$cli" help audio)" audio check --help
+expect "$("$cli" help session reprocess)" session reprocess --help
+expect "$("$cli" help setup)" setup speech --help
+expect "$("$cli" help dev)" dev check --help
 "$cli" --help | grep -Fqx 'Live captions and two-way English–Japanese translation for macOS'
-"$cli" --help | grep -Fq -- '[--draft-model MODEL]'
-"$cli" --help | grep -Fq -- '[--engine whispercpp|cohere|speechcpp]'
-"$cli" --help | grep -Fq -- '[--cohere-transcript-mode verbatim|clean]'
-"$cli" --help | grep -Fq -- '--with-cohere'
-"$cli" --help | grep -Fq -- '--with-speakers'
-"$cli" --help | grep -Fq -- 'setup-separation'
+"$cli" live --help | grep -Fq -- '[--draft-model MODEL]'
+"$cli" live --help | grep -Fq -- '[--engine whispercpp|cohere|speechcpp]'
+"$cli" record --help | grep -Fq -- '[--cohere-transcript-mode verbatim|clean]'
+"$cli" record --help | grep -Fq -- '--no-reprocess'
+"$cli" setup --help | grep -Fq -- 'setup separation'
 "$cli" separate --help | grep -Fq -- '--peer-reference'
-"$cli" --help | grep -Fq -- 'jimaku install [--with-cohere] [--with-speakers]'
-"$cli" --help | grep -Fq -- 'jimaku export DIRECTORY'
-"$cli" --help | grep -Fq -- 'jimaku recover DIRECTORY'
-"$cli" --help | grep -Fq -- '[--whole-file]'
-"$cli" --help | grep -Fq -- '[--machine-readable]'
+"$cli" audio separate --help | grep -Fq -- '--peer-reference'
+"$cli" audio turns --help | grep -Fq -- 'jimaku audio turns'
+"$cli" install --help | grep -Fq -- 'jimaku install [--with-cohere] [--with-speakers]'
+"$cli" session --help | grep -Fq -- 'jimaku session export DIRECTORY'
+"$cli" session --help | grep -Fq -- 'jimaku session recover DIRECTORY'
+"$cli" session reprocess --help | grep -Fq -- '[--whole-file]'
+"$cli" --help | grep -Fq -- '--machine-readable'
 expect_usage_error install unexpected
 expect_usage_error install --with-cohere unexpected
 expect_usage_error install --with-speakers unexpected
@@ -106,9 +148,11 @@ chmod +x "$state/bin/open"
     export JIMAKU_STATE="$state/state with spaces"
     unset JIMAKU_SESSIONS_DIR
     expect "$HOME/Jimaku/sessions" open
+    expect "$HOME/Jimaku/sessions" session open
     [ ! -e "$JIMAKU_STATE" ]
     export JIMAKU_SESSIONS_DIR="$state/saved sessions"
     expect "$JIMAKU_SESSIONS_DIR" open
+    expect "$JIMAKU_SESSIONS_DIR" session open
     printf 'saved\n' > "$JIMAKU_SESSIONS_DIR/existing"
     expect "$JIMAKU_SESSIONS_DIR" open
     [ "$(cat "$JIMAKU_SESSIONS_DIR/existing")" = saved ]
@@ -156,6 +200,13 @@ if report["cohere_nano"]["revision"] != "a672c2ff33b580749bd81473b4526a1a0b021e9
 }
 
 expect_translation_status
+"$cli" doctor --json --meeting | python3 -c '
+import json, sys
+report = json.load(sys.stdin)
+assert report["scope"] == "meeting" and report["ready"] and report["whispercpp_ready"]
+assert not report["cohere_ready"] and not report["cohere_nano_ready"] and not report["speakers_ready"]
+assert not {"speechcpp", "reference_voice_ready", "separation_ready"} & report.keys()
+'
 rm "$plamo/modeling_plamo_mlx.py"
 : > "$plamo/chat_template.jinja"
 expect_translation_status modeling_plamo_mlx.py chat_template.jinja
@@ -184,6 +235,16 @@ cp "$cli" "$state/installed_jimaku"
 chmod +x "$state/installed_jimaku"
 "$state/installed_jimaku" watch "$state/exported_session" | grep -Fq '"closed": true'
 "$state/installed_jimaku" export "$state/exported_session" --format vtt | grep -Fqx 'WEBVTT'
+"$state/installed_jimaku" session watch "$state/exported_session" | grep -Fq '"closed": true'
+"$state/installed_jimaku" session export "$state/exported_session" --format vtt | grep -Fqx 'WEBVTT'
+parent="$state/recorded session"
+child="$parent/reprocessed/one"
+mkdir -p "$child"
+printf '%s\n' '{"schema":2,"id":"original","provider":"jimaku","recording":true}' > "$parent/session.json"
+cp "$state/exported_session/events.jsonl" "$state/exported_session/end.json" "$child/"
+printf '%s\n' '{"schema":2,"id":"child","reprocessOf":"original","provider":"jimaku"}' > "$child/session.json"
+"$state/installed_jimaku" session watch "$parent" --reprocessed | grep -Fq '"id": "child"'
+"$state/installed_jimaku" session export "$parent" --reprocessed --format srt | grep -Fqx '字幕テスト'
 [ ! -e "$state/jimaku.app/Contents/Resources/__pycache__" ]
 
 sh "$repo/Tests/install_fixture.sh" "$cli"

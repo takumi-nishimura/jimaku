@@ -303,7 +303,7 @@ final class IsolationWorker {
         let python = files.isExecutableFile(atPath: isolated.path) ? isolated : state.appendingPathComponent("python/bin/python")
         guard files.isExecutableFile(atPath: python.path),
               let script = Bundle.main.url(forResource: "isolation_worker", withExtension: "py") else {
-            throw JimakuError("単一マイクでの通訳には ./jimaku setup-separation を実行する．")
+            throw JimakuError("単一マイクでの通訳には ./jimaku setup separation を実行する．")
         }
         let commands = Pipe(), responses = Pipe()
         process.executableURL = python
@@ -349,9 +349,9 @@ final class IsolationWorker {
         guard hello.type == "ready", hello.version == version,
               hello.rate == AudioPair.rate else {
             if references.local == nil {
-                throw JimakuError("jimaku voice status で自分の登録と，別人の --peer-reference および setup-separation を確認する．")
+                throw JimakuError("jimaku voice status で自分の登録と，別人の --peer-reference および setup separation を確認する．")
             }
-            let hint = references.speakerContext ? " --speaker-context には setup-speakers も必要です．" : ""
+            let hint = references.speakerContext ? " --speaker-context には setup speakers も必要です．" : ""
             throw JimakuError("話者分離の準備に失敗した．異なる2人の参照音声と jimaku doctor を確認する．" + hint)
         }
         cursor = IsolationCursor(speakerContext: references.speakerContext, residualReplies: residualReplies,

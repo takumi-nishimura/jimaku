@@ -100,7 +100,7 @@ struct DuplexTranslation {
         guard let first = outputs.first(where: { $0.uid == localOutput }),
               let second = outputs.first(where: { $0.uid == peerOutput }),
               first.id != second.id, !inputs.contains(where: { $0.id == first.id || $0.id == second.id }) else {
-            throw JimakuError("音声出力が見つからないか入力と重複している．--list-output-devices で確認する．")
+            throw JimakuError("音声出力が見つからないか入力と重複している．jimaku audio outputs で確認する．")
         }
     }
 }

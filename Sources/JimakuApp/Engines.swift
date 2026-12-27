@@ -42,7 +42,7 @@ struct SpeechOptions {
         let weights = directory.appendingPathComponent(selected.rawValue + ".gguf")
         guard FileManager.default.isExecutableFile(atPath: worker.path),
               FileManager.default.isReadableFile(atPath: weights.path) else {
-            throw JimakuError("speech.cpp の準備が必要です．./jimaku setup-speech \(selected.rawValue) を実行する．")
+            throw JimakuError("speech.cpp の準備が必要です．./jimaku setup speech \(selected.rawValue) を実行する．")
         }
         let child = Process()
         child.executableURL = worker

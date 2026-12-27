@@ -168,7 +168,7 @@ def predict(frames, worker: Path, model: Path, device: str, emit):
 
 
 def main():
-    parser = argparse.ArgumentParser(prog="jimaku turns", description=__doc__)
+    parser = argparse.ArgumentParser(prog="jimaku audio turns", description=__doc__)
     parser.add_argument("tracks", nargs="*", type=Path)
     parser.add_argument(
         "--stdin", action="store_true", help="16 kHz interleaved PCM16LE, A then B"
@@ -180,7 +180,7 @@ def main():
     sdk = Path(os.environ["JIMAKU_STATE"]) / "speech" / VERSION
     worker, model = sdk / "speech", sdk / (MODEL + ".gguf")
     if not os.access(worker, os.X_OK) or not model.is_file():
-        parser.error(f"run ./jimaku setup-speech {MODEL}")
+        parser.error(f"run ./jimaku setup speech {MODEL}")
     frames = pipe_frames(sys.stdin.buffer) if args.stdin else wav_frames(*args.tracks)
     try:
         predict(
@@ -203,7 +203,7 @@ def main():
         subprocess.SubprocessError,
     ):
         raise SystemExit(
-            "jimaku turns: 同期した16 kHzのPCM16入力とモデルの状態を確認する．"
+            "jimaku audio turns: 同期した16 kHzのPCM16入力とモデルの状態を確認する．"
         )
 
 

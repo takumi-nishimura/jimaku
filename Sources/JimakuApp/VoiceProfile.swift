@@ -19,7 +19,7 @@ final class VoiceProfileWorker {
     private let process = Process()
     private let input: FileHandle
     private var replies: WorkerLines.Replies.Iterator
-    private static let unavailable = JimakuError("声の登録情報と ./jimaku setup-profile の準備状況を確認する．")
+    private static let unavailable = JimakuError("声の登録情報と ./jimaku setup profile の準備状況を確認する．")
 
     init(state: URL, action: String) throws {
         let files = FileManager.default

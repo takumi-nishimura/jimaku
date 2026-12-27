@@ -118,7 +118,7 @@ final class SpeechPlayback {
     init(uid: String?) throws {
         guard let selected = try SpeechDevice.outputs().first(where: { item in
             uid.map { $0 == item.uid } ?? item.isDefault
-        }) else { throw JimakuError("音声出力先が見つからない．--list-output-devices でUIDを確認する．") }
+        }) else { throw JimakuError("音声出力先が見つからない．jimaku audio outputs でUIDを確認する．") }
         device = selected
         guard let unit = engine.outputNode.audioUnit else { throw JimakuError("音声出力を開けなかった．") }
         var id = device.id

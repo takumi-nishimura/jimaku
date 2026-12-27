@@ -195,7 +195,7 @@ class SessionRuntimeTests(unittest.TestCase):
             cpp = ("--engine", "speechcpp")
             ja = (*cpp, "--speech-model", "haas-ja-v1.5")
             self.assertIn("--speech-model", run(*cpp).stderr)
-            self.assertIn("setup-speech", run(*ja).stderr)
+            self.assertIn("setup speech", run(*ja).stderr)
             for args, reason in (
                 (("--speech-model", "haas-ja-v1.5"), "--engine speechcpp"),
                 ((*cpp, "--speech-model", "../unknown"), "--speech-model"),

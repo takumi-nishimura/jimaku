@@ -4,6 +4,25 @@ Live captions and two-way English–Japanese translation for macOS
 
 Apple Silicon Mac で，再生音声やマイク音声を端末内で認識・翻訳し，操作中のウィンドウに字幕を重ねる．
 
+## 目的からコマンドを選ぶ
+
+初回は[セットアップと起動](#セットアップと起動)を参照．入力の既定はPCの再生音声．マイクを使うときは `--mic` を付ける．
+
+| やりたいこと | コマンド |
+|---|---|
+| 画面にライブ字幕と翻訳を表示する | `jimaku live` |
+| マイク音声の字幕だけを保存する | `jimaku live --mic --to off --save ./captions` |
+| 対面会議を録音し，終了後に再文字起こしする | `jimaku record ./meeting --mic` |
+| 再生音声を録音し，ライブ字幕と音声だけを残す | `jimaku record ./lecture --no-reprocess` |
+| 2人の音声を分けて通訳する | `jimaku duplex --help` |
+| 会議の再文字起こしをテキストにする | `jimaku session export ./meeting --reprocessed --output meeting.txt` |
+| 自分の声を登録・確認する | `jimaku voice --help` |
+| 入出力機器や音声処理を調べる | `jimaku audio --help` |
+| モデルの準備状態を確認する | `jimaku doctor`（会議前は `jimaku doctor --meeting`） |
+
+一覧は `jimaku --help`，各操作の詳細は `jimaku help record` や `jimaku session export --help` で確認できる．
+録音を止めるには Ctrl+C を1回押す．自動の再処理が終わるまでそのまま待つ．
+
 ## セットアップと起動
 
 macOS 15 以降の Apple Silicon Mac，Xcode 16 以降の Command Line Tools，Git，CMake 3.20 以降，`uv` が必要．初回はインターネットに接続し，クローンしたディレクトリでインストールする．
@@ -25,17 +44,17 @@ export PATH="$HOME/.local/bin:$PATH"
 
 Cohere を試すには `./jimaku install --with-cohere`（アプリだけを準備する場合は `./jimaku setup --with-cohere`）を実行する．固定リビジョンの Full と Nano の MLX 8bit 版を追加で約 3.1 GB 取得し，各ファイルのサイズと重みの SHA-256 を検証する．`jimaku doctor` の `cohere_ready` と `cohere_nano_ready` が `true` ならそれぞれを利用でき，`cohere`，`cohere_nano` とインストール時の `receipt.json` でリビジョンと検証結果を確認できる．
 
-任意の話者分離を最初から使うには `./jimaku install --with-speakers`（アプリだけを準備する場合は `./jimaku setup --with-speakers`）を実行する．`--with-cohere` と併用できる．話者分離用の Python 環境を用意し，固定リビジョンの Nemotron 3 Diarization MLX 変換版を追加で約 0.2 GB 取得して各ファイルの SHA-256 を検証する．検証済みのファイルは再取得しない．インストール後に追加する場合は，従来どおり `./jimaku setup-speakers` を実行する．
+任意の話者分離を最初から使うには `./jimaku install --with-speakers`（アプリだけを準備する場合は `./jimaku setup --with-speakers`）を実行する．`--with-cohere` と併用できる．話者分離用の Python 環境を用意し，固定リビジョンの Nemotron 3 Diarization MLX 変換版を追加で約 0.2 GB 取得して各ファイルの SHA-256 を検証する．検証済みのファイルは再取得しない．インストール後に追加する場合は，従来どおり `./jimaku setup speakers` を実行する．
 
 ### speech.cpp を追加する（任意）
 
 通常のセットアップの後，リポジトリから必要なモデル名だけを指定する．以下は日本語のHaasと多言語のNemotronを追加する例．
 
 ```sh
-./jimaku setup-speech haas-ja-v1.5 nemotron-3.5-asr-streaming-0.6b
+./jimaku setup speech haas-ja-v1.5 nemotron-3.5-asr-streaming-0.6b
 ./jimaku doctor
-./jimaku --engine speechcpp --speech-model haas-ja-v1.5 --from ja --to en
-./jimaku --engine speechcpp --speech-model nemotron-3.5-asr-streaming-0.6b --from en --to ja
+./jimaku live --engine speechcpp --speech-model haas-ja-v1.5 --from ja --to en
+./jimaku live --engine speechcpp --speech-model nemotron-3.5-asr-streaming-0.6b --from en --to ja
 ```
 
 | モデル名 | 言語 | ダウンロード量（概算） |
@@ -59,9 +78,9 @@ Cohere を試すには `./jimaku install --with-cohere`（アプリだけを準�
 
 ```sh
 printf 'feedback=フィードバック\nHaas=ハース,ハウス\n' > terms.txt
-./jimaku --engine speechcpp --speech-model haas-ja-v1.5 --speech-stream --speech-keywords terms.txt --from ja --to en
-./jimaku --engine speechcpp --speech-model nemotron-3.5-asr-streaming-0.6b --speech-stream --from auto --to auto
-./jimaku --engine speechcpp --speech-model haas-ja-v1.5 --low-power --from ja --to en
+./jimaku live --engine speechcpp --speech-model haas-ja-v1.5 --speech-stream --speech-keywords terms.txt --from ja --to en
+./jimaku live --engine speechcpp --speech-model nemotron-3.5-asr-streaming-0.6b --speech-stream --from auto --to auto
+./jimaku live --engine speechcpp --speech-model haas-ja-v1.5 --low-power --from ja --to en
 ```
 
 - `--speech-stream` はHaasとNemotron Streamingで使える．新しい音声だけを送り，160 ms単位で認識する．Haasは後続320 msも参照する．モデルが変更しないと保証した先頭部分を `committedSource` に載せる．`--headless` でも途中経過が必要なら `--drafts --json` を併用する．
@@ -72,23 +91,23 @@ printf 'feedback=フィードバック\nHaas=ハース,ハウス\n' > terms.txt
 ### ライブ字幕（デスクトップ音声・マイク）
 
 ```sh
-jimaku                              # System audio, with automatic translation in either direction
-jimaku --mic                        # Microphone audio, with the same language defaults
-jimaku --from en                    # English to Japanese
-jimaku --mic --from ja --to off     # Japanese microphone captions without translation
-jimaku --mic --from ja --to en      # Japanese to English from the microphone
-jimaku --from ja --to en            # Japanese to English from system audio
-jimaku --to off                     # Source-language captions
-jimaku --file speech.wav --headless --json --timing
-jimaku --engine cohere --from ja --to off
-jimaku --engine cohere --cohere-transcript-mode clean --from ja --to off
-jimaku --engine cohere --draft-model nano --from ja --to off
-jimaku --translate-final-only       # Translate only finalized captions to reduce power use
+jimaku live                              # System audio, with automatic translation in either direction
+jimaku live --mic                        # Microphone audio, with the same language defaults
+jimaku live --from en                    # English to Japanese
+jimaku live --mic --from ja --to off     # Japanese microphone captions without translation
+jimaku live --mic --from ja --to en      # Japanese to English from the microphone
+jimaku live --from ja --to en            # Japanese to English from system audio
+jimaku live --to off                     # Source-language captions
+jimaku live --file speech.wav --headless --json --timing
+jimaku live --engine cohere --from ja --to off
+jimaku live --engine cohere --cohere-transcript-mode clean --from ja --to off
+jimaku live --engine cohere --draft-model nano --from ja --to off
+jimaku live --translate-final-only       # Translate only finalized captions to reduce power use
 ```
 
 - 初回はシステム設定で起動元の「システムオーディオ録音のみ」（`--mic` は「マイク」）を許可する．
 - 入力言語の既定は `--from auto` で，最初に判定した言語を連続した発話では固定する．12秒以上の無音を挟んだ後は言語を再判定する．`--to en`／`--to ja` を指定すると訳先を固定し，同じ言語の区間は原文を表示する．`--to off` は原文字幕のみ．
-- 字幕が出ない場合は `jimaku --check-audio`（マイクは `jimaku --mic --check-audio`）で最大 5 秒の入力診断を行える．
+- 字幕が出ない場合は `jimaku audio check`（マイクは `jimaku audio check --mic`）で最大 5 秒の入力診断を行える．
 - `--headless` は確定した字幕を標準出力に出し，省電力のためドラフト ASR を無効化する．`--json` 併用時は確定原文に対する翻訳の途中経過も出力する．暫定原文の更新が必要な場合は `--drafts` で有効化でき，字幕表示時は `--no-drafts` で無効化できる．
 - `--json` での日英音声合成など，完成した英訳だけを使う場合は `--from ja --to en` を指定し，`stage == "final"` かつ `translationComplete == true` の空でない `translation` を選ぶ．同じ実行の `block` ごとに一度だけ処理する．`stage` は原文の確定状態で，同じブロックに訳の途中経過が複数回届く．`committedTranslation` は字幕の確定済みの先頭部分であり，全文の完成を表さない．旧版で完了フラグがない場合は，保存セッションの `translation` イベントを使う．
 - `--timing` で認識・翻訳の所要時間（ms）を標準エラーに出力する．Cohere の認識時間には使用モデルも表示する．
@@ -96,14 +115,14 @@ jimaku --translate-final-only       # Translate only finalized captions to reduc
 
 ### 2系統の音声を同期する
 
-`duplex` は自分の入力を左，相手の入力を右に配置する．`--pcm` は16 kHzのステレオPCM16LEを標準出力に流す．そのまま `turns --stdin` に渡せる．ファイルには自動保存しない．
+`duplex` は自分の入力を左，相手の入力を右に配置する．`--pcm` は16 kHzのステレオPCM16LEを標準出力に流す．そのまま `jimaku audio turns --stdin` に渡せる．ファイルには自動保存しない．
 
 ```sh
-./jimaku --list-input-devices
-./jimaku duplex --mic --system --pcm --seconds 30 | ./jimaku turns --stdin
-./jimaku duplex --local-input "$MY_MIC" --peer-input "$OTHER_MIC" --pcm | ./jimaku turns --stdin
-./jimaku duplex --local-input "$USB" --peer-input "$USB" --peer-channel 2 --pcm | ./jimaku turns --stdin
-./jimaku duplex --local-file a.wav --peer-file b.wav --pcm | ./jimaku turns --stdin
+./jimaku audio inputs
+./jimaku duplex --mic --system --pcm --seconds 30 | ./jimaku audio turns --stdin
+./jimaku duplex --local-input "$MY_MIC" --peer-input "$OTHER_MIC" --pcm | ./jimaku audio turns --stdin
+./jimaku duplex --local-input "$USB" --peer-input "$USB" --peer-channel 2 --pcm | ./jimaku audio turns --stdin
+./jimaku duplex --local-file a.wav --peer-file b.wav --pcm | ./jimaku audio turns --stdin
 ```
 
 - `--mic` は開始時の既定入力，`--local-input` と `--peer-input` は一覧にあるUIDを使う．チャンネル番号は1から始まり，省略時は1．同じ入力機器なら異なるチャンネルを指定する．システムの既定機器は変更しない．
@@ -132,9 +151,9 @@ jimaku --translate-final-only       # Translate only finalized captions to reduc
 読み上げには両言語のモデルを準備し，最初にファイルで送り先を確認する．
 
 ```sh
-./jimaku setup-speech qwen3-tts-0.6b irodori-tts-v5-pdd4
+./jimaku setup speech qwen3-tts-0.6b irodori-tts-v5-pdd4
 ./jimaku duplex --local-file me.wav --peer-file other.wav --json --speak --speech-wav ./translated
-./jimaku --list-output-devices
+./jimaku audio outputs
 ./jimaku duplex --local-input "$MY_MIC" --peer-pid "$CALL_AUDIO_PID" --json --speak \
     --local-output "$HEADPHONES" --peer-output "$VIRTUAL_MIC"
 ```
@@ -146,7 +165,7 @@ jimaku --translate-final-only       # Translate only finalized captions to reduc
 #### 聞き手の発話に合わせて読み上げる（実験用）
 
 ```sh
-./jimaku setup-speech vap-medium-mc-jp-kyoto
+./jimaku setup speech vap-medium-mc-jp-kyoto
 ./jimaku duplex --local-file me.wav --peer-file other.wav --json --turn-taking
 ./jimaku duplex --local-file me.wav --peer-file other.wav --json --turn-taking --speak --speech-wav ./rehearsal
 ./jimaku duplex --local-input "$MY_MIC" --peer-pid "$CALL_AUDIO_PID" --json --turn-taking --speak \
@@ -174,8 +193,8 @@ jimaku --translate-final-only       # Translate only finalized captions to reduc
 #### 1本の録音から2人の発話を推定する（評価用）
 
 ```sh
-./jimaku setup-separation
-./jimaku separate mix.wav --local-reference me.wav --peer-reference other.wav --output split
+./jimaku setup separation
+./jimaku audio separate mix.wav --local-reference me.wav --peer-reference other.wav --output split
 ./jimaku duplex --local-file split/local.wav --peer-file split/peer.wav --json
 ```
 
@@ -187,7 +206,7 @@ jimaku --translate-final-only       # Translate only finalized captions to reduc
 #### 単一マイクで対面の通訳字幕を試す
 
 ```sh
-./jimaku setup-separation
+./jimaku setup separation
 ./jimaku duplex --shared-file mix.wav --local-reference me.wav --peer-reference other.wav --json
 # voice register 済みの自分と，許可を得た相手の声で通訳字幕を作る
 ./jimaku duplex --shared-mic --local-profile --peer-reference other.wav --json
@@ -207,8 +226,8 @@ jimaku --translate-final-only       # Translate only finalized captions to reduc
 #### 短い相づちと重なった語尾を再確認する（実験用）
 
 ```sh
-./jimaku setup-separation
-./jimaku setup-speakers
+./jimaku setup separation
+./jimaku setup speakers
 ./jimaku doctor
 ./jimaku duplex --shared-file mix.wav --local-reference me.wav --peer-reference other.wav \
     --speaker-context --json
@@ -318,11 +337,11 @@ uv run --no-project python benchmarks/reply_updates.py duplex.jsonl
 入力と翻訳は従来のモデルを使える．読み上げは明示的に `--speak` を付けたときだけ有効になる．まずファイルで出力と内容を確かめる．
 
 ```sh
-./jimaku setup-speech qwen3-tts-0.6b irodori-tts-v5-pdd4
-./jimaku --file example.wav --from ja --to en --speak --speech-wav ./translated-audio --headless
-./jimaku --list-output-devices
-./jimaku --mic --from ja --to en --speak --speech-output BlackHole2ch_UID
-./jimaku --from en --to ja --speak --speech-interrupt
+./jimaku setup speech qwen3-tts-0.6b irodori-tts-v5-pdd4
+./jimaku live --file example.wav --from ja --to en --speak --speech-wav ./translated-audio --headless
+./jimaku audio outputs
+./jimaku live --mic --from ja --to en --speak --speech-output BlackHole2ch_UID
+./jimaku live --from en --to ja --speak --speech-interrupt
 ```
 
 - 英訳にはQwen3-TTS CustomVoiceのRyan，和訳にはIrodori-TTS v5 PDD 4ステップを使う．必要な訳先のモデルだけを準備する．`--from auto --to auto` では入力言語に応じて逆方向に訳す．
@@ -337,9 +356,9 @@ uv run --no-project python benchmarks/reply_updates.py duplex.jsonl
 自分の声または合成への許可を得た声だけを使う．日本語音声とその正確な書き起こしを用意する．通常のセットアップとビルドを済ませてから，参照音声用の[Qwen3-TTS Base](https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-0.6B-Base-bf16/tree/1eccf1cb2519b5a4e8a95b5f0544f3303568164f)（約2.5 GB）を追加する．
 
 ```sh
-./jimaku setup-voice
+./jimaku setup voice
 ./jimaku doctor
-./jimaku --from ja --to en --file example.wav --headless --speak \
+./jimaku live --from ja --to en --file example.wav --headless --speak \
   --voice-reference my-reference.wav --voice-transcript my-reference.txt \
   --speech-wav ./reference-output
 ```
@@ -353,7 +372,7 @@ uv run --no-project python benchmarks/reply_updates.py duplex.jsonl
 ```sh
 jimaku voice tts register --file my-reference.wav --transcript my-reference.txt
 jimaku voice tts status
-jimaku --mic --from ja --to en --speak --tts-profile
+jimaku live --mic --from ja --to en --speak --tts-profile
 # 2つの独立した入力での双方向通訳（自分の日本語を相手に英語で届ける）
 jimaku duplex --mic --system --json --speak --tts-profile \
   --local-output "$HEADPHONES" --peer-output "$VIRTUAL_MIC"
@@ -370,66 +389,68 @@ jimaku voice tts forget
 jimaku record ./meeting --mic     # 対面会議のマイク入力
 jimaku record ./lecture           # PCの再生音声
 jimaku record --mic --no-profile  # 日時名で保存し，今回は自分の声を照合しない
+jimaku record --mic --no-reprocess  # 録音とライブ字幕の保存までで終了
 ```
 
 - `record` は録音・字幕の保存と終了後の再処理をまとめて行う．翻訳は既定でオフ．`--to en` などで録音中と再処理時の翻訳先を指定できる．マイクと再生音声の同時収録には対応していない．
 - Ctrl+C またはメニューバーの「終了」で録音を閉じる．ファイル入力は末尾で閉じる．元の音声と字幕を保存してから，1回だけ `reprocess` と同じ選択を行い，同じコマンド内で終了まで待つ．再処理を中止するには処理開始後にもう一度 Ctrl+C または「終了」を使う．
 - 子セッションの場所は標準エラーの2番目の `Session:` に表示する．標準出力に再処理の字幕を重ねて流さない．再処理が失敗・中断しても，録音と最初の字幕はそのまま利用できる．
-- 端末切断，終了シグナル（SIGTERM），録音失敗，空の録音では再処理を始めない．端末が高温の場合も自動処理を見送り，冷却後に `jimaku reprocess ./meeting` で処理できる．常駐処理やバックグラウンドでの再試行は行わない．
-- 既存の `--save --record` は録音だけで終了する．自動処理を有効にするには `--auto-reprocess` を加える．通常のセッション専用で，`--machine-readable` とは併用できない．
+- 端末切断，終了シグナル（SIGTERM），録音失敗，空の録音では再処理を始めない．端末が高温の場合も自動処理を見送り，冷却後に `jimaku session reprocess ./meeting` で処理できる．常駐処理やバックグラウンドでの再試行は行わない．
+- `--no-reprocess` を付けた場合は録音を閉じた時点で終了する．後から必要になれば `jimaku session reprocess DIRECTORY` を使える．
 
 ### 文字起こしと録音の保存
 
 ```sh
-jimaku --save                                   # 確定原文と訳文を日時名で保存
-jimaku --save ./lecture                         # 再生音声の確定原文と訳文を保存
-jimaku --mic --save ./meeting --record          # マイク音声も保存
-jimaku open                                     # 既定の保存先を Finder で開く
-jimaku watch ./meeting --wait 30                # 別のターミナルから確定発話を読む
-jimaku reprocess ./meeting --from ja --to off   # 保存済みの録音から再文字起こし
+jimaku live --save                      # 確定原文と訳文を日時名で保存
+jimaku live --save ./captions           # 録音せず原文と訳文を保存
+jimaku session open                     # 既定の保存先を Finder で開く
+jimaku session watch ./meeting --wait 30  # 別のターミナルから確定発話を読む
+jimaku session watch ./meeting --reprocessed  # 終了後の再処理結果を読む
 ```
 
 `--save` だけを指定すると，既定の `~/Jimaku/sessions/` に，開始時のローカル日時 `YYYY-MM-DD_HH-mm-ss` でセッションフォルダを作る．同じ名前があれば `-2`，`-3` のように連番を付ける．`JIMAKU_SESSIONS_DIR` で親フォルダを変更できる．1回分の保存先を明示するには `--save DIRECTORY` を使う．親ディレクトリが存在する新規パスを指定する．実際の保存先は標準エラーの `Session:` に表示する．
 
-録音する場合は `--record` を追加する．音声はローカルの `audio.caf` に16 kHz・モノラル・Float32で保存する．ファイルとディレクトリは手元で管理する．`--file` からの入力も保存できる．
+音声も残すときは `jimaku record [DIRECTORY]` を使う．保存先は `--mic` などのオプションの前後どちらにも書ける．省略時は字幕と同じ規則で日時名を付ける．音声はローカルの `audio.caf` に16 kHz・モノラル・Float32で保存する．ファイルとディレクトリは手元で管理する．`--file` からの入力も保存できる．
 
-`jimaku open` は `--save` の既定の保存先を Finder で開く．保存先のフォルダがまだなければ作成する．
+`jimaku session open` は `--save` の既定の保存先を Finder で開く．保存先のフォルダがまだなければ作成する．
 
 ### 保存済みの発話をテキストや字幕に書き出す
 
 終了済みのセッション，または再処理で作った `reprocessed/<id>/` を指定する．保存済みの発話と訳文を使うので，録音がなくても書き出せる．音声認識・翻訳モデルは起動しない．
 
 ```sh
-jimaku export ./meeting --output meeting.txt
-jimaku export ./meeting --content source --format srt --output meeting.srt
-jimaku export ./meeting --content both --format vtt --output meeting.vtt
+jimaku session export ./meeting --reprocessed --output meeting.txt
+jimaku session export ./meeting --output live.txt
+jimaku session export ./meeting --content source --format srt --output meeting.srt
+jimaku session export ./meeting --content both --format vtt --output meeting.vtt
 ```
 
+- `session watch` と `session export` は指定先の記録を読む．録音時の保存先に `--reprocessed` を付けると，その録音に対応する完了済みの再処理結果を読む．再処理が複数ある場合は `./meeting/reprocessed/<id>/` を直接指定する．中断・失敗時に元の字幕へ自動で切り替わることはない．
 - `--format` は `text`（既定），`srt`，`vtt`．`--output` を省くと発話本文を標準出力へ出す．ファイルを指定した場合は権限 `0600` で新規作成し，既存ファイルは上書きしない．
 - `--content` は `both`（原文と訳文，既定），`source`（原文），`translation`（訳文）．`--speak` で複数の発話をまとめて訳した場合は，訳文を含めるときだけ対応する区間をまとめる．`translation` では未翻訳の発話を省く．
 - `--speakers` で話者区間を保存した場合，同じ番号の発話が字幕区間の半分を超え，ほかの話者や重なりが記録されていないときだけ匿名の `Speaker N` を付ける．番号は推定結果である．
 
 ### 中断した保存セッションを復旧する
 
-端末を閉じたときに `SIGHUP` が届くと，通常の停止と同様に終了処理を試みる．強制終了などで `end.json` がない場合は，録音が停止したことを確認してから `recover` を使う．
+端末を閉じたときに `SIGHUP` が届くと，通常の停止と同様に終了処理を試みる．強制終了などで `end.json` がない場合は，録音が停止したことを確認してから `jimaku session recover` を使う．
 
 ```sh
-jimaku recover ./interrupted --copy-to ./restored
-jimaku watch ./restored
-jimaku export ./restored --output restored.txt
+jimaku session recover ./interrupted --copy-to ./restored
+jimaku session watch ./restored
+jimaku session export ./restored --output restored.txt
 ```
 
 - `--copy-to` は指定した新規フォルダにセッション情報，発話記録，保存していた場合は録音をコピーし，コピーだけを復旧する．元のフォルダはそのまま残る．旧版は録音中かをロックで確認できないため，この方法を使う．
-- 新版で保存したセッションは `jimaku recover ./interrupted` で元のフォルダを直接復旧できる．録音中，復旧中，終了済みのセッションは変更しない．末尾の改行だけが欠けていれば補い，書きかけの断片は `events.partial-*` に退避する．途中の行が壊れている場合や，記録した区間が録音より長い場合は停止する．
-- 復旧時に音声は再認識しない．録音がなければ，発話などの記録で確認できる時刻までを扱う．録音ありなら，必要に応じて復旧後に `jimaku reprocess ./restored --from ja --to off` を実行できる．
+- 新版で保存したセッションは `jimaku session recover ./interrupted` で元のフォルダを直接復旧できる．録音中，復旧中，終了済みのセッションは変更しない．末尾の改行だけが欠けていれば補い，書きかけの断片は `events.partial-*` に退避する．途中の行が壊れている場合や，記録した区間が録音より長い場合は停止する．
+- 復旧時に音声は再認識しない．録音がなければ，発話などの記録で確認できる時刻までを扱う．録音ありなら，必要に応じて復旧後に `jimaku session reprocess ./restored --from ja --to off` を実行できる．
 - 終了イベントがすでに残っていればそれを使い，なければ `status: "failed"`，`reason: "unexpected_termination"` で中断を記録する．schema 2 では未集計の音声区間を `input_unprocessed` として補う．復旧自体が成功すると終了コードは0になる．
 - `--json` は復旧結果を1行で出す．`--machine-readable` は schema 2 専用で，発話本文や保存先を含まない状態通知を出す．機密会議用のセッションはどちらでも復旧できない．
 
 ### 保存セッションの読み出しと記録形式
 
-以前のセッションは元の保存先から利用できる．`jimaku watch DIRECTORY`，`jimaku export DIRECTORY`，`jimaku reprocess DIRECTORY` に，`~/Library/Application Support/jimaku/sessions/`（旧版で `JIMAKU_STATE` を指定していた場合はその配下の `sessions/`）にあるセッションのパスを指定する．
+以前のセッションは元の保存先から利用できる．`jimaku session watch DIRECTORY`，`jimaku session export DIRECTORY`，`jimaku session reprocess DIRECTORY` に，`~/Library/Application Support/jimaku/sessions/`（旧版で `JIMAKU_STATE` を指定していた場合はその配下の `sessions/`）にあるセッションのパスを指定する．
 
-`jimaku watch` は JSON で `session`，`events`，`cursor`，`has_more`，`closed` を返す．クライアントは処理した応答の `cursor` を次回の `--cursor` に渡す．`--wait` は最大30秒で，`has_more` が真なら続きがある．終了までは `closed` が偽となり，終了後も未読イベントを取得できる．
+`jimaku session watch` は JSON で `session`，`events`，`cursor`，`has_more`，`closed` を返す．クライアントは処理した応答の `cursor` を次回の `--cursor` に渡す．`--wait` は最大30秒で，`has_more` が真なら続きがある．終了までは `closed` が偽となり，終了後も未読イベントを取得できる．
 
 - `utterance` は原文が確定した時点で出力する．`translation` は訳文が確定した時点で出力する．両方をセッションIDと `utterance` 番号で対応付ける．各イベントの `seq` はセッション内で単調増加する．
 - 新しいセッションの `session.json` は `"schema":2` と `"provider":"jimaku"` を持つ．通常の `watch`，`export` と `reprocess` は従来の schema 1（provider なし）も原本を変更せずに扱える．旧記録に処理範囲の保証はない．`--machine-readable` による再処理は schema 2 に限る．
@@ -442,7 +463,7 @@ jimaku export ./restored --output restored.txt
 ### 録音後の再文字起こし
 
 ```sh
-jimaku reprocess ./meeting
+jimaku session reprocess ./meeting
 ```
 
 - 元の録音を残し，`reprocessed/<id>/` に別の発話記録を作る．言語・翻訳先・話者分離設定を引き継ぐ．翻訳を省く場合だけ `--to off` を付ける．
@@ -453,7 +474,7 @@ jimaku reprocess ./meeting
 ### Cohere で録音全体から再文字起こし
 
 ```sh
-jimaku reprocess ./meeting --engine cohere --whole-file --from ja --to off --json
+jimaku session reprocess ./meeting --engine cohere --whole-file --from ja --to off --json
 ```
 
 `reprocess --segmentation live` は録音をライブと同じ時系列順の区切りで処理する．`--whole-file` は録音全体を16 kHz・モノラルの一時PCMに読み込み，Silero VADで全区間を確定してから，発話ごとに Cohere Full で1回ずつ認識する．セットアップで取得する Silero VAD と既存のネイティブワーカーを使う．
@@ -461,27 +482,27 @@ jimaku reprocess ./meeting --engine cohere --whole-file --from ja --to off --jso
 - Silero VADはCPUで動かし，開始しきい値0.50，終了しきい値0.35，最短発話の設定値120 ms，区切りの無音160 ms，検出区間の上限設定60秒を使う．ワーカー内部の余白と重なりは0で，固定版 whisper.cpp は200 ms未満の隣接区間をまとめ，境界を10 ms単位で返す．
 - 14秒を超える検出区間は先頭から14秒ずつ分ける．前の区間との間隔が420 ms以下で，結合後が14秒以内なら結合する．前後に各150 msを足し，録音の端と隣の区間との中点で余白を切る．短い相づちや小さい声が検出されない場合がある．
 - 翻訳を引き継いだセッションでは `--to off` で無効にする．話者分離は元の設定を引き継ぎ，`--speakers`／`--no-speakers` で上書きできる．有効時は，一時PCMへ書き込むのと同じ16 kHz音声を通常の話者解析へ順に渡し，`speaker_window` を録音内の時刻で記録する．暫定認識，入力や保存先の差し替え，再録音，VADの無効化は指定できない．
-- 出力は通常と同じヘッドレスの再処理セッションで，`jimaku watch` から読める．`session.json` に `"segmentation":"whole-file"` を記録する．字幕の開始・終了は余白を含む認識区間の録音内時刻で，終了イベントには録音全体の長さを記録する．`--json` は空の確定結果も出力し，保存イベントには本文のある結果を残す．
+- 出力は通常と同じヘッドレスの再処理セッションで，`jimaku session watch` から読める．`session.json` に `"segmentation":"whole-file"` を記録する．字幕の開始・終了は余白を含む認識区間の録音内時刻で，終了イベントには録音全体の長さを記録する．`--json` は空の確定結果も出力し，保存イベントには本文のある結果を残す．
 
 ### VADで音声を除外せずに録音を再認識する
 
 ```sh
-./jimaku reprocess ./meeting --engine cohere --to off --segmentation fixed --window 24 --context 3 --speakers
-./jimaku reprocess ./meeting --engine speechcpp --speech-model cohere-transcribe-2.0 --to off --segmentation fixed
-./jimaku setup-speech nemotron-3.5-transcribe
-./jimaku reprocess ./meeting --engine speechcpp --to off --segmentation long-form --speakers
+./jimaku session reprocess ./meeting --engine cohere --to off --segmentation fixed --window 24 --context 3 --speakers
+./jimaku session reprocess ./meeting --engine speechcpp --speech-model cohere-transcribe-2.0 --to off --segmentation fixed
+./jimaku setup speech nemotron-3.5-transcribe
+./jimaku session reprocess ./meeting --engine speechcpp --to off --segmentation long-form --speakers
 ```
 
 - `fixed` はCohere Fullを使う．既定では24秒ごとに区切り，両端に最大3秒ずつ文脈を付けて録音全体を渡す．`--window` と前後の `--context` は合計30秒以内の整数秒とする．翻訳は `--to off`，話者分離は元のセッションの指定を引き継ぐ．原本を残して `reprocessed/` に実行ごとの子セッションを作る．
 - 単語時刻の中点で担当区間を決め，発話間に600 ms以上の間があれば行を分ける．空出力・長い反復は最大12秒ずつで再試行する．初回で空出力だった部分のうち全サンプルがゼロの区間だけは再試行を省く．音量が小さい発話は除外しない．極端に長い単語時刻が出たときは，前後の文脈を残し，内部の区切りを静かな位置に寄せて再試行する．再試行時にも音声を捨てない．境界付近の日本語は，両方の認識結果で前後の文字列が一意に一致した場合だけ，最大3文字の重複・欠落を補正する．
 - `long-form` は[Nemotron 3.5 Transcribe](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B)を最大1時間ごとに実行する評価用の方式．`--speakers` はこのモデル自身の匿名話者番号を使う．別の認識窓の同じ番号には別のIDを振る．日英混在で言語の一方や時刻が抜ける場合がある．時刻が大きく逆行した場合などは話者情報を `unavailable` にする．
-- `recognition.jsonl` は各窓の元の認識文，対象としたサンプル範囲，時刻付きの行，再試行と採否，境界補正を含む非公開の中間データ．録音と同様に取り扱う．`jimaku watch` からは採用した `utterance` と `speaker_window` を読む．`recognition_review` は時刻・反復や，対応する文字がない信号を再確認するための目印で，雑音を含み得る．音声の処理範囲は `asr_coverage`，未処理範囲は `input_unprocessed` で確認する．
+- `recognition.jsonl` は各窓の元の認識文，対象としたサンプル範囲，時刻付きの行，再試行と採否，境界補正を含む非公開の中間データ．録音と同様に取り扱う．`jimaku session watch` からは採用した `utterance` と `speaker_window` を読む．`recognition_review` は時刻・反復や，対応する文字がない信号を再確認するための目印で，雑音を含み得る．音声の処理範囲は `asr_coverage`，未処理範囲は `input_unprocessed` で確認する．
 - 会議後は新しい子セッションを `watch` で読み，必要な区間だけ `recognition.jsonl` と原音を照合できる．同じ録音の固定窓処理を別のツールでもう一度走らせる必要はない．既存の `--whole-file` はSilero VAD方式のまま利用できる．
 
 ### 自分の声を登録する（実験用）
 
 ```sh
-./jimaku setup-profile             # 初回に話者照合と匿名の話者分離を準備
+./jimaku setup profile             # 初回に話者照合と匿名の話者分離を準備
 jimaku voice register              # 既定のマイクで30秒間収録
 # 手元の音声を使う場合は上の register の代わりに次を実行
 # jimaku voice register --file me.wav
@@ -497,9 +518,9 @@ jimaku voice forget                # 端末内の登録を削除
 ### 録音の中で自分が話した区間を探す
 
 ```sh
-jimaku reprocess ./meeting
+jimaku session reprocess ./meeting
 # 表示された子セッションのパスを指定
-jimaku export ./meeting/reprocessed/ID
+jimaku session export ./meeting/reprocessed/ID
 ```
 
 - 登録済みなら通常の再処理で話者分離と本人照合を自動で行う．相手の声は不要．録音時に `--speakers` がなくても使える．`--no-profile` で今回は照合を省き，`--no-speakers` で話者分離も省ける．機械可読モードや通常のライブ字幕での自動照合は行わない．
@@ -511,19 +532,19 @@ jimaku export ./meeting/reprocessed/ID
 ### 匿名の話者分離
 
 ```sh
-./jimaku setup-speakers
-jimaku --mic --save ./meeting --record --speakers
-jimaku reprocess ./meeting --speakers
+./jimaku setup speakers
+jimaku record ./meeting --mic --speakers
+jimaku session watch ./meeting --reprocessed
 ```
 
-話者分離は `./jimaku install --with-speakers` または `./jimaku setup-speakers` で用意し，`jimaku doctor` の `speakers_ready` でファイルの準備状況を確認する．`--speakers` を指定すると，字幕の処理と並行して匿名の話者番号を推定し，`speaker_window` イベントとして追記する．クライアントは発話と話者区間を時刻で対応付けられる．重なった区間は番号を省き，処理が滞った場合は判定できなかった範囲を記録する．番号と音声特徴はセッションごとに初期化する．
+話者分離は `./jimaku install --with-speakers` または `./jimaku setup speakers` で用意し，`jimaku doctor` の `speakers_ready` でファイルの準備状況を確認する．`--speakers` を指定すると，字幕の処理と並行して匿名の話者番号を推定し，`speaker_window` イベントとして追記する．クライアントは発話と話者区間を時刻で対応付けられる．重なった区間は番号を省き，処理が滞った場合は判定できなかった範囲を記録する．番号と音声特徴はセッションごとに初期化する．
 
 ### 発話交替の予測（実験用）
 
 ```sh
-./jimaku setup-speech vap-medium-mc-jp-kyoto
-./jimaku turns a.wav b.wav --device cpu
-./jimaku turns --stdin < paired-pcm16le.raw
+./jimaku setup speech vap-medium-mc-jp-kyoto
+./jimaku audio turns a.wav b.wav --device cpu
+./jimaku audio turns --stdin < paired-pcm16le.raw
 ```
 
 - [MaAI VAP v3](https://github.com/nyosegawa/speech.cpp/blob/v0.20.1/docs/models/maai-vap.md)に，時刻をそろえて無音も残した話者別の2本のWAV（同じ長さ，モノラル，16 kHz，PCM16）を渡す．`--stdin` は同じ時刻のA，Bを交互に並べたヘッダーなしのステレオPCM16LEを受け取る．単一の混合録音を複製しても話者別の予測には使えない．
@@ -550,14 +571,28 @@ jimaku reprocess ./meeting --speakers
 - **文節優先 VAD と発話区切り**：適応ノイズフロアで発話区間を検出する．whisper.cpp は認識時に Silero VAD も使う．有音 0.4 秒から進行中のブロックを暫定認識し，3.5 秒以降は 0.26 秒の短い息継ぎで文節を確定する．末尾 0.35 秒の余白を残して語尾欠けを防ぐ（連続発話の上限は 9 秒・前後重ね合わせ境界トリミング）．
 - **ストリーミング翻訳**：PLaMo 3 Translate 0.8B MLX 4bit を `mlx_lm.stream_generate` で逐次生成し，暫定更新中も直前の訳文を保持してチラつきを防ぐ．直近の確定原文を最大3区間・計420文字まで参考情報として渡し，現在の区間を訳す．前の区間から12秒以上空くと，参考情報をリセットする．
 
+## 既存のスクリプトとの互換性
+
+`jimaku` 単独と従来の `jimaku --mic` は `live` と同じ動作を続ける．旧形式の `--save --record` では翻訳設定を引き継ぎ，`--auto-reprocess` を付けた場合だけ停止後に再処理する．機密会議などの `--machine-readable` 連携は引き続き `live --save DIRECTORY` と必要なら `--record` を使う．自動再処理や登録した声との照合は行わない．
+
+| 既存の呼び方 | 新しく書く場合 |
+|---|---|
+| `watch`，`open`，`export`，`recover`，`reprocess` | `session` に続けて同じ操作名を指定 |
+| `--list-input-devices`，`--list-output-devices`，`--check-audio` | `audio inputs`，`audio outputs`，`audio check` |
+| `separate`，`turns` | `audio separate`，`audio turns` |
+| `setup-speech`，`setup-speakers`，`setup-profile`，`setup-voice`，`setup-separation` | `setup` に続けて `speech`，`speakers`，`profile`，`voice`，`separation` を指定 |
+| `build`，`check`，`worker` | `dev build`，`dev check`，`dev worker` |
+
+`doctor` と `doctor --json` は従来どおり全体を検査する．`doctor --meeting` はWhisper，Cohere Full・Nano，話者分離とVADの準備状態に絞り，音声合成・分離やspeech.cppの追加モデルの検査を省く．マイク権限は確認しない．
+
 ## ASR ワーカー
 
 ```sh
-jimaku worker --language ja    # jimaku-asr-worker --language ja also works
-jimaku worker --language ja --draft-model base
+jimaku dev worker --language ja    # jimaku-asr-worker --language ja also works
+jimaku dev worker --language ja --draft-model base
 ```
 
-`jimaku worker` と `jimaku-asr-worker` は whisper.cpp ワーカーを起動する．`OPAS`／`OPAT`／`OPAL` バイナリ入力（16 kHz Float32 PCM＋ジョブ単位の語彙プロンプト）と JSONL 出力（`ready`／`segment`／`chunk_done`）に対応し，`ja`・`en`・`auto` をサポートする．アプリの Cohere ワーカーは同じ `OPAL` 形式を使い，語彙プロンプトのペイロードを読み飛ばす．
+`jimaku dev worker` と `jimaku-asr-worker` は whisper.cpp ワーカーを起動する．`OPAS`／`OPAT`／`OPAL` バイナリ入力（16 kHz Float32 PCM＋ジョブ単位の語彙プロンプト）と JSONL 出力（`ready`／`segment`／`chunk_done`）に対応し，`ja`・`en`・`auto` をサポートする．アプリの Cohere ワーカーは同じ `OPAL` 形式を使い，語彙プロンプトのペイロードを読み飛ばす．
 
 ## 開発
 
@@ -575,7 +610,7 @@ uv run --no-project python benchmarks/asr.py "$scratch/clips/clips.json" --mode 
 ```
 
 - `--clips ja en` などで対象を絞り，`--repeat 3` で試行を増やせる．`--target auto` で翻訳完了まで計測する．録音は1ファイル1発話を想定し，入力SHA-256，言語，正解文，発話開始・終了秒をマニフェストに持つ．同じ音声を使って比較する．
-- `./jimaku --file sample.wav --benchmark realtime --from ja --to off` は実時間で再生し，モデル準備後のファイル開始を基準にした時刻 `at` と `caption` をJSONLで返す．最後の行が集計値になる．音声の再生出力は行わない．`offline` は確定認識だけを待ち時間なしで実行する．
+- `./jimaku live --file sample.wav --benchmark realtime --from ja --to off` は実時間で再生し，モデル準備後のファイル開始を基準にした時刻 `at` と `caption` をJSONLで返す．最後の行が集計値になる．音声の再生出力は行わない．`offline` は確定認識だけを待ち時間なしで実行する．
 - 計測スクリプトの標準出力は音声ごとの数値と集計．本文を含むイベントの保存は `--trace-dir 新規ディレクトリ` を指定したときだけ行う．各ファイルで起動し直す．`wallSeconds` は準備と終了を含み，`seconds` は入力開始から処理完了まで，`rtf` は後者を入力秒数で割った値．
 - `firstMs` と `stableMs` は発話開始から初表示と最初の確定部分まで，`finalMs` と `translationMs` は発話終了から最後の原文確定と全ブロックの訳完了まで．実時間のみ集計し，検出できた件数と最近順位法の中央値・95パーセンタイルを返す．`rewrittenChars` は同一ブロックの更新で共通接頭辞以降から消えた文字数の合計．
 - 日本語CERと英語WERはNFKC，大小文字・句読点の正規化後の総編集距離を総正解長で割る．表記の違いも誤りになる．無音での誤認識，発話の全脱落，入力の明示的な未処理は別々に集計する．合成音声の結果は実会議での精度を示さない．
@@ -588,7 +623,7 @@ uv run --no-project python benchmarks/asr.py "$scratch/clips/clips.json" --mode 
 ```sh
 scratch=$(mktemp -d)
 uv run --no-project python benchmarks/fixtures.py "$scratch/clips"
-./jimaku setup-speech cohere-transcribe-2.0-nano
+./jimaku setup speech cohere-transcribe-2.0-nano
 uv run --no-project python benchmarks/duplex.py "$scratch/clips" --conditions mild strong
 uv run --no-project python benchmarks/duplex.py "$scratch/clips" --suppress-bleed
 ```
@@ -602,8 +637,8 @@ uv run --no-project python benchmarks/duplex.py "$scratch/clips" --suppress-blee
 ```sh
 scratch=$(mktemp -d)
 uv run --no-project python benchmarks/fixtures.py --dialogue "$scratch/dialogue"
-./jimaku turns "$scratch/dialogue/a.wav" "$scratch/dialogue/b.wav"
-./jimaku setup-speech haas-ja-v1.5
+./jimaku audio turns "$scratch/dialogue/a.wav" "$scratch/dialogue/b.wav"
+./jimaku setup speech haas-ja-v1.5
 uv run --no-project python benchmarks/focus.py "$scratch/dialogue"
 uv run --no-project python benchmarks/focus.py "$scratch/dialogue" --right-context-ms 320
 ```
@@ -617,7 +652,7 @@ macOSのKyokoとReedの日本語音声を使い，参照用の別文，単独音
 ```sh
 scratch=$(mktemp -d)
 uv run --no-project python benchmarks/fixtures.py --bilingual "$scratch/pair"
-./jimaku setup-separation
+./jimaku setup separation
 state="${JIMAKU_STATE:-$HOME/Library/Application Support/jimaku}"
 python="$state/voice-python/bin/python"
 [ -x "$python" ] || python="$state/python/bin/python"
@@ -631,7 +666,7 @@ uv run --no-project --python "$python" python benchmarks/isolation.py "$scratch/
 `--stream --intruders` の各試行には字幕と同じ `isolationChecks` を含める．空配列なら再判定なし，区間の `local` と `peer` がともにゼロなら音の有無について全判定が一致した．認識文への影響は `--check-asr` で確認する．
 
 ```sh
-./jimaku setup-speech cohere-transcribe-2.0-nano haas-ja-v1.5
+./jimaku setup speech cohere-transcribe-2.0-nano haas-ja-v1.5
 for kind in short varied replies; do
     uv run --no-project --python "$python" python benchmarks/isolation.py "$scratch/pair" \
         --stream --intruders "$kind" --check-asr
@@ -640,7 +675,7 @@ done
 
 `short` と `varied` は最初の日英各1文，`replies` は2文目に別の相づちを重ねる．各条件の話者側の音声を一括でNanoに渡し，日本語はHaasでも認識する．`asr` は正規化した原文に対する編集距離と脱落・挿入数，集計は不一致，挿入あり，脱落あり，空文字の件数を返す．ASRそのものによる誤りも含むため，挿入だけで他者の語が混入したとは断定できない．字幕の区切りや訳の評価は含まない．
 
-上の `--stream` に `--speaker-context --paired` を追加すると，参照を使った再確認の直前と直後を同じ分離結果で比較できる．各試行と末尾の集計に補正前の `withoutContext` が付く．`setup-speakers` を実行してから使う．
+上の `--stream` に `--speaker-context --paired` を追加すると，参照を使った再確認の直前と直後を同じ分離結果で比較できる．各試行と末尾の集計に補正前の `withoutContext` が付く．`setup speakers` を実行してから使う．
 
 重複区間では，登録者側の出力を混合前の2本の波形で最小二乗近似し，登録者と未登録者の係数を `overlap.primaryGain` と `overlap.otherGain` に示す．重複が20ミリ秒未満，片方のRMSが0.002以下，または2本を独立に測れない場合は `overlap` を `null` にする．係数は音声の聞き取りやすさを示さない．
 
@@ -654,7 +689,7 @@ uv run --no-project --python "$python" python benchmarks/isolation.py "$scratch/
 短い返事の保持も調べるには，同じ言葉を登録者と未登録者が発音する条件を比べる．
 
 ```sh
-./jimaku setup-speakers
+./jimaku setup speakers
 uv run --no-project --python "$python" python benchmarks/replies.py --check-asr
 uv run --no-project --python "$python" python benchmarks/replies.py --check-asr --speaker-context
 uv run --no-project --python "$python" python benchmarks/replies.py --check-asr --speaker-context --paired
@@ -714,12 +749,12 @@ uv run --no-project --python "$python" python benchmarks/reply_captions.py lobby
 日本語の返事の聞き取りだけを比べるには，保存したZIPから日本語の返事を1つずつ取り出し，言語を日本語に固定して `speech.cpp` の各モデルに同じ区間を渡す．下の例では `lobby.zip` だけを使う．複数のセットは `lobby studio` のように並べて指定する．
 
 ```sh
-./jimaku setup-speech cohere-transcribe-2.0-nano kanaria-v1.0
+./jimaku setup speech cohere-transcribe-2.0-nano kanaria-v1.0
 uv run --no-project --python "$python" python benchmarks/reply_recognition.py "$scratch" lobby \
     --compare kanaria-v1.0
 ```
 
-`--compare` を省略すると通常版のCohere，Haas，KanariaをNanoと比較する．比較するモデルは事前に `setup-speech` で準備する．`matched` は正規化後に原文と一致した件数，`gained` と `lost` はそれぞれNanoでは一致せず比較先で一致した件数と，その逆の件数．`audioSHA256` は切り出した音声と区切りが全モデルで一致するか確認するための値．話者の判定，重なった声の分離，字幕の採否は評価に含まない．
+`--compare` を省略すると通常版のCohere，Haas，KanariaをNanoと比較する．比較するモデルは事前に `setup speech` で準備する．`matched` は正規化後に原文と一致した件数，`gained` と `lost` はそれぞれNanoでは一致せず比較先で一致した件数と，その逆の件数．`audioSHA256` は切り出した音声と区切りが全モデルで一致するか確認するための値．話者の判定，重なった声の分離，字幕の採否は評価に含まない．
 
 `replies.py` は通常，言語ごとに未登録者4人の単独発声を調べ，うち1人を全タイミングで先行文に重ねる．`--all-offsets` を付けると4人とも全タイミングで評価する（各組の未登録者160件）．`--quiet-replies` を付けると登録者，未登録者とも返事の振幅だけを半分にする．単独音声による認識と係数の計算にも同じ振幅を使う．
 
@@ -733,10 +768,10 @@ uv run --no-project --python "$python" python benchmarks/reply_recognition.py "$
 
 ### ビルドとテスト
 
-ソースディレクトリ内で使う場合は `./jimaku setup` でモデルを取得してビルドし，`./jimaku` で起動する．準備済みの依存を使う再ビルドは `./jimaku build` で行う．
+ソースディレクトリ内で使う場合は `./jimaku setup` でモデルを取得してビルドし，`./jimaku` で起動する．準備済みの依存を使う再ビルドは `./jimaku dev build` で行う．
 
 ```sh
-./jimaku check
+./jimaku dev check
 ```
 
 ## ライセンス

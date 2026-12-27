@@ -37,61 +37,168 @@ LICENSE/ja'
 usage() {
     cat <<'USAGE'
 Live captions and two-way English–Japanese translation for macOS
+使い方  jimaku <コマンド> [オプション]
 
-jimaku [--mic] [--from auto|en|ja] [--to auto|en|ja|off] [--no-vad]
-       [--engine whispercpp|cohere|speechcpp] [--draft-model MODEL] [--file PATH]
-       [--speech-model MODEL] [--speech-device auto|cpu|gpu]
-       [--speech-stream|--no-speech-stream] [--speech-keywords FILE]
-       [--cohere-transcript-mode verbatim|clean]
-       [--headless] [--drafts] [--no-drafts] [--low-power]
-       [--json] [--timing] [--check-audio] [--translate-final-only]
-       [--benchmark realtime|offline]
-       [--speak [--speech-output UID | --speech-wav NEW_DIRECTORY] [--speech-interrupt]]
-       [--tts-profile | --voice-reference WAV --voice-transcript TEXT_FILE]
-       [--machine-readable] [--save [DIRECTORY] [--record] [--speakers]]
+字幕・録音・通訳
+  jimaku live [--mic]           ライブ字幕と日英翻訳．引数なしの jimaku と同じ
+  jimaku record [DIR] [--mic]   音声と字幕を保存し，停止後に自動で再文字起こし
+  jimaku duplex                 2人の音声を分けて双方向に通訳
 
-       [--auto-reprocess [--no-profile]]
-jimaku record [DIRECTORY] [--mic | --file AUDIO] [--from auto|en|ja] [--to auto|en|ja|off]
-       Save system audio by default and reprocess once after stopping. Translation defaults to off.
-jimaku open     Open the default session directory in Finder
-jimaku --list-output-devices   List local audio outputs and stable UIDs
-jimaku --list-input-devices    List audio inputs, channel counts and stable UIDs
-jimaku duplex --help           Synchronize two inputs on one 16 kHz timeline
-jimaku watch DIRECTORY [--cursor BYTES] [--wait SECONDS] [--limit COUNT]
-jimaku export DIRECTORY [--format text|srt|vtt] [--content both|source|translation] [--output NEW_FILE]
-jimaku recover DIRECTORY [--copy-to NEW_DIRECTORY] [--json | --machine-readable]
-jimaku reprocess DIRECTORY [--engine whispercpp|cohere|speechcpp] [--from auto|en|ja]
-       [--to auto|en|ja|off] [--speakers|--no-speakers] [--no-profile] [--json] [--timing]
-       [--machine-readable] [--whole-file] [--cohere-transcript-mode verbatim|clean]
-       [--segmentation live|fixed|long-form] [--window SECONDS] [--context SECONDS]
-jimaku setup-speakers  Prepare optional local speaker diarization
-jimaku setup-speech MODEL...  Prepare the optional speech.cpp runtime and selected models
-jimaku voice tts register --file WAV --transcript TEXT_FILE | status | forget
-jimaku voice register [--file AUDIO] | status | forget    Manage a private speaker profile
-jimaku setup-profile          Prepare speaker matching and anonymous diarization
-jimaku setup-voice            Prepare Qwen3-TTS Base for Japanese reference audio
-jimaku setup-separation       Prepare offline two-speaker isolation and matching
-jimaku separate --help        Estimate two tracks from a mono WAV and reference clips
-jimaku turns A.wav B.wav [--device auto|cpu|gpu]  Predict turns on synchronized tracks
-jimaku turns --stdin          Read 16 kHz PCM16LE stereo, A then B
+保存した会話
+  jimaku session open           保存先をFinderで開く
+  jimaku session watch DIR      発話と終了状態をJSONで読む
+  jimaku session export DIR     テキスト・SRT・WebVTTに書き出す
+  jimaku session reprocess DIR  保存した音声をもう一度文字起こし
+  jimaku session recover DIR    中断した記録を復旧
 
-jimaku setup [--with-cohere] [--with-speakers]
-       Download models and build jimaku.app on this Mac
-jimaku install [--with-cohere] [--with-speakers]
-       Build and install the commands into ~/.local/bin
-jimaku build    Rebuild using the prepared dependencies
-jimaku worker   Run the ASR worker (binary input, JSONL output)
-jimaku doctor   Show installation and model status as JSON
-jimaku check    Run tests without downloading models
+設定・診断
+  jimaku voice                  自分の声の登録・確認・削除
+  jimaku audio                  機器一覧，入力確認，音声処理
+  jimaku doctor [--meeting]     準備状態をJSONで確認
+  ./jimaku setup | install      ソースからモデルを準備・コマンドを導入
+  jimaku dev                    開発・連携用の操作
 
-jimaku worker [--language ja|en|auto] [--model GGML_MODEL] [--draft-model MODEL]
-Whisper.cpp is the default ASR engine. Use --engine cohere --draft-model nano for Nano drafts.
-Cohere transcript mode defaults to verbatim.
-Drafts are enabled in the overlay and require --drafts with --headless.
-Reprocess selects a local method automatically. Use --segmentation live for the original pipeline.
-Whole-file reprocessing requires Cohere with translation and drafts disabled.
-Stop with Ctrl+C or the menu bar's Quit (終了) action.
+入力は既定でPCの再生音声．マイクは --mic．停止は Ctrl+C．
+詳細  jimaku help record ／ jimaku session export --help
+連携  jimaku live --help で --machine-readable の使い方を確認
 USAGE
+}
+
+capture_help() {
+    cat <<'USAGE'
+
+入力と表示
+  [--mic | --file AUDIO] [--from auto|en|ja] [--to auto|en|ja|off]
+  [--headless] [--drafts | --no-drafts] [--json] [--timing] [--low-power]
+  既定はPCの再生音声．字幕ウィンドウを出さない場合は --headless．
+  暫定字幕はウィンドウで有効．--headless では --drafts で有効になる．
+
+認識と読み上げ
+  [--engine whispercpp|cohere|speechcpp] [--draft-model MODEL]
+  [--cohere-transcript-mode verbatim|clean] [--no-vad]
+  [--speech-model MODEL] [--speech-device auto|cpu|gpu]
+  [--speech-stream | --no-speech-stream] [--speech-keywords FILE]
+  [--translate-final-only] [--speak [--speech-output UID | --speech-wav NEW_DIRECTORY]
+  [--speech-interrupt] [--tts-profile | --voice-reference WAV --voice-transcript TEXT_FILE]]
+  既定はWhisper．Cohereの暫定字幕には --engine cohere --draft-model nano を使う．
+USAGE
+}
+
+# Handle help before setup, capture, recovery, or any profile changes.
+command_help() {
+    case "$1" in
+        live)
+            cat <<'USAGE'
+jimaku live [--mic | --file AUDIO] [--save [DIRECTORY] [--speakers]]
+  ライブ字幕と翻訳．既定では保存しない．--save は字幕を保存する．
+  音声も残すには jimaku record，翻訳を止めるには --to off を使う．
+  例  jimaku live --mic --from ja --to en
+  ファイルでの速度計測  --file AUDIO --benchmark realtime|offline
+  連携用  [--machine-readable] は --save が必要．標準出力は状態通知だけになる．
+USAGE
+            capture_help ;;
+        record)
+            cat <<'USAGE'
+jimaku record [DIRECTORY] [--mic | --file AUDIO] [--speakers | --no-speakers]
+              [--no-reprocess | --no-profile]
+  例  jimaku record --mic
+      jimaku record ./meeting --mic --speakers
+      jimaku record ./lecture --no-reprocess
+  翻訳は既定でオフ．保存先を省略すると ~/Jimaku/sessions/ 配下の日時名を使う．
+  Ctrl+C で録音を閉じ，元の記録を残して1回だけ再処理する．もう一度押すと再処理を中止．
+  --no-reprocess  録音とライブ字幕だけを保存
+  --no-profile    再処理時に登録した声と照合しない
+  --speakers      録音中から匿名話者を推定．--no-speakers で話者推定と照合を無効化
+  再処理結果は2番目の Session: に表示した reprocessed/<id>/ に保存する．
+  読み出し例  jimaku session export ./meeting --reprocessed --output meeting.txt
+USAGE
+            capture_help ;;
+        session)
+            cat <<'USAGE'
+jimaku session open
+jimaku session watch DIRECTORY [--reprocessed] [--cursor BYTES] [--wait SECONDS] [--limit COUNT]
+jimaku session export DIRECTORY [--reprocessed] [--format text|srt|vtt] [--output NEW_FILE]
+jimaku session reprocess DIRECTORY [--to off] [--no-profile]
+jimaku session recover DIRECTORY [--copy-to NEW_DIRECTORY]
+  watch と export は元の字幕を読む．再処理が1件なら --reprocessed，複数なら reprocessed/<id>/ を指定．
+  例  jimaku session export ./meeting --reprocessed --format srt --output meeting.srt
+USAGE
+            ;;
+        'session open') echo 'jimaku session open    JIMAKU_SESSIONS_DIR または ~/Jimaku/sessions/ をFinderで開く．' ;;
+        'session watch') exec python3 -B "$runtime_dir/session_watch.py" --help ;;
+        'session export') exec python3 -B "$runtime_dir/session_export.py" --help ;;
+        'session recover')
+            cat <<'USAGE'
+jimaku session recover DIRECTORY [--copy-to NEW_DIRECTORY] [--json | --machine-readable]
+  録音が止まったことを確認してから実行する．--copy-to は元の記録を変更しない．
+USAGE
+            ;;
+        'session reprocess')
+            cat <<'USAGE'
+jimaku session reprocess DIRECTORY [--from auto|en|ja] [--to auto|en|ja|off]
+       [--speakers | --no-speakers] [--no-profile] [--json | --machine-readable] [--timing]
+       [--engine whispercpp|cohere|speechcpp] [--speech-model MODEL] [--speech-device auto|cpu|gpu]
+       [--whole-file] [--cohere-transcript-mode verbatim|clean]
+       [--segmentation live|fixed|long-form] [--window SECONDS] [--context SECONDS]
+  元の録音を残し，方式を自動選択する．翻訳を省くには --to off．
+  --segmentation live は録音時の区切り方．fixed は発話区間検出なしのCohere Full．
+  --whole-file は発話区間検出ありのCohere用．翻訳と暫定字幕は無効にする．
+USAGE
+            ;;
+        audio|'audio inputs'|'audio outputs'|'audio check')
+            cat <<'USAGE'
+jimaku audio inputs                 マイクなどの入力機器を一覧表示
+jimaku audio outputs                読み上げ先の機器を一覧表示
+jimaku audio check [--mic]          PCの再生音声またはマイクの入力を短く確認．保存しない
+jimaku audio separate --help        1本のWAVを話者別に分離
+jimaku audio turns --help           同期した2本の音声から発話交替を予測
+USAGE
+            ;;
+        'audio separate') exec python3 -B "$runtime_dir/separate.py" --help ;;
+        'audio turns') exec python3 -B "$runtime_dir/turn_taking.py" --help ;;
+        voice)
+            cat <<'USAGE'
+jimaku voice register [--file AUDIO]   話者照合用に自分の声を登録
+jimaku voice status | forget           登録状態を確認・削除
+jimaku voice tts register --file WAV --transcript TEXT_FILE
+jimaku voice tts status | forget       英語読み上げ用の参照先を確認・削除
+  register はファイルを省くとマイクを30秒間使用する．照合用の登録と読み上げ用の登録は別．
+USAGE
+            ;;
+        duplex)
+            if [ -x "$app_bin" ]; then launch duplex --help; fi
+            echo 'jimaku duplex --mic --system --json    詳細を見るには ./jimaku setup でアプリを準備する．' ;;
+        doctor)
+            cat <<'USAGE'
+jimaku doctor [--meeting] [--json]
+  準備状態をJSONで表示．--meeting は会議用のWhisper，Cohere，話者分離に検査を絞る．
+  マイクや画面の取得は行わない．
+USAGE
+            ;;
+        setup|'setup speakers'|'setup speech'|'setup profile'|'setup voice'|'setup separation'|install)
+            cat <<'USAGE'
+ソースディレクトリで実行する．
+./jimaku install [--with-cohere] [--with-speakers]   準備とコマンドの導入
+./jimaku setup [--with-cohere] [--with-speakers]     実行環境の準備とビルド
+./jimaku setup speech MODEL...                       speech.cpp と指定モデル
+./jimaku setup speakers                              匿名の話者分離
+./jimaku setup profile                               自分の声の照合と話者分離
+./jimaku setup voice                                 英語読み上げ用の参照音声モデル
+./jimaku setup separation                            2人の混合音声の分離
+  例  ./jimaku setup speech cohere-transcribe-2.0 cohere-transcribe-2.0-nano
+USAGE
+            ;;
+        dev|'dev worker'|'dev check'|'dev build')
+            cat <<'USAGE'
+./jimaku dev build                  準備済みの依存関係でアプリをビルド
+./jimaku dev check                  モデルを取得せずテストを実行
+jimaku dev worker [--language ja|en|auto] [--model GGML_MODEL] [--draft-model MODEL]
+  バイナリ入力のWhisperワーカーを起動する．
+jimaku live --file AUDIO --benchmark realtime|offline
+USAGE
+            ;;
+        *) usage >&2; return 2 ;;
+    esac
 }
 
 require_source_repo() {
@@ -401,12 +508,56 @@ launch() {
     exec "$app_bin" "$@"
 }
 
+usage_error() {
+    printf 'jimaku: 引数を確認してください．jimaku help %s\n' "$1" >&2
+    exit 2
+}
+
+# Resolve a public command or a legacy spelling once. Never reparse user arguments as shell code.
+help_requested=0
+if [ "${1:-}" = help ]; then
+    shift
+    help_requested=1
+fi
+for argument do
+    case "$argument" in --help|-h) help_requested=1 ;; esac
+done
 case "${1:-}" in
-    --help|-h)
-        usage
-        ;;
-    check)
-        require_source_repo check
+    ""|--help|-h)
+        if [ "$help_requested" = 1 ]; then usage; exit 0; fi
+        action=live ;;
+    -*) action=live ;;
+    session|audio|dev)
+        group=$1
+        shift
+        case "${1:-}" in
+            ""|--help|-h) command_help "$group"; exit 0 ;;
+            *) action="$group $1"; shift ;;
+        esac ;;
+    setup)
+        shift
+        case "${1:-}" in
+            ""|-*) action=setup ;;
+            speakers|speech|profile|voice|separation) action="setup $1"; shift ;;
+            *) usage_error setup ;;
+        esac ;;
+    setup-speakers|setup-speech|setup-profile|setup-voice|setup-separation)
+        action="setup ${1#setup-}"; shift ;;
+    open|watch|export|recover|reprocess) action="session $1"; shift ;;
+    turns|separate) action="audio $1"; shift ;;
+    build|check|worker) action="dev $1"; shift ;;
+    live|record|duplex|voice|doctor|install) action=$1; shift ;;
+    *) usage_error "" ;;
+esac
+if [ "$help_requested" = 1 ]; then
+    command_help "$action"
+    exit 0
+fi
+
+case "$action" in
+    'dev check')
+        [ "$#" -eq 0 ] || usage_error dev
+        require_source_repo "$action"
         require_command cmake
         sh "$script_dir/Tests/cli.sh"
         python3 -m py_compile "$script_dir/runtime/translate.py" "$script_dir/Tests/test_translate.py"
@@ -422,14 +573,13 @@ case "${1:-}" in
         cmake --build "$check_cache/protocol" --parallel 4
         ctest --test-dir "$check_cache/protocol" --output-on-failure
         ;;
-    build)
-        require_source_repo build
+    'dev build')
+        [ "$#" -eq 0 ] || usage_error dev
+        require_source_repo "$action"
         build_app "$JIMAKU_STATE" "$cache_dir"
         printf 'Built %s\n' "$app"
         ;;
     setup|install)
-        action=$1
-        shift
         require_source_repo "$action"
         with_cohere=0
         with_speakers=0
@@ -471,87 +621,100 @@ case "${1:-}" in
             printf 'Ready. Run ./jimaku to start captions.\n'
         fi
         ;;
-    setup-speech)
-        require_source_repo setup-speech
-        shift
+    'setup speech')
+        [ "$#" -gt 0 ] || usage_error setup
+        require_source_repo "$action"
         exec python3 -B "$speech_runtime" --cache "$cache_dir/speech" setup "$JIMAKU_STATE" "$@"
         ;;
-    setup-voice|setup-separation|setup-profile)
-        require_source_repo "$1"
-        if [ "$#" -ne 1 ]; then
-            printf 'Usage: ./jimaku %s\n' "$1" >&2
-            exit 2
-        fi
-        case "$1" in
-            setup-voice) prepare_audio_model voice_model.py ;;
-            setup-profile)
+    'setup voice'|'setup separation'|'setup profile'|'setup speakers')
+        [ "$#" -eq 0 ] || usage_error setup
+        require_source_repo "$action"
+        case "$action" in
+            'setup voice') prepare_audio_model voice_model.py ;;
+            'setup profile')
                 prepare_audio_model separation_model.py setup-profile
                 prepare_speakers "$JIMAKU_STATE" "$cache_dir"
                 ;;
-            setup-separation) prepare_audio_model separation_model.py ;;
+            'setup separation') prepare_audio_model separation_model.py ;;
+            'setup speakers') prepare_speakers "$JIMAKU_STATE" "$cache_dir" ;;
         esac
         ;;
-    setup-speakers)
-        require_source_repo setup-speakers
-        prepare_speakers "$JIMAKU_STATE" "$cache_dir"
-        ;;
-    open)
-        if [ "$#" -ne 1 ]; then
-            printf '%s\n' 'Usage: jimaku open' >&2
-            exit 2
-        fi
+    'session open')
+        [ "$#" -eq 0 ] || usage_error session
         sessions="${JIMAKU_SESSIONS_DIR:-$HOME/Jimaku/sessions}"
         (umask 077; mkdir -p -- "$sessions")
         exec open -- "$sessions"
         ;;
-    turns)
-        shift
+    'audio inputs'|'audio outputs')
+        [ "$#" -eq 0 ] || usage_error audio
+        case "$action" in
+            'audio inputs') launch --list-input-devices ;;
+            'audio outputs') launch --list-output-devices ;;
+        esac
+        ;;
+    'audio check')
+        if [ "$#" -gt 0 ] && { [ "$#" -ne 1 ] || [ "$1" != --mic ]; }; then
+            usage_error audio
+        fi
+        launch --check-audio --headless "$@"
+        ;;
+    'audio turns')
         exec python3 -B "$runtime_dir/turn_taking.py" "$@"
         ;;
-    separate)
-        shift
+    'audio separate')
         python="$JIMAKU_STATE/voice-python/bin/python"
         if [ ! -x "$python" ]; then python="$JIMAKU_STATE/python/bin/python"; fi
         if [ ! -x "$python" ]; then python=python3; fi
         export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
         exec "$python" -B "$runtime_dir/separate.py" "$@"
         ;;
-    watch)
-        shift
-        if [ ! -r "$runtime_dir/session_watch.py" ]; then
+    'session watch'|'session export')
+        script="$runtime_dir/session_${action#session }.py"
+        if [ ! -r "$script" ]; then
             printf '%s\n' 'jimaku: Run ./jimaku setup from the source directory first.' >&2
             exit 1
         fi
-        exec python3 -B "$runtime_dir/session_watch.py" "$@"
+        exec python3 -B "$script" "$@"
         ;;
-    export)
-        shift
-        if [ ! -r "$runtime_dir/session_export.py" ]; then
-            printf '%s\n' 'jimaku: Run ./jimaku setup from the source directory first.' >&2
-            exit 1
+    'session recover'|'session reprocess')
+        launch "${action#session }" "$@"
+        ;;
+    record|duplex|voice)
+        if [ "$action" = voice ] && { [ "$#" -eq 0 ] || { [ "$#" -eq 1 ] && [ "$1" = tts ]; }; }; then
+            command_help voice
+            exit 0
         fi
-        exec python3 -B "$runtime_dir/session_export.py" "$@"
+        launch "$action" "$@"
         ;;
-    record|voice|recover|reprocess)
+    live)
+        case "${1:-}" in ""|-*) ;; *) usage_error live ;; esac
         launch "$@"
         ;;
     doctor)
+        scope=all
+        for argument do
+            case "$argument" in
+                --meeting) scope=meeting ;;
+                --json) ;;  # JSON is also the default for existing clients.
+                *) usage_error doctor ;;
+            esac
+        done
         speech_status='{}'
-        if [ -r "$speech_runtime" ]; then
+        if [ "$scope" = all ] && [ -r "$speech_runtime" ]; then
             speech_status=$(python3 -B "$speech_runtime" status "$JIMAKU_STATE")
         fi
         voice_status='{}'
         voice_model="$runtime_dir/voice_model.py"
-        if [ -r "$voice_model" ]; then
+        if [ "$scope" = all ] && [ -r "$voice_model" ]; then
             voice_status=$(python3 -B "$voice_model" "$JIMAKU_STATE" status)
         fi
         separation_status='{}'
         separation_model="$runtime_dir/separation_model.py"
-        if [ -r "$separation_model" ]; then
+        if [ "$scope" = all ] && [ -r "$separation_model" ]; then
             separation_status=$(python3 -B "$separation_model" "$JIMAKU_STATE" status)
         fi
         python3 -B - "$JIMAKU_STATE" "$app_bin" "$(missing_plamo_files "$JIMAKU_STATE")" \
-            "$(cohere_status "$JIMAKU_STATE")" "$cohere_worker" "$speech_status" "$voice_status" "$separation_status" <<'PY'
+            "$(cohere_status "$JIMAKU_STATE")" "$cohere_worker" "$speech_status" "$voice_status" "$separation_status" "$scope" <<'PY'
 import json
 import os
 import sys
@@ -634,32 +797,23 @@ report["speaker_context_ready"] = speaker_context_ready()
 ecapa = separation.get("ecapa-voxceleb", {})
 report["voice_profile_ready"] = bool(ecapa.get("runtime_ready") and ecapa.get("model_error") is None
     and (app_bin.parent.parent / "Resources" / "voice_profile.py").is_file())
+if sys.argv[9] == "meeting":
+    # Never report a model as missing merely because verification was skipped.
+    report = {key: report[key] for key in (
+        "whispercpp_ready", "cohere_ready", "cohere_nano_ready", "speakers_ready", "silero_vad_ready",
+    )}
+    report["scope"] = "meeting"
+    report["ready"] = app_bin.is_file() and os.access(app_bin, os.X_OK) and (cohere_ready or whispercpp_ready)
 print(json.dumps(report, ensure_ascii=False, indent=2))
 sys.exit(0 if report["ready"] else 1)
 PY
         ;;
-    duplex)
-        launch "$@"
-        ;;
-    live)
-        shift
-        case "${1:-}" in --help|-h) usage; exit 0 ;; esac
-        launch "$@"
-        ;;
-    worker)
-        if [ "${2:-}" = --help ]; then usage; exit 0; fi
+    'dev worker')
         if [ ! -x "$JIMAKU_STATE/jimaku-asr-worker" ]; then
             printf '%s\n' 'jimaku: Run ./jimaku setup from the source directory first.' >&2
             exit 1
         fi
-        shift
         exec "$JIMAKU_STATE/jimaku-asr-worker" "$@"
         ;;
-    ""|-*)
-        launch "$@"
-        ;;
-    *)
-        usage >&2
-        exit 2
-        ;;
+    *) usage_error "${action%% *}" ;;
 esac

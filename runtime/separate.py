@@ -328,7 +328,7 @@ def save(directory: Path, audio) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        prog="jimaku separate", description=__doc__, allow_abbrev=False
+        prog="jimaku audio separate", description=__doc__, allow_abbrev=False
     )
     parser.add_argument("mixture", type=Path, help="mono PCM16 16 kHz WAV, up to 60 s")
     parser.add_argument(
@@ -375,14 +375,14 @@ def main() -> None:
         print(json.dumps(dict(samples=len(data) // 2, regions=events)), file=sys.stderr)
     except (ImportError, RuntimeError) as exc:
         raise SystemExit(
-            f"jimaku separate: {exc}. Run ./jimaku setup-separation"
+            f"jimaku audio separate: {exc}. Run ./jimaku setup separation"
         ) from None
     except (OSError, EOFError, wave.Error):
         raise SystemExit(
-            "jimaku separate: Check the input WAVs and output directory"
+            "jimaku audio separate: Check the input WAVs and output directory"
         ) from None
     except ValueError as exc:
-        raise SystemExit(f"jimaku separate: {exc}") from None
+        raise SystemExit(f"jimaku audio separate: {exc}") from None
 
 
 if __name__ == "__main__":

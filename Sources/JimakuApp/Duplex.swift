@@ -17,7 +17,7 @@ struct DuplexOptions {
     on stderr. Shared input does not support drafts, synthesis or bleed suppression.
     --local-profile uses your registered embedding instead of a local WAV (no --speaker-context).
     --speaker-context cross-checks brief replies and disputed speech with the
-    optional diarization model (setup-speakers). Shared input only.
+    optional diarization model (setup speakers). Shared input only.
     --unattributed-replies auto|ja|en keeps brief replies as source-only captions
     with side "unknown", including brief unassigned voices. Shared --json only.
     --resolve-replies can label an isolated reply using the preceding or next
@@ -203,7 +203,7 @@ struct DuplexOptions {
             guard case let .device(uid, channel) = source else { return nil }
             guard let device = inputs.first(where: { item in uid.map { $0 == item.uid } ?? item.isDefault }),
                   let count = device.channels, channel <= count else {
-                throw JimakuError("入力デバイスまたはチャンネルが見つからない．--list-input-devices で確認する．")
+                throw JimakuError("入力デバイスまたはチャンネルが見つからない．jimaku audio inputs で確認する．")
             }
             return device
         }

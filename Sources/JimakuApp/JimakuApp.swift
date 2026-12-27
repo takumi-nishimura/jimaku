@@ -514,7 +514,7 @@ struct Jimaku {
             print("""
             Live captions and two-way English–Japanese translation for macOS
 
-            jimaku [--mic] [--from auto|en|ja] [--to auto|en|ja|off] [--no-vad]
+            jimaku live [--mic] [--from auto|en|ja] [--to auto|en|ja|off] [--no-vad]
                    [--engine whispercpp|cohere|speechcpp] [--draft-model MODEL] [--file PATH]
                    [--speech-model MODEL] [--speech-device auto|cpu|gpu]
                    [--speech-stream|--no-speech-stream] [--speech-keywords FILE]
@@ -526,13 +526,13 @@ struct Jimaku {
                    [--tts-profile | --voice-reference WAV --voice-transcript TEXT_FILE]
                    [--machine-readable] [--save [DIRECTORY] [--record] [--speakers]]
                    [--auto-reprocess [--no-profile]]
-            jimaku record [DIRECTORY] [--mic | --file AUDIO] [--from auto|en|ja] [--to auto|en|ja|off]
-            jimaku --list-input-devices | --list-output-devices
+            jimaku record [DIRECTORY] [--mic | --file AUDIO] [--no-reprocess | --no-profile]
+            jimaku audio inputs | outputs | check [--mic]
             jimaku voice tts register --file WAV --transcript TEXT_FILE | status | forget
             jimaku voice register [--file AUDIO] | status | forget
             jimaku duplex --help
-            jimaku recover DIRECTORY [--copy-to NEW_DIRECTORY] [--json | --machine-readable]
-            jimaku reprocess DIRECTORY [--engine whispercpp|cohere|speechcpp] [--from auto|en|ja]
+            jimaku session recover DIRECTORY [--copy-to NEW_DIRECTORY] [--json | --machine-readable]
+            jimaku session reprocess DIRECTORY [--engine whispercpp|cohere|speechcpp] [--from auto|en|ja]
                    [--to auto|en|ja|off] [--speakers|--no-speakers] [--no-profile] [--json] [--timing]
                    [--machine-readable] [--whole-file] [--cohere-transcript-mode verbatim|clean]
                    [--segmentation live|fixed|long-form] [--window SECONDS] [--context SECONDS]
@@ -587,7 +587,7 @@ struct Jimaku {
             if arguments.first == "recover" {
                 if arguments == ["recover", "--help"] || arguments == ["recover", "-h"] {
                     print("""
-                    Usage: jimaku recover DIRECTORY [--copy-to NEW_DIRECTORY] [--json | --machine-readable]
+                    Usage: jimaku session recover DIRECTORY [--copy-to NEW_DIRECTORY] [--json | --machine-readable]
                     Close an interrupted saved session. Stop recording first.
                     --copy-to keeps the original untouched and is required for older sessions.
                     Omitting it updates the interrupted session in place.
@@ -613,7 +613,7 @@ struct Jimaku {
                         machineReadable = true
                     default:
                         guard !argument.hasPrefix("-"), directoryArgument == nil else {
-                            throw JimakuError("Usage: jimaku recover DIRECTORY [--copy-to NEW_DIRECTORY] [--json | --machine-readable]")
+                            throw JimakuError("Usage: jimaku session recover DIRECTORY [--copy-to NEW_DIRECTORY] [--json | --machine-readable]")
                         }
                         directoryArgument = argument
                     }
@@ -813,7 +813,7 @@ private final class LiveSession {
     private func reprocessAfterRecording(_ directory: URL) async -> Int32 {
         let thermal = ProcessInfo.processInfo.thermalState
         guard thermal != .serious, thermal != .critical else {
-            printError("高温のため録音だけを保存しました．冷却後に jimaku reprocess で再処理できます．")
+            printError("高温のため録音だけを保存しました．冷却後に jimaku session reprocess で再処理できます．")
             return 1
         }
         do {
@@ -1221,7 +1221,7 @@ private final class LiveSession {
         var receivedAudio = false
         var receivedSignal = false
         var checkingInput = true
-        let checkAudioCmd = options.mic ? "jimaku --mic --check-audio" : "jimaku --check-audio"
+        let checkAudioCmd = options.mic ? "jimaku audio check --mic" : "jimaku audio check"
         let startupCheck = Task { @MainActor in
             try await Task.sleep(for: .seconds(5))
             checkingInput = false

@@ -1,6 +1,6 @@
 import Foundation
 
-/// Frame positions and the order of the two listeners match "jimaku turns".
+/// Frame positions and the order of the two listeners match "jimaku audio turns".
 struct TurnCursor {
     static let size = 1_280
     static let rate = AudioPair.rate

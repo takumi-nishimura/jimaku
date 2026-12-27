@@ -112,7 +112,7 @@ final class SpeechSynthesizer {
             guard language == .english, files.isExecutableFile(atPath: python.path),
                   files.isReadableFile(atPath: model.appendingPathComponent("model.safetensors").path),
                   let script = Bundle.main.url(forResource: "reference_voice", withExtension: "py") else {
-                throw JimakuError("参照音声を使うには ./jimaku setup-voice を実行する．")
+                throw JimakuError("参照音声を使うには ./jimaku setup voice を実行する．")
             }
             child.executableURL = python
             child.arguments = ["-B", script.path, model.path]
@@ -126,7 +126,7 @@ final class SpeechSynthesizer {
             let binary = root.appendingPathComponent("speech")
             let weights = root.appendingPathComponent(name + ".gguf")
             guard files.isExecutableFile(atPath: binary.path), files.isReadableFile(atPath: weights.path) else {
-                throw JimakuError("読み上げ用モデルが見つからない．./jimaku setup-speech \(name) を実行する．")
+                throw JimakuError("読み上げ用モデルが見つからない．./jimaku setup speech \(name) を実行する．")
             }
             child.executableURL = binary
             child.arguments = ["worker", weights.path, "--device", "auto"]

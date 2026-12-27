@@ -195,6 +195,10 @@ printf '%s\n' "$output" | grep -Fq 'speaker-setup'
 printf '%s\n' "$output" | grep -Fq 'speaker-smoke'
 
 reset_log
+run_cli setup speakers >/dev/null
+expect_log "$speaker_log"
+
+reset_log
 output=$(run_cli install --with-speakers)
 expect_log "$speaker_log"
 printf '%s\n' "$output" | "$JIMAKU_REAL_PYTHON3" -c '

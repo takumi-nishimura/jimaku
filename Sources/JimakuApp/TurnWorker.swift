@@ -44,7 +44,7 @@ final class TurnWorker {
         let weights = directory.appendingPathComponent("vap-medium-mc-jp-kyoto.gguf")
         guard FileManager.default.isExecutableFile(atPath: binary.path),
               FileManager.default.isReadableFile(atPath: weights.path) else {
-            throw JimakuError("発話交替の予測には ./jimaku setup-speech vap-medium-mc-jp-kyoto を実行する．")
+            throw JimakuError("発話交替の予測には ./jimaku setup speech vap-medium-mc-jp-kyoto を実行する．")
         }
         let commands = Pipe(), responses = Pipe()
         process.executableURL = binary
