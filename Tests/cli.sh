@@ -53,6 +53,7 @@ expect_usage_error() {
 }
 
 expect 'launched'
+expect "$(printf 'launched\n<record>\n<session folder>\n<--mic>')" record 'session folder' --mic
 expect "$(printf 'launched\n<voice>\n<register>\n<--file>\n<my voice.wav>')" voice register --file 'my voice.wav'
 file='sample audio.wav'
 forwarded=$(printf 'launched\n<--file>\n<%s>\n<--check-audio>' "$file")

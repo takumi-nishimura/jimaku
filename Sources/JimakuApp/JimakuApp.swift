@@ -88,6 +88,10 @@ struct LiveOptions {
     var timing = false
     var save: SessionDestination?
     var record = false
+    var autoReprocess = false
+    var saveOnly = false
+    var disableSpeakers = false
+    var lowPower = false
     var speakers = false
     var matchProfile = false
     var skipProfile = false
@@ -115,7 +119,6 @@ struct LiveOptions {
         var keywords: URL?
         var voiceAudio: URL?
         var voiceText: URL?
-        var lowPower = false
         var engineSpecified = false
         var segmentation: String?
         var window: Int?
@@ -150,15 +153,18 @@ struct LiveOptions {
             case "--speech-stream", "--no-speech-stream":
                 guard streaming == nil else { throw JimakuError("逐次認識の指定が重複している．") }
                 streaming = option == "--speech-stream"
+            case "--auto-reprocess":
+                autoReprocess = true
             case "--record":
                 record = true
             case "--speakers":
                 speakers = true
+                disableSpeakers = false
             case "--no-profile":
-                guard defaults != nil else { throw JimakuError("--no-profile は reprocess 専用です．") }
                 skipProfile = true
             case "--no-speakers":
                 speakers = false
+                disableSpeakers = true
             case "--mic":
                 mic = true
             case "--no-vad":
@@ -254,6 +260,14 @@ struct LiveOptions {
             default:
                 throw JimakuError("Unknown option \(option). See jimaku --help.")
             }
+        }
+        if autoReprocess {
+            guard defaults == nil, save != nil, record, !machineReadable, !checkAudio else {
+                throw JimakuError("--auto-reprocess は通常の --save --record 専用です．")
+            }
+        }
+        if skipProfile && defaults == nil && !autoReprocess {
+            throw JimakuError("--no-profile は再処理専用です．")
         }
         if mic && file != nil {
             throw JimakuError("--mic と --file は同時に指定できない．")
@@ -479,6 +493,8 @@ struct Jimaku {
                    [--speak [--speech-output UID | --speech-wav NEW_DIRECTORY] [--speech-interrupt]]
                    [--voice-reference WAV --voice-transcript TEXT_FILE]
                    [--machine-readable] [--save [DIRECTORY] [--record] [--speakers]]
+                   [--auto-reprocess [--no-profile]]
+            jimaku record [DIRECTORY] [--mic | --file AUDIO] [--from auto|en|ja] [--to auto|en|ja|off]
             jimaku --list-input-devices | --list-output-devices
             jimaku voice register [--file AUDIO] | status | forget
             jimaku duplex --help
@@ -503,6 +519,17 @@ struct Jimaku {
                 result.append(10)
                 try FileHandle.standardOutput.write(contentsOf: result)
                 return
+            }
+            if arguments.first == "record" {
+                if arguments == ["record", "--help"] || arguments == ["record", "-h"] {
+                    print("""
+                    jimaku record [DIRECTORY] [--mic | --file AUDIO] [--from auto|en|ja] [--to auto|en|ja|off]
+                    Save audio and captions, then reprocess once. Default input is system audio, translation off.
+                    Use Ctrl+C to finish recording. Stop again during reprocessing to cancel it.
+                    """)
+                    return
+                }
+                arguments = try LiveOptions.recordArguments(Array(arguments.dropFirst()))
             }
             if arguments.first == "voice" {
                 let args = Array(arguments.dropFirst())
@@ -615,6 +642,12 @@ struct Jimaku {
             guard !options.machineReadable || options.save != nil else {
                 throw JimakuError("--machine-readable requires --save.")
             }
+            if options.autoReprocess, let destination = options.save {
+                switch destination {
+                case .directory(let directory), .automatic(let directory):
+                    try SessionStorage.requireOrdinarySession(directory)
+                }
+            }
             let state = RuntimePaths.resolveStateDirectory()
             let application = options.headless ? nil : NSApplication.shared
             application?.setActivationPolicy(.accessory)
@@ -654,6 +687,9 @@ private final class LiveSession {
     private var input: (any AudioInput)?
     private var interrupted = false
     private var userQuit = false
+    private var shutdown = false
+    private var closedRecording: URL?
+    private var replay: LiveSession?
     private var signals: [DispatchSourceSignal] = []
     private var asrWorker: ASRWorkerRecognizer?
     private var mlx: MLXTranslator?
@@ -694,6 +730,9 @@ private final class LiveSession {
         do {
             let summary = try storage.finish(status: status, reason: reason, message: message)
             machineReporter?.end(summary)
+            if options.autoReprocess, status != "failed", summary.end > 0 {
+                closedRecording = storage.directory
+            }
         } catch {
             machineReporter?.end(status: "failed", reason: "storage_failure")
             throw error
@@ -701,6 +740,7 @@ private final class LiveSession {
     }
 
     func requestStop() {
+        if let replay { replay.requestStop(); return }
         if interrupted { exit(0) }
         userQuit = true
         interrupted = true
@@ -732,10 +772,44 @@ private final class LiveSession {
         }
         input?.stop()
         await stopModels()
-        overlay?.close()
         diagnostics?.close()
         signals.forEach { $0.cancel() }
-        return status
+        defer { overlay?.close() }
+        guard status == 0, !shutdown, let closedRecording else { return status }
+        return await reprocessAfterRecording(closedRecording)
+    }
+
+    private func reprocessAfterRecording(_ directory: URL) async -> Int32 {
+        let thermal = ProcessInfo.processInfo.thermalState
+        guard thermal != .serious, thermal != .critical else {
+            printError("高温のため録音だけを保存しました．冷却後に jimaku reprocess で再処理できます．")
+            return 1
+        }
+        do {
+            var args: [String] = []
+            if options.skipProfile { args.append("--no-profile") }
+            if options.disableSpeakers { args.append("--no-speakers") }
+            if options.lowPower { args.append("--low-power") }
+            var next = try LiveOptions.reprocessing(directory: directory, arguments: args, state: stateDirectory)
+            next.saveOnly = true
+            next.cohereTranscriptMode = next.engine == .cohere || next.speech?.model.isCohere == true
+                ? options.cohereTranscriptMode : nil
+            overlay?.status("録音を保存しました．再文字起こし中（終了で中止）")
+            printError("録音を保存しました．再処理を開始します．中止は Ctrl+C．")
+            let child = LiveSession(options: next, stateDirectory: stateDirectory, overlay: nil)
+            replay = child
+            defer { replay = nil }
+            let status = await child.run()
+            if status != 0 || child.interrupted {
+                printError("再処理は完了していません．元の録音と字幕は保存済みです．")
+                return status == 0 ? 130 : status
+            }
+            printError("再処理が完了しました．")
+            return 0
+        } catch {
+            printError("録音は保存済みです．再処理を開始できませんでした．\(error.localizedDescription)")
+            return 1
+        }
     }
 
     private func stopModels() async {
@@ -788,6 +862,7 @@ private final class LiveSession {
             watcher.setEventHandler { [weak self] in
                 guard let self else { return }
                 if self.interrupted { exit(130) }
+                self.shutdown = number != SIGINT
                 self.interrupted = true
                 self.speechQueue?.stop()
                 self.input?.stop()
@@ -1198,7 +1273,7 @@ private final class LiveSession {
             do {
                 try await pass.run(interrupted: { self.interrupted }) { caption in
                     try storage.append(caption)
-                    if options.machineReadable { return }
+                    if options.machineReadable || options.saveOnly { return }
                     if options.json {
                         var row = try encoder.encode(caption)
                         row.append(10)
@@ -1274,7 +1349,7 @@ private final class LiveSession {
                 }
                 if let benchmark {
                     try benchmark.emit(caption)
-                } else if options.machineReadable {
+                } else if options.machineReadable || options.saveOnly {
                     break
                 } else if options.json {
                     var json = try encoder.encode(caption)

@@ -1744,6 +1744,128 @@ print("FAILURE_BACKEND_SENTINEL", file=sys.stderr, flush=True)
                     app.kill()
                     app.communicate(timeout=5)
 
+    def record_fixture(self, root):
+        repo, state, binary, resources = self.make_app_bundle(root)
+        self.write_cohere_model(state)
+        (resources / "cohere_asr_worker.py").write_text(
+            """import os, sys
+from pathlib import Path
+from types import SimpleNamespace
+from runtime.cohere_asr_worker import serve
+closed = (Path(os.environ["PARENT"]) / "end.json").is_file()
+if closed and os.environ.get("FAIL_REPLAY"):
+    sys.exit(1)
+def generate(pcm, *, language, word_timestamps):
+    if not closed and "TEST_READY" in os.environ:
+        Path(os.environ["TEST_READY"]).write_bytes(b"1")
+    return SimpleNamespace(text="replayed speech" if closed else "live speech", segments=[])
+serve(sys.stdin.buffer, sys.stdout, generate, "en")
+"""
+        )
+        audio = root / "input.wav"
+        session = root / "recorded"
+        args = [
+            str(binary),
+            "record",
+            str(session),
+            "--file",
+            str(audio),
+            "--engine",
+            "cohere",
+            "--from",
+            "en",
+            "--headless",
+        ]
+        env = {
+            **os.environ,
+            "JIMAKU_STATE": str(state),
+            "PYTHONPATH": str(repo),
+            "PARENT": str(session),
+        }
+        return state, resources, session, audio, args, env
+
+    def test_record_closes_before_replay_and_matches_without_duplicate_stdout(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            state, resources, session, audio, args, env = self.record_fixture(root)
+            (state / "voice-profile.json").touch()
+            (state / "speaker-python").symlink_to(state / "python")
+            model = state / "models/diarization"
+            model.mkdir()
+            (model / "model.safetensors").touch()
+            (resources / "speakers.py").write_text("""import json, struct, sys
+print('{"ready":true}',flush=True)
+size, = struct.unpack("<I",sys.stdin.buffer.read(4))
+assert len(sys.stdin.buffer.read(size))==size
+end = size/64000
+print(json.dumps(dict(start=0,end=end,turns=[dict(start=0,end=end,speaker=2)])),flush=True)
+assert sys.stdin.buffer.read(4)==bytes(4)
+print(json.dumps(dict(start=end,end=end,turns=[])),flush=True)
+""")
+            (resources / "voice_profile.py").write_text("""import struct,sys
+assert sys.argv[1]=="match"
+print("ready", flush=True)
+size, = struct.unpack("<I",sys.stdin.buffer.read(4))
+assert len(sys.stdin.buffer.read(size))==size==3*64000
+print("self", flush=True)
+""")
+            with wave.open(str(audio), "wb") as stream:
+                stream.setparams((1, 2, 16000, 0, "NONE", ""))
+                stream.writeframes(array.array("h", [4000, -4000] * 24000).tobytes())
+            result = subprocess.run(
+                args, env=env, capture_output=True, text=True, timeout=15
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), ["live speech"])
+            (child,) = (session / "reprocessed").iterdir()
+            self.assertIn("自分: replayed speech", export_session(child))
+            self.assertNotIn("自分", export_session(session))
+            self.assertFalse((child / "audio.caf").exists())
+            self.assertFalse((child / "reprocessed").exists())
+
+    def test_record_replays_only_on_intentional_stop(self):
+        for signum in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+            with self.subTest(signum=signum), tempfile.TemporaryDirectory() as scratch:
+                root = Path(scratch)
+                _, _, session, audio, args, env = self.record_fixture(root)
+                with wave.open(str(audio), "wb") as stream:
+                    stream.setparams((1, 2, 16000, 0, "NONE", ""))
+                    stream.writeframes(
+                        array.array("h", [4000, -4000] * 4800 + [0] * 64000).tobytes()
+                    )
+                result = self.interrupt_app(args, env, root, signum)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    json.loads((session / "end.json").read_text())["status"], "stopped"
+                )
+                self.assertEqual(
+                    (session / "reprocessed").exists(), signum == signal.SIGINT
+                )
+                if signum == signal.SIGINT:
+                    (child,) = (session / "reprocessed").iterdir()
+                    self.assertIn("replayed speech", export_session(child))
+
+    def test_replay_failure_does_not_reopen_the_original(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            _, _, session, audio, args, env = self.record_fixture(Path(scratch))
+            self.write_test_audio(audio)
+            result = subprocess.run(
+                args,
+                env={**env, "FAIL_REPLAY": "1"},
+                capture_output=True,
+                text=True,
+                timeout=12,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(
+                json.loads((session / "end.json").read_text())["status"], "complete"
+            )
+            self.assertIn("live speech", export_session(session))
+            (child,) = (session / "reprocessed").iterdir()
+            self.assertEqual(
+                json.loads((child / "end.json").read_text())["status"], "failed"
+            )
+
     def test_sighup_marks_session_stopped_and_plain_headless_skips_blank_lines(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)

@@ -50,6 +50,9 @@ jimaku [--mic] [--from auto|en|ja] [--to auto|en|ja|off] [--no-vad]
        [--voice-reference WAV --voice-transcript TEXT_FILE]
        [--machine-readable] [--save [DIRECTORY] [--record] [--speakers]]
 
+       [--auto-reprocess [--no-profile]]
+jimaku record [DIRECTORY] [--mic | --file AUDIO] [--from auto|en|ja] [--to auto|en|ja|off]
+       Save system audio by default and reprocess once after stopping. Translation defaults to off.
 jimaku open     Open the default session directory in Finder
 jimaku --list-output-devices   List local audio outputs and stable UIDs
 jimaku --list-input-devices    List audio inputs, channel counts and stable UIDs
@@ -528,7 +531,7 @@ case "${1:-}" in
         fi
         exec python3 -B "$runtime_dir/session_export.py" "$@"
         ;;
-    voice|recover|reprocess)
+    record|voice|recover|reprocess)
         launch "$@"
         ;;
     doctor)

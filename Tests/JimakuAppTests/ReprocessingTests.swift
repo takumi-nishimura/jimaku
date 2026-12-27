@@ -8,6 +8,23 @@ final class ReprocessingTests: XCTestCase {
     var available = ReplayResources(mlxFull: true, cppFull: true, whisper: true, recordedModel: true,
                                     constrained: false, scratchSpace: true)
 
+    func testRecordingShortcutAndIncompatibleAutomaticRequests() throws {
+        let shorthand = try LiveOptions(LiveOptions.recordArguments(["folder", "--mic", "--no-profile"]))
+        XCTAssertTrue(shorthand.mic && shorthand.record && shorthand.autoReprocess && shorthand.skipProfile)
+        XCTAssertNil(shorthand.target)
+        guard case .directory(let path) = shorthand.save else { return XCTFail("Missing recording destination") }
+        XCTAssertEqual(path.lastPathComponent, "folder")
+        let automatic = try LiveOptions(LiveOptions.recordArguments(["--to", "en"]))
+        XCTAssertEqual(automatic.target, "en")
+        guard case .automatic = automatic.save else { return XCTFail("Missing timestamped destination") }
+        XCTAssertFalse(try LiveOptions(["--save", "--record"]).autoReprocess)
+        XCTAssertThrowsError(try LiveOptions.recordArguments(["--save"]))
+        for args in [["--save"], ["--record"], ["--save", "--record", "--machine-readable"]] {
+            XCTAssertThrowsError(try LiveOptions(args + ["--auto-reprocess"]))
+        }
+        XCTAssertThrowsError(try LiveOptions(["--auto-reprocess"], defaults: saved))
+    }
+
     func testUsesOneFullModelForTranscriptionOnly() throws {
         var options = try LiveOptions(["--json"], defaults: saved)
         XCTAssertTrue(options.automaticReplay)

@@ -51,6 +51,14 @@ struct ReplayResources {
 }
 
 extension LiveOptions {
+    static func recordArguments(_ args: [String]) throws -> [String] {
+        guard !args.contains("--save"), !args.contains("--record"), !args.contains("--auto-reprocess"),
+              args.first?.isEmpty != true else {
+            throw JimakuError("jimaku record に続けて保存先を1つだけ指定するか，省略する．")
+        }
+        return ["--to", "off", "--record", "--auto-reprocess", "--save"] + args
+    }
+
     mutating func selectReplay(_ resources: ReplayResources) {
         let cpuOnly = speech?.device == "cpu"
         let full: ASREngine?
@@ -105,7 +113,7 @@ extension LiveOptions {
         guard !options.mic, options.file == nil, options.save == nil, !options.record, !options.checkAudio
         else { throw JimakuError("Reprocessing uses the stored recording and its own output directory.") }
         // Never opt machine-readable or explicitly anonymous consumers into personalisation.
-        if !machine, !options.skipProfile, !arguments.contains("--no-speakers"),
+        if !machine, !options.skipProfile, !options.disableSpeakers,
            FileManager.default.fileExists(atPath: state.appendingPathComponent("voice-profile.json").path) {
             options.matchProfile = true
             options.speakers = true
