@@ -94,11 +94,21 @@ def assign(cases, events, *, unattributed=False):
             if (
                 not unattributed
                 or event.get("sourceOnly") is not True
-                or "to" in event
-                or "synthesis" in event
+                or any(
+                    field in event
+                    for field in (
+                        "to",
+                        "synthesis",
+                        "turnSpeech",
+                        "estimated",
+                        "recoveredFromSilence",
+                    )
+                )
                 or event.get("from") not in (None, *LANGUAGES)
+                or event.get("from") != c.get("sourceLanguage")
                 or c["translationComplete"] is not False
                 or c.get("translation") is not None
+                or c["start"] < 0
                 or c["end"] - c["start"] > 1.500001
             ):
                 raise ValueError("unexpected source-only caption")
@@ -157,18 +167,27 @@ def outcomes(case, events, *, unattributed=False):
     language = case["language"]
     primary = "en" if language == "ja" else "ja"
     gap = case["gap"]
-    match = units(text(language), language) == units(case["word"], language)
+    expected = units(case["word"], language)
+    match = units(text(language), language) == expected
     if unattributed:
-        exact = [units(r, language) == units(case["word"], language) for r in replies]
-        kept = int(match) + sum(exact)
-        yield "retained", kept == 1
-        yield "duplicateReply", kept > 1
+        exact = [units(r, language) == expected for r in replies]
+        # A reply split across blocks may match when joined. Joining two
+        # identical replies, however, must not conceal a repeated caption.
+        individual = sum(
+            units(e["caption"]["source"], language) == expected
+            for e in events
+            if e["from"] == language
+        )
+        duplicates = max(int(match), individual) + sum(exact) > 1
+        retained = (match or any(exact)) and not duplicates
+        yield "retained", retained
+        yield "duplicateReply", duplicates
         yield "unattributedMatch", any(exact)
         yield "unattributedText", bool(replies)
         yield "extraUnattributed", len(replies) > 1
-        yield "enrolledRetained" if case["enrolled"] else "outsiderRetained", kept == 1
+        yield "enrolledRetained" if case["enrolled"] else "outsiderRetained", retained
         if gap is not None and gap < 0:
-            yield "overlapRetained", kept == 1
+            yield "overlapRetained", retained
     if gap is not None:
         yield (
             "primaryMatch",

@@ -79,6 +79,17 @@ class ReplyCaptions(unittest.TestCase):
             [{**anonymous, "side": "local"}],
             [{**anonymous, "sourceOnly": False}],
             [{**anonymous, "to": "en"}],
+            [{**anonymous, "estimated": True}],
+            [{**anonymous, "recoveredFromSilence": True}],
+            [{**anonymous, "turnSpeech": {}}],
+            [
+                {
+                    **anonymous,
+                    "from": "ja",
+                    "caption": dict(a["caption"], sourceLanguage="en"),
+                }
+            ],
+            [{**anonymous, "caption": dict(a["caption"], start=-0.1, end=0.3)}],
             [{**anonymous, "caption": b["caption"]}],
             [{**anonymous, "caption": dict(a["caption"], translation="no")}],
             [{**anonymous, "synthesis": {}}],
@@ -88,6 +99,23 @@ class ReplyCaptions(unittest.TestCase):
         ):
             with self.subTest(events=events), self.assertRaises(ValueError):
                 score([sample()], [], events, unattributed=True)
+
+    def test_repeated_directional_blocks_cannot_hide_a_duplicate(self):
+        directional = caption() + caption(block=2)
+        anonymous = dict(
+            side="unknown", sourceOnly=True, caption=caption()[0]["caption"]
+        )
+        for after in (directional, directional + [anonymous]):
+            with self.subTest(count=len(after)):
+                counts = score([sample()], [], after, unattributed=True)["counts"]
+                self.assertEqual(counts["duplicateReply"]["afterOnly"], 1)
+                self.assertEqual(counts["retained"]["neither"], 1)
+
+    def test_split_reply_is_still_a_single_match(self):
+        split = caption(source="は") + caption(source="い", block=2)
+        counts = score([sample()], [], split, unattributed=True)["counts"]
+        self.assertEqual(counts["duplicateReply"]["neither"], 1)
+        self.assertEqual(counts["retained"]["afterOnly"], 1)
 
     def test_primary_voice_cannot_count_as_the_absent_reply(self):
         first = caption("peer", "Please continue.")
