@@ -7,6 +7,7 @@ import json
 import os
 import sys
 from contextlib import redirect_stdout
+from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 
@@ -14,6 +15,7 @@ if __package__:
     from .separate import (
         FRAME,
         RATE,
+        SIDES,
         Separator,
         blocks,
         level,
@@ -22,7 +24,17 @@ if __package__:
         samples,
     )
 else:
-    from separate import FRAME, RATE, Separator, blocks, level, pcm16, read_pcm, samples
+    from separate import (
+        FRAME,
+        RATE,
+        SIDES,
+        Separator,
+        blocks,
+        level,
+        pcm16,
+        read_pcm,
+        samples,
+    )
 
 QUIET = 20
 # The separator needs more than a single silent pause to distinguish
@@ -32,6 +44,7 @@ LONG_CONTEXT = 5 * RATE
 LONG_WINDOW = 2 * RATE
 LIMIT = 8 * RATE
 PACKET = 4 * FRAME
+BRIEF = 75  # 1.5 seconds on the same frame grid as ReplyRouting.
 
 
 def aligned(context: bytes, data: bytes, *, ended: bool):
@@ -58,7 +71,96 @@ def aligned(context: bytes, data: bytes, *, ended: bool):
     return signal, prefix
 
 
-def resolve(separate, signal, prefix, count, *, refine=None):
+@dataclass(frozen=True)
+class ReplyCandidate:
+    """The only state retained beyond a single separation call."""
+
+    start: int
+    end: int
+    side: int
+
+
+class ReplyReview:
+    """Check the preceding utterance again inside the new separation window."""
+
+    def __init__(self):
+        self.history = None
+        self.past = None
+        self.evidence = None
+
+    @staticmethod
+    def exclusive(audio, tracks, side):
+        """Require a near-identity projection, with the other side silent."""
+        import numpy as np
+
+        if tracks[1 - side].any():
+            return False
+        energy = np.sum(audio**2)
+        return energy > 0 and np.sum((audio - tracks[side]) ** 2) <= 0.05**2 * energy
+
+    def candidate(self, start, audio, tracks, views):
+        """Neither recovery, a single separator view nor turn order establishes identity."""
+        import numpy as np
+
+        if self.evidence is None:
+            return None
+        active = level(blocks(audio)) > 0.002
+        hits = np.flatnonzero(active)
+        # Match the minimum evidence required by Matcher.identify.
+        if hits.size < 25:
+            return None
+        if hits[-1] - hits[0] >= BRIEF and hits.size < BRIEF:
+            return None
+        side = int(tracks[1].any())
+        if not self.exclusive(audio, tracks, side):
+            return None
+        # A projection can be quieter with a shorter history. Require the
+        # same side on the active frames, not identical gain on every retry.
+        for view in views:
+            if (
+                view[1 - side].any()
+                or (level(blocks(view[side]))[active] > 0.002).mean() < 0.9
+            ):
+                return None
+        scores = self.evidence[:, np.repeat(active, 2)[: self.evidence.shape[1]]]
+        competing = scores[:, :, [1 - side, 2]].max(axis=2)
+        clear = (scores[:, :, side] > 0.9) & (competing < 0.1)
+        if competing.max() >= 0.5 or clear.all(axis=0).mean() < 0.9:
+            return None
+        return ReplyCandidate(
+            start + int(hits[0]) * FRAME, start + (int(hits[-1]) + 1) * FRAME, side
+        )
+
+    def link(self, previous, current, start):
+        """Map a complete short span into the history, including its onset shift."""
+        if (
+            previous is None
+            or current is None
+            or current.side != previous.side
+            or current.end - current.start <= BRIEF * FRAME
+            or not QUIET * FRAME <= current.start - previous.end <= CONTEXT
+            or self.history is None
+            or self.past is None
+        ):
+            return None
+        offset = len(self.past) - start
+        a, b = previous.start + offset, previous.end + offset
+        if (
+            a < 0
+            or b > len(self.past)
+            or not self.exclusive(self.past[a:b], self.history[:, a:b], current.side)
+        ):
+            return None
+        return dict(
+            start=previous.start,
+            end=previous.end,
+            side=SIDES[current.side],
+            anchorStart=current.start,
+            anchorEnd=current.end,
+        )
+
+
+def resolve(separate, signal, prefix, count, *, refine=None, review=None):
     """Recheck disputed assignments and offer two lazy, aligned boundary retries."""
     import numpy as np
 
@@ -80,6 +182,10 @@ def resolve(separate, signal, prefix, count, *, refine=None):
             or not np.isfinite(result).all()
         ):
             raise ValueError("bad output")
+        if review is not None and skip == 0 and count >= LONG_WINDOW:
+            # The primary pass already saw both utterances. Do not run it again.
+            review.history = result[:, :first]
+            review.past = signal[:first]
         return result[:, first : first + count]
 
     def finish(tracks, views, disputed=None):
@@ -127,10 +233,15 @@ def resolve(separate, signal, prefix, count, *, refine=None):
 class Utterances:
     """Commit each input sample once and bound latency during continuous speech."""
 
-    def __init__(self, separate, *, refine=None, residual_replies=False):
+    def __init__(
+        self, separate, *, refine=None, residual_replies=False, resolve_replies=False
+    ):
         self.separate = separate
         self.refine = refine
         self.residual_replies = residual_replies
+        self.resolve_replies = resolve_replies
+        self.previous_reply = None
+        self.continuing = False
         self.context = b""
         self.pending = bytearray()
         self.scanned = 0
@@ -150,6 +261,7 @@ class Utterances:
         adjustments = []
         three_way = []
         residuals = []
+        links = []
         windows = forced = 0
 
         def commit(count, speech, *, ended=False):
@@ -158,7 +270,20 @@ class Utterances:
             del self.pending[: count * 2]
             self.scanned = 0
             self.quiet = 0
+            review = None
+            if (
+                self.resolve_replies
+                and speech
+                and ended
+                and not self.continuing
+                and (
+                    count <= (BRIEF + QUIET) * FRAME or self.previous_reply is not None
+                )
+            ):
+                review = ReplyReview()
+            self.continuing = speech and not ended
             if speech:
+                previous_reply, self.previous_reply = self.previous_reply, None
                 signal, prefix = aligned(self.context, data, ended=ended)
 
                 def refine(current, tracks, views, tails, retry):
@@ -174,6 +299,7 @@ class Utterances:
                         retry,
                         overlaps=overlaps,
                         **({"residuals": spans} if self.residual_replies else {}),
+                        **({"review": review} if review is not None else {}),
                     )
                     if len(spans) > 1:
                         raise ValueError("multiple residual replies")
@@ -200,6 +326,17 @@ class Utterances:
                         or updated[:, current == 0].any()
                     ):
                         raise ValueError("bad refinement")
+                    if review is not None and not spans and not overlaps:
+                        candidate = review.candidate(
+                            self.start, current, updated, views
+                        )
+                        if (
+                            candidate
+                            and candidate.end - candidate.start <= BRIEF * FRAME
+                        ):
+                            self.previous_reply = candidate
+                        elif link := review.link(previous_reply, candidate, self.start):
+                            links.append(link)
                     if updated is not tracks:
                         before = pcm16(tracks)
                         changed = (pcm16(updated) != before).sum(axis=1)
@@ -230,6 +367,7 @@ class Utterances:
                     prefix,
                     count,
                     refine=refine if self.refine is not None else None,
+                    review=review,
                 )
                 if disputed is not None:
                     checks.append(
@@ -257,6 +395,8 @@ class Utterances:
                 output.extend(bytes(count * 4))
             self.context = (self.context + data)[-LONG_CONTEXT * 2 :]
             self.start += count
+            if self.previous_reply and self.start - self.previous_reply.end > CONTEXT:
+                self.previous_reply = None
 
         while len(self.pending) >= (self.scanned + FRAME) * 2:
             frame = samples(self.pending[2 * self.scanned : 2 * (self.scanned + FRAME)])
@@ -280,6 +420,7 @@ class Utterances:
             windows=windows,
             forced=forced,
             **({"residualReplies": residuals} if self.residual_replies else {}),
+            **({"replyLinks": links} if self.resolve_replies else {}),
             **(
                 {"adjustments": adjustments, "threeWayOverlap": three_way}
                 if self.refine is not None
@@ -312,6 +453,7 @@ def load(config):
             model.run,
             refine=context.refine,
             residual_replies=config.get("residualReplies", False),
+            resolve_replies=config.get("resolveReplies", False),
         )
     return Utterances(model.run)
 
@@ -334,12 +476,18 @@ def serve(stream, emit, initialize=load):
     residuals = config.get("residualReplies", False)
     if not isinstance(residuals, bool) or (residuals and not enabled):
         raise ValueError("invalid residual reply option")
+    resolve_replies = config.get("resolveReplies", False)
+    if not isinstance(resolve_replies, bool) or (resolve_replies and not residuals):
+        raise ValueError("invalid delayed attribution option")
     processor = initialize(config)
     if enabled != (processor.refine is not None):
         raise ValueError("speaker context unavailable")
     if processor.residual_replies != residuals:
         raise ValueError("residual replies unavailable")
-    emit(dict(type="ready", version=6 if residuals else 5 if enabled else 2, rate=RATE))
+    if processor.resolve_replies != resolve_replies:
+        raise ValueError("delayed attribution unavailable")
+    version = 7 if resolve_replies else 6 if residuals else 5 if enabled else 2
+    emit(dict(type="ready", version=version, rate=RATE))
     seq = 0
     while True:
         message = read()

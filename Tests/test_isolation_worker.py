@@ -20,6 +20,36 @@ def commands(*messages):
 
 
 class IsolationProtocolTests(unittest.TestCase):
+    def test_delayed_attribution_requires_both_prior_modes_and_explicit_support(self):
+        config = dict(type="configure", speakerContext=True, residualReplies=True)
+        for changes in (
+            dict(resolveReplies=1),
+            dict(resolveReplies=True, residualReplies=False),
+            dict(resolveReplies=True, speakerContext=False),
+            dict(resolveReplies=True),
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                iso.serve(
+                    commands(config | changes),
+                    self.fail,
+                    lambda _: iso.Utterances(
+                        None, refine=lambda *args: None, residual_replies=True
+                    ),
+                )
+        events = []
+        with self.assertRaises(EOFError):
+            iso.serve(
+                commands(config | dict(resolveReplies=True)),
+                events.append,
+                lambda _: iso.Utterances(
+                    None,
+                    refine=lambda *args: None,
+                    residual_replies=True,
+                    resolve_replies=True,
+                ),
+            )
+        self.assertEqual(events, [dict(type="ready", version=7, rate=16000)])
+
     def test_residual_reply_requires_explicit_context_and_support(self):
         for row in (
             dict(residualReplies=True),
@@ -84,6 +114,127 @@ class StreamingTests(unittest.TestCase):
         import numpy as np
 
         self.np = np
+
+    def reply_sequence(self, lengths, *, enabled=True, modify=None, packet=iso.PACKET):
+        np = self.np
+        calls = []
+        windows = []
+
+        def separate(x, *, tails=None):
+            calls.append(len(x))
+            return np.stack((x, np.zeros_like(x))), []
+
+        def refine(
+            current, tracks, views, tails, retry, *, overlaps, residuals, review=None
+        ):
+            windows.append(len(current))
+            if review is not None:
+                votes = np.zeros((2, len(current) // (iso.FRAME // 2), 3))
+                votes[:, :, 0] = 1
+                review.evidence = votes
+                if modify:
+                    modify(len(windows), review, views, tracks)
+            return tracks
+
+        worker = iso.Utterances(
+            separate, refine=refine, residual_replies=True, resolve_replies=enabled
+        )
+        raw = np.concatenate(
+            [
+                np.full(abs(n) * iso.FRAME, 0.1 if n > 0 else 0, np.float32)
+                for n in lengths
+            ]
+        )
+        rows = [
+            worker.push(iso.pcm16(raw[i : i + packet]).tobytes())
+            for i in range(0, len(raw), packet)
+        ]
+        rows.append(worker.push(b"", final=True))
+        return calls, windows, rows
+
+    def test_joint_history_confirms_exactly_one_earlier_span_without_extra_inference(
+        self,
+    ):
+        lengths = [-11, 30, -32, 92, -29, 95, -20]
+        for packet in (iso.PACKET, 487):
+            before = self.reply_sequence(lengths, enabled=False, packet=packet)
+            after = self.reply_sequence(lengths, packet=packet)
+            self.assertEqual(before[:2], after[:2])
+            links = []
+            for previous, current in zip(before[2], after[2], strict=True):
+                updates = current.pop("replyLinks")
+                if updates:
+                    self.assertEqual(current["start"], 73 * iso.FRAME)
+                links.extend(updates)
+                self.assertEqual(previous, current)
+            self.assertEqual(
+                links,
+                [
+                    dict(
+                        start=11 * iso.FRAME,
+                        end=41 * iso.FRAME,
+                        side="local",
+                        anchorStart=73 * iso.FRAME,
+                        anchorEnd=165 * iso.FRAME,
+                    )
+                ],
+            )
+
+    def test_delayed_attribution_abstains_on_weak_history_or_an_intervening_turn(self):
+        def conflict(index, review, views, tracks):
+            if index == 1:
+                review.evidence[1, :, 2] = 1
+
+        def missing(index, review, views, tracks):
+            if index == 2:
+                review.history[:] = 0
+
+        def disputed(index, review, views, tracks):
+            if index == 2:
+                views[-1][:] = 0
+
+        def rival(index, review, views, tracks):
+            if index == 2:
+                views[-1][1, 20:60] = 0.1
+
+        def sparse(index, review, views, tracks):
+            if index == 2:
+                views[0][:, : 15 * iso.FRAME] = 0
+
+        def other(index, review, views, tracks):
+            if index == 2:
+                tracks[:] = tracks[::-1].copy()
+                for v in views:
+                    v[:] = v[::-1].copy()
+                review.evidence[:] = review.evidence[:, :, [1, 0, 2]]
+
+        for lengths, modify in [
+            ([-7, 30, -32, 92, -26], f)
+            for f in (conflict, missing, disputed, rival, sparse, other)
+        ] + [
+            ([24, -24, 95, -25], None),
+            ([30, -101, 95, -25], None),
+            ([30, -25, 9, -25, 95, -25], None),
+            ([30, -25, 92], None),
+            ([30, -25, 401, -30], None),
+            ([425, -22, 95, -20], None),
+        ]:
+            with self.subTest(lengths=lengths, modify=modify):
+                _, _, rows = self.reply_sequence(lengths, modify=modify)
+                self.assertFalse(any(row["replyLinks"] for row in rows))
+
+    def test_a_quieter_retry_can_support_but_never_replace_the_final_projection(self):
+        def quieter(i, review, views, tracks):
+            if i == 2:
+                views[-1] *= 0.8
+
+        def attenuated(i, review, views, tracks):
+            if i == 2:
+                tracks *= 0.8
+
+        for modify, count in ((quieter, 1), (attenuated, 0)):
+            _, _, rows = self.reply_sequence([30, -30, 92, -20], modify=modify)
+            self.assertEqual(sum(len(row["replyLinks"]) for row in rows), count)
 
     def test_residual_ranges_use_absolute_samples_and_leave_both_tracks_alone(self):
         np = self.np

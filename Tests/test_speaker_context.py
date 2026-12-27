@@ -350,9 +350,13 @@ class ContextTests(unittest.TestCase):
         evidence = np.ones((2, 200, 3))
         evidence[:, :80, 2] = 0
         spans = []
+        review = SimpleNamespace()
         with patch.object(context, "observe", return_value=evidence) as observe:
-            out = context.refine(tracks.sum(0), tracks, [tracks], overlaps=spans)
+            out = context.refine(
+                tracks.sum(0), tracks, [tracks], overlaps=spans, review=review
+            )
         observe.assert_called_once()
+        self.assertIs(review.evidence, evidence)
         self.assertEqual(spans, [(80 * sc.HOP, 2 * RATE)])
         np.testing.assert_array_equal(out, tracks)
 

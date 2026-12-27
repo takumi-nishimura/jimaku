@@ -1067,6 +1067,7 @@ class SpeakerContext:
         *,
         overlaps=None,
         residuals=None,
+        review=None,
     ):
         """Require a separate spectral check even for previously assigned replies."""
         import numpy as np
@@ -1081,6 +1082,8 @@ class SpeakerContext:
         # Report even if both tracks are assigned, or both remain silent.
         if overlaps is not None:
             overlaps.extend(three_way_overlap(observe(), len(audio)))
+        if review is not None:
+            review.evidence = observe()
         adjusted = tracks
         if not all(part.any() for part in tracks):
             evidence = observe()
