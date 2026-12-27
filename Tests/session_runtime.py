@@ -3,7 +3,9 @@
 import array
 import json
 import os
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -14,6 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from runtime.session_export import export_session  # noqa: E402
 from runtime.session_watch import watch  # noqa: E402
 from runtime.speakers import turns_for_span  # noqa: E402
 
@@ -1695,6 +1698,274 @@ print("FAILURE_BACKEND_SENTINEL", file=sys.stderr, flush=True)
                 {"start": 30.5, "end": 30.8, "speaker": 2},
             ],
         )
+
+    def interrupt_app(self, args, env, root, signum):
+        """Signal only the test process after its mock worker reaches the intended phase."""
+        ready = root / "worker-ready"
+        os.mkfifo(ready)
+        with (
+            open(ready, "r+b", buffering=0) as barrier,
+            subprocess.Popen(
+                args,
+                env={**env, "TEST_READY": str(ready)},
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            ) as app,
+        ):
+            try:
+                self.assertTrue(
+                    select.select([barrier], [], [], 8)[0], "worker did not start"
+                )
+                self.assertEqual(barrier.read(1), b"1")
+                app.send_signal(signum)
+                stdout, stderr = app.communicate(timeout=10)
+                return subprocess.CompletedProcess(args, app.returncode, stdout, stderr)
+            finally:
+                if app.poll() is None:
+                    app.kill()
+                    app.communicate(timeout=5)
+
+    def test_sighup_marks_session_stopped_and_plain_headless_skips_blank_lines(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            repo, state, binary, resources = self.make_app_bundle(root)
+            self.write_cohere_model(state)
+            (resources / "cohere_asr_worker.py").write_text(
+                """import os
+import sys
+from pathlib import Path
+
+Path(os.environ["TEST_READY"]).write_bytes(b"1")
+sys.stdin.buffer.read(1)
+"""
+            )
+            audio = root / "input.wav"
+            self.write_test_audio(audio)
+            session = root / "hangup-session"
+            hangup = self.interrupt_app(
+                [
+                    str(binary),
+                    "--file",
+                    str(audio),
+                    "--engine",
+                    "cohere",
+                    "--from",
+                    "ja",
+                    "--to",
+                    "off",
+                    "--machine-readable",
+                    "--save",
+                    str(session),
+                ],
+                env={
+                    **os.environ,
+                    "JIMAKU_STATE": str(state),
+                    "PYTHONPATH": str(repo),
+                },
+                root=root,
+                signum=signal.SIGHUP,
+            )
+            self.assertEqual(hangup.stderr, "")
+            terminal = json.loads(hangup.stdout.splitlines()[-1])
+            self.assertEqual(terminal["status"], "stopped")
+            self.assertEqual(terminal["reason"], "user_stop")
+            self.assertTrue((session / "end.json").is_file())
+
+            (resources / "cohere_asr_worker.py").write_text(
+                """import argparse
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from runtime.cohere_asr_worker import serve
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--model", type=Path)
+parser.add_argument("--language")
+parser.add_argument("--transcript-mode", choices=("verbatim", "clean"), default="verbatim")
+args = parser.parse_args()
+responses = iter(["[音楽]", "発話本文"])
+
+def generate(pcm, *, language, word_timestamps):
+    return SimpleNamespace(text=next(responses), segments=[])
+
+serve(sys.stdin.buffer, sys.stdout, generate, args.language)
+"""
+            )
+            two_turns = root / "two-turns.wav"
+            with wave.open(str(two_turns), "wb") as stream:
+                stream.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+                voice = [4000, -4000] * 4000
+                samples = array.array("h", voice + [0] * 12800 + voice + [0] * 9600)
+                stream.writeframes(samples.tobytes())
+            headless = subprocess.run(
+                [
+                    str(binary),
+                    "--file",
+                    str(two_turns),
+                    "--engine",
+                    "cohere",
+                    "--from",
+                    "ja",
+                    "--to",
+                    "off",
+                    "--headless",
+                ],
+                env={
+                    **os.environ,
+                    "JIMAKU_STATE": str(state),
+                    "PYTHONPATH": str(repo),
+                },
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(headless.returncode, 0, headless.stderr)
+            self.assertEqual(headless.stdout, "発話本文\n")
+
+    def test_recover_seals_killed_recording_for_watch_export_and_reprocess(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            repo, state, binary, resources = self.make_app_bundle(root)
+            self.write_cohere_model(state)
+            (resources / "cohere_asr_worker.py").write_text(
+                """import argparse
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from runtime.cohere_asr_worker import serve
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--model", type=Path)
+parser.add_argument("--language")
+parser.add_argument("--transcript-mode", choices=("verbatim", "clean"), default="verbatim")
+args = parser.parse_args()
+
+def generate(pcm, *, language, word_timestamps):
+    if "TEST_READY" in os.environ:
+        Path(os.environ["TEST_READY"]).write_bytes(b"1")
+        sys.stdin.buffer.read(1)
+        return SimpleNamespace(text="", segments=[])
+    return SimpleNamespace(text="復旧後の再認識です", segments=[])
+
+serve(sys.stdin.buffer, sys.stdout, generate, args.language)
+"""
+            )
+            audio = root / "speech.wav"
+            self.write_test_audio(audio)
+            session = root / "PRIVATE_CRASH_SESSION"
+            base_env = {
+                **os.environ,
+                "JIMAKU_STATE": str(state),
+                "PYTHONPATH": str(repo),
+            }
+
+            killed = self.interrupt_app(
+                [
+                    str(binary),
+                    "--file",
+                    str(audio),
+                    "--engine",
+                    "cohere",
+                    "--from",
+                    "ja",
+                    "--to",
+                    "off",
+                    "--headless",
+                    "--save",
+                    str(session),
+                    "--record",
+                ],
+                env=base_env,
+                root=root,
+                signum=signal.SIGKILL,
+            )
+            self.assertEqual(killed.returncode, -signal.SIGKILL, killed.stderr)
+            self.assertTrue((session / "audio.caf").is_file())
+            self.assertGreater((session / "audio.caf").stat().st_size, 0)
+            self.assertFalse((session / "end.json").exists())
+
+            blocked = subprocess.run(
+                [str(binary), "reprocess", str(session), "--to", "off"],
+                env=base_env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertNotEqual(blocked.returncode, 0)
+
+            with (session / "events.jsonl").open("ab") as journal:
+                journal.write(b'{"seq":99')
+
+            confidential_marker = root / f".{session.name}.confidential"
+            confidential_marker.touch()
+            guarded = subprocess.run(
+                [str(binary), "recover", str(session)],
+                env=base_env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertNotEqual(guarded.returncode, 0)
+            self.assertIn("reserved for local minutes", guarded.stderr)
+            self.assertFalse((session / "end.json").exists())
+            reserved = subprocess.run(
+                [str(binary), "recover", str(session), "--machine-readable"],
+                env=base_env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertNotEqual(reserved.returncode, 0)
+            self.assertFalse(reserved.stderr)
+            self.assertNotIn("PRIVATE_CRASH_SESSION", reserved.stdout)
+            self.assertFalse((session / "end.json").exists())
+            confidential_marker.unlink()
+
+            recovered = subprocess.run(
+                [str(binary), "recover", str(session), "--machine-readable"],
+                env=base_env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(recovered.returncode, 0, recovered.stderr)
+            self.assertEqual(recovered.stderr, "")
+            self.assertNotIn("PRIVATE_CRASH_SESSION", recovered.stdout)
+            lines = [json.loads(line) for line in recovered.stdout.splitlines()]
+            self.assertEqual(
+                [line["state"] for line in lines],
+                ["starting", "session_open", "ended"],
+            )
+            self.assertEqual(lines[-1]["status"], "failed")
+            self.assertEqual(lines[-1]["reason"], "unexpected_termination")
+            self.assertGreater(lines[-1]["inputSeconds"], 0.5)
+
+            already_closed = subprocess.run(
+                [str(binary), "recover", str(session)],
+                env=base_env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertNotEqual(already_closed.returncode, 0)
+
+            watched = watch(session, 0, 0, 100)
+            self.assertTrue(watched["closed"])
+            self.assertEqual(watched["events"][-1]["reason"], "unexpected_termination")
+
+            reprocessed = subprocess.run(
+                [str(binary), "reprocess", str(session), "--to", "off", "--json"],
+                env=base_env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(reprocessed.returncode, 0, reprocessed.stderr)
+            child = next((session / "reprocessed").iterdir())
+            srt = export_session(child, fmt="srt", content="source")
+            self.assertIn("復旧後の再認識です", srt)
 
 
 if __name__ == "__main__":

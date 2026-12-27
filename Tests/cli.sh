@@ -79,6 +79,8 @@ expect "$(printf 'launched\n<--list-input-devices>')" --list-input-devices
 "$cli" --help | grep -Fq -- 'setup-separation'
 "$cli" separate --help | grep -Fq -- '--peer-reference'
 "$cli" --help | grep -Fq -- 'jimaku install [--with-cohere] [--with-speakers]'
+"$cli" --help | grep -Fq -- 'jimaku export DIRECTORY'
+"$cli" --help | grep -Fq -- 'jimaku recover DIRECTORY'
 "$cli" --help | grep -Fq -- '[--whole-file]'
 "$cli" --help | grep -Fq -- '[--machine-readable]'
 expect_usage_error install unexpected
@@ -158,9 +160,28 @@ expect_translation_status modeling_plamo_mlx.py chat_template.jinja
 
 expect "$(printf 'launched\n<--mic>\n<--save>\n<session folder>\n<--record>\n<--speakers>')" \
     --mic --save 'session folder' --record --speakers
+expect "$(printf 'launched\n<recover>\n<session folder>\n<--json>')" \
+    recover 'session folder' --json
 expect "$(printf 'launched\n<reprocess>\n<session folder>\n<--from>\n<ja>')" \
     reprocess 'session folder' --from ja
 expect "$(printf 'launched\n<reprocess>\n<session folder>\n<--engine>\n<cohere>\n<--whole-file>')" \
     reprocess 'session folder' --engine cohere --whole-file
+
+mkdir -p "$state/jimaku.app/Contents/Resources" "$state/exported_session"
+cp "$repo/runtime/session_watch.py" "$repo/runtime/session_export.py" \
+    "$state/jimaku.app/Contents/Resources/"
+printf '%s\n' '{"schema":2,"id":"cli-export","provider":"jimaku"}' \
+    > "$state/exported_session/session.json"
+printf '%s\n' '{"seq":1,"kind":"utterance","utterance":1,"start":0.0,"end":1.5,"source":"字幕テスト"}' \
+    > "$state/exported_session/events.jsonl"
+printf '%s\n' '{"seq":2,"kind":"end","status":"complete","reason":"input_processed","end":1.5,"endSample":24000}' \
+    > "$state/exported_session/end.json"
+cat "$state/exported_session/end.json" >> "$state/exported_session/events.jsonl"
+"$cli" export "$state/exported_session" --format srt | grep -Fqx '字幕テスト'
+cp "$cli" "$state/installed_jimaku"
+chmod +x "$state/installed_jimaku"
+"$state/installed_jimaku" watch "$state/exported_session" | grep -Fq '"closed": true'
+"$state/installed_jimaku" export "$state/exported_session" --format vtt | grep -Fqx 'WEBVTT'
+[ ! -e "$state/jimaku.app/Contents/Resources/__pycache__" ]
 
 sh "$repo/Tests/install_fixture.sh" "$cli"

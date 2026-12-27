@@ -361,18 +361,50 @@ jimaku reprocess ./meeting --from ja --to off   # 保存済みの録音から再
 
 `jimaku open` は `--save` の既定の保存先を Finder で開く．保存先のフォルダがまだなければ作成する．
 
-以前のセッションは元の保存先から利用できる．`jimaku watch DIRECTORY` や `jimaku reprocess DIRECTORY` に，`~/Library/Application Support/jimaku/sessions/`（旧版で `JIMAKU_STATE` を指定していた場合はその配下の `sessions/`）にあるセッションのパスを指定する．
+### 保存済みの発話をテキストや字幕に書き出す
+
+終了済みのセッション，または再処理で作った `reprocessed/<id>/` を指定する．保存済みの発話と訳文を使うので，録音がなくても書き出せる．音声認識・翻訳モデルは起動しない．
+
+```sh
+jimaku export ./meeting --output meeting.txt
+jimaku export ./meeting --content source --format srt --output meeting.srt
+jimaku export ./meeting --content both --format vtt --output meeting.vtt
+```
+
+- `--format` は `text`（既定），`srt`，`vtt`．`--output` を省くと発話本文を標準出力へ出す．ファイルを指定した場合は権限 `0600` で新規作成し，既存ファイルは上書きしない．
+- `--content` は `both`（原文と訳文，既定），`source`（原文），`translation`（訳文）．`--speak` で複数の発話をまとめて訳した場合は，訳文を含めるときだけ対応する区間をまとめる．`translation` では未翻訳の発話を省く．
+- `--speakers` で話者区間を保存した場合，同じ番号の発話が字幕区間の半分を超え，ほかの話者や重なりが記録されていないときだけ匿名の `Speaker N` を付ける．番号は推定結果である．
+
+### 中断した保存セッションを復旧する
+
+端末を閉じたときに `SIGHUP` が届くと，通常の停止と同様に終了処理を試みる．強制終了などで `end.json` がない場合は，録音が停止したことを確認してから `recover` を使う．
+
+```sh
+jimaku recover ./interrupted --copy-to ./restored
+jimaku watch ./restored
+jimaku export ./restored --output restored.txt
+```
+
+- `--copy-to` は指定した新規フォルダにセッション情報，発話記録，保存していた場合は録音をコピーし，コピーだけを復旧する．元のフォルダはそのまま残る．旧版は録音中かをロックで確認できないため，この方法を使う．
+- 新版で保存したセッションは `jimaku recover ./interrupted` で元のフォルダを直接復旧できる．録音中，復旧中，終了済みのセッションは変更しない．末尾の改行だけが欠けていれば補い，書きかけの断片は `events.partial-*` に退避する．途中の行が壊れている場合や，記録した区間が録音より長い場合は停止する．
+- 復旧時に音声は再認識しない．録音がなければ，発話などの記録で確認できる時刻までを扱う．録音ありなら，必要に応じて復旧後に `jimaku reprocess ./restored --from ja --to off` を実行できる．
+- 終了イベントがすでに残っていればそれを使い，なければ `status: "failed"`，`reason: "unexpected_termination"` で中断を記録する．schema 2 では未集計の音声区間を `input_unprocessed` として補う．復旧自体が成功すると終了コードは0になる．
+- `--json` は復旧結果を1行で出す．`--machine-readable` は schema 2 専用で，発話本文や保存先を含まない状態通知を出す．機密会議用のセッションはどちらでも復旧できない．
+
+### 保存セッションの読み出しと記録形式
+
+以前のセッションは元の保存先から利用できる．`jimaku watch DIRECTORY`，`jimaku export DIRECTORY`，`jimaku reprocess DIRECTORY` に，`~/Library/Application Support/jimaku/sessions/`（旧版で `JIMAKU_STATE` を指定していた場合はその配下の `sessions/`）にあるセッションのパスを指定する．
 
 `jimaku watch` は JSON で `session`，`events`，`cursor`，`has_more`，`closed` を返す．クライアントは処理した応答の `cursor` を次回の `--cursor` に渡す．`--wait` は最大30秒で，`has_more` が真なら続きがある．終了までは `closed` が偽となり，終了後も未読イベントを取得できる．
 
 - `utterance` は原文が確定した時点で出力する．`translation` は訳文が確定した時点で出力する．両方をセッションIDと `utterance` 番号で対応付ける．各イベントの `seq` はセッション内で単調増加する．
-- 新しいセッションの `session.json` は `"schema":2` と `"provider":"jimaku"` を持つ．通常の `watch` と `reprocess` は従来の schema 1（provider なし）も原本を変更せずに扱える．旧記録に処理範囲の保証はない．`--machine-readable` による再処理は schema 2 に限る．
+- 新しいセッションの `session.json` は `"schema":2` と `"provider":"jimaku"` を持つ．通常の `watch`，`export` と `reprocess` は従来の schema 1（provider なし）も原本を変更せずに扱える．旧記録に処理範囲の保証はない．`--machine-readable` による再処理は schema 2 に限る．
 - `asr_coverage` は，取得済みサンプル列の半開区間 `[startSample,endSample)` が ASR 入力として処理し終わったことを示す．`start`／`end` は同じ区間の秒数で，発話の有無ではなく入力処理の完了を表す．無音だけの区間でも，区切り処理がその入力を消費し，境界までの確定認識が完了した場合にだけ出力する．入力が届いたこと，経過時間，暫定認識だけでは coverage を進めない．強制区切りで次の認識へ渡す重なり音声は coverage の重複として解釈せず，利用側は区間を和集合としてマージする．
 - `input_unprocessed` は `asr_coverage` と同じ半開区間に固定 `reason` を付け，ASR coverage に入らない入力を明示する．現在の reason は `short_segment_filtered`（短すぎる発話区間を意図的に認識へ送らなかった）と `unaccounted_input`（終了時点で coverage とも明示的な未処理とも記録されなかった入力）である．coverage と未処理区間は重複させず，終了時に未取得分が残れば `unaccounted_input` を追加する．
 - `input_gap` は別の意味を持つ．`start`／`startSample` は実際に受け取ったサンプル列上の境界，`missingSeconds` はその境界で失われた実時間の見積もりである．欠落した音声はサンプル列に存在しないため，偽の `end`／`endSample` 区間へ変換しない．`reason` は固定値 `capture_loss` で，0.25秒以上の空きを検出した場合に記録する．
-- `end` の `status` は `complete`・`stopped`・`failed` のいずれか，`reason` は固定値である．`complete` は全入力が coverage または明示的な未処理区間で説明できることだけを意味し，全入力が coverage の場合だけ `input_processed`，未処理入力を伴う場合は `unprocessed_input` になる．`stopped` は `user_stop`，失敗は `asr_worker_failure`，`translator_failure`，`asr_worker_unavailable`，`translator_unavailable`，`input_unavailable`，`storage_failure`，`processing_failure` などの固定 reason を使う．終了イベントに自由文 `message` は保存せず，詳細な診断はローカルファイルだけに残す．
-- `--machine-readable` は保存付きヘッドレス実行専用の端末出力モードである．stdout は `protocol:"jimaku-machine-readable"`，`version:1`，`provider:"jimaku"`，ライフサイクル `state`，不透明な `session` ID，終了時の `status`／`reason` と秒数・件数だけを持つ1行JSONに限る．発話本文，訳文，backend の自由文，保存先パスは stdout／stderr に出さない．backend の stderr と詳細エラーはセッション内の `backend-diagnostics.log`／`error.txt` にだけ記録する．
-- 機密会議用の保存先は起動前に親フォルダへ `.<保存先名>.confidential` を置く．通常の `watch` と `reprocess` はこの印，セッション内の `.confidential`，または `jimaku-providers` 配下を検出すると子セッションも含めて拒否する．これは誤操作を防ぐための確認であり，同一ユーザーによるファイルの直接閲覧は制限しない．
+- `end` の `status` は `complete`・`stopped`・`failed` のいずれか，`reason` は固定値である．`complete` は全入力が coverage または明示的な未処理区間で説明できることだけを意味し，全入力が coverage の場合だけ `input_processed`，未処理入力を伴う場合は `unprocessed_input` になる．`stopped` は `SIGINT`・`SIGTERM` や端末終了時の `SIGHUP` による `user_stop`，失敗は `asr_worker_failure`，`translator_failure`，`asr_worker_unavailable`，`translator_unavailable`，`input_unavailable`，`storage_failure`，`processing_failure`，復旧時の `unexpected_termination` などの固定 reason を使う．終了イベントに自由文 `message` は保存せず，詳細な診断はローカルファイルだけに残す．
+- 保存付きヘッドレス実行や復旧で `--machine-readable` を指定できる．stdout は `protocol:"jimaku-machine-readable"`，`version:1`，`provider:"jimaku"`，ライフサイクル `state`，不透明な `session` ID，終了時の `status`／`reason` と秒数・件数だけを持つ1行JSONに限る．発話本文，訳文，backend の自由文，保存先パスは stdout／stderr に出さない．backend の stderr と詳細エラーはセッション内の `backend-diagnostics.log`／`error.txt` にだけ記録する．
+- 機密会議用の保存先は起動前に親フォルダへ `.<保存先名>.confidential` を置く．通常の `watch`，`export`，`recover`，`reprocess` はこの印，セッション内の `.confidential`，または `jimaku-providers` 配下を検出すると子セッションも含めて拒否する．これは誤操作を防ぐための確認であり，同一ユーザーによるファイルの直接閲覧は制限しない．
 - `reprocess` は終了済みの録音を使い，`reprocessed/<id>/` に別の発話記録を作る．元の言語・翻訳先・認識エンジン・話者分離設定を引き継ぎ，コマンドのオプションで上書きできる．出力パスは標準エラーに表示する．
 
 ### Cohere で録音全体から再文字起こし

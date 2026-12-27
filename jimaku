@@ -15,12 +15,12 @@ app="$JIMAKU_STATE/jimaku.app"
 app_bin="$app/Contents/MacOS/jimaku"
 cohere_worker="$app/Contents/Resources/cohere_asr_worker.py"
 if [ "$is_source_repo" -eq 1 ]; then
-    cohere_metadata="$script_dir/runtime/cohere_model.py"
-    speech_runtime="$script_dir/runtime/speech_runtime.py"
+    runtime_dir="$script_dir/runtime"
 else
-    cohere_metadata="$app/Contents/Resources/cohere_model.py"
-    speech_runtime="$app/Contents/Resources/speech_runtime.py"
+    runtime_dir="$app/Contents/Resources"
 fi
+cohere_metadata="$runtime_dir/cohere_model.py"
+speech_runtime="$runtime_dir/speech_runtime.py"
 whisper_revision=a8d002cfd879315632a579e73f0148d06959de36
 whisper_source_path="src/whisper-$(printf '%.12s' "$whisper_revision")"
 plamo_required_files='config.json
@@ -55,6 +55,8 @@ jimaku --list-output-devices   List local audio outputs and stable UIDs
 jimaku --list-input-devices    List audio inputs, channel counts and stable UIDs
 jimaku duplex --help           Synchronize two inputs on one 16 kHz timeline
 jimaku watch DIRECTORY [--cursor BYTES] [--wait SECONDS] [--limit COUNT]
+jimaku export DIRECTORY [--format text|srt|vtt] [--content both|source|translation] [--output NEW_FILE]
+jimaku recover DIRECTORY [--copy-to NEW_DIRECTORY] [--json | --machine-readable]
 jimaku reprocess DIRECTORY [--engine whispercpp|cohere|speechcpp] [--from auto|en|ja]
        [--to auto|en|ja|off] [--speakers|--no-speakers] [--json] [--timing]
        [--machine-readable] [--whole-file] [--cohere-transcript-mode verbatim|clean]
@@ -493,7 +495,7 @@ case "${1:-}" in
         ;;
     turns)
         shift
-        exec python3 -B "$(dirname "$cohere_metadata")/turn_taking.py" "$@"
+        exec python3 -B "$runtime_dir/turn_taking.py" "$@"
         ;;
     separate)
         shift
@@ -501,13 +503,25 @@ case "${1:-}" in
         if [ ! -x "$python" ]; then python="$JIMAKU_STATE/python/bin/python"; fi
         if [ ! -x "$python" ]; then python=python3; fi
         export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
-        exec "$python" -B "$(dirname "$cohere_metadata")/separate.py" "$@"
+        exec "$python" -B "$runtime_dir/separate.py" "$@"
         ;;
     watch)
         shift
-        exec python3 "$app/Contents/Resources/session_watch.py" "$@"
+        if [ ! -r "$runtime_dir/session_watch.py" ]; then
+            printf '%s\n' 'jimaku: Run ./jimaku setup from the source directory first.' >&2
+            exit 1
+        fi
+        exec python3 -B "$runtime_dir/session_watch.py" "$@"
         ;;
-    reprocess)
+    export)
+        shift
+        if [ ! -r "$runtime_dir/session_export.py" ]; then
+            printf '%s\n' 'jimaku: Run ./jimaku setup from the source directory first.' >&2
+            exit 1
+        fi
+        exec python3 -B "$runtime_dir/session_export.py" "$@"
+        ;;
+    recover|reprocess)
         launch "$@"
         ;;
     doctor)
@@ -516,12 +530,12 @@ case "${1:-}" in
             speech_status=$(python3 -B "$speech_runtime" status "$JIMAKU_STATE")
         fi
         voice_status='{}'
-        voice_model="$(dirname "$cohere_metadata")/voice_model.py"
+        voice_model="$runtime_dir/voice_model.py"
         if [ -r "$voice_model" ]; then
             voice_status=$(python3 -B "$voice_model" "$JIMAKU_STATE" status)
         fi
         separation_status='{}'
-        separation_model="$(dirname "$cohere_metadata")/separation_model.py"
+        separation_model="$runtime_dir/separation_model.py"
         if [ -r "$separation_model" ]; then
             separation_status=$(python3 -B "$separation_model" "$JIMAKU_STATE" status)
         fi
