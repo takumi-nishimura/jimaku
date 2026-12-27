@@ -260,6 +260,28 @@ jimaku --translate-final-only       # Translate only finalized captions to reduc
 - `block` は `side` ごとに数え，`start` と `end` は元の入力の秒数で表す．発話順に並べるときは時刻を使う．`replyAudio` には混合音の `mixture`，分離音の `separated`，先行話者の音を引いた `residual` のいずれかを出す．
 - 終了時の `isolation.unattributedReplies` に認識に渡した件数 `attempted`，字幕になった件数 `emitted`，単音として除いた件数 `rejectedTones` を出す．`unassignedSamples` と分離の診断値は，未確定字幕への振り分け前の値である．
 
+#### 次の発話を使って返事の話者を更新する（実験用）
+
+単独の短い返事をすぐに読み，話者の推定を後から受け取りたいときは，`--speaker-context` と `--unattributed-replies` に `--resolve-replies` を加える．既定は無効．単一入力の `duplex --json` で使える．
+
+```sh
+./jimaku duplex --shared-file mix.wav --local-reference me.wav --peer-reference other.wav \
+    --engine speechcpp --speech-model cohere-transcribe-2.0-nano \
+    --speaker-context --unattributed-replies ja --resolve-replies --json
+```
+
+例えば，0.50〜1.34秒の「お願いします」を先に `side: "unknown"` の字幕として出す．続く2.04〜4.66秒の発話を含めて分離した結果も同じ登録者を支持すれば，次のような更新を1回だけ出す．
+
+```json
+{"speakerUpdate":{"side":"unknown","block":1,"revision":1},"estimatedSide":"local","estimated":true,"sourceOnly":true,"anchor":{"start":32640,"end":74560}}
+```
+
+- 受け手は `speakerUpdate` の `side`，`block`，`revision` の3項目で元の字幕を探し，表示上の話者だけに `estimatedSide`（`local` または `peer`）を反映する．元のキーは保持する．両方向の通常字幕にも同じ番号があり得る．
+- `anchor` は根拠にした次の発話の範囲を，元の入力の16 kHzサンプル番号で示す（`end` は含まない）．更新行に `caption` は付かない．原文は再送せず，推定後も翻訳履歴や読み上げに入れない．終了時の `isolation.unattributedReplies.resolved` は更新を出した件数である．
+- 候補は長さ1.5秒以内で発声が計0.5秒以上ある混合音の返事1件だけ．録音上でその終了から0.4〜2秒後に始まる次の発話に，計1.5秒以上の発声と末尾の無音を含む2秒以上の分離区間が必要になる．途中に短い発話を挟んだときも，それより先の発話とは結び付けない．
+- 参照順を替えた2回の話者判定と分離結果が両区間で同じ登録者を支持し，次の発話の分離時に過去の返事も同じ側に残ることを確かめる．既存の判定と最長5秒の分離履歴を再利用するため，この更新用にモデルを追加で実行しない．
+- 短すぎる返事，分離音や残りの音から取り出した返事，強制分割した区間や判定が一致しない場合は更新しない．更新を待たずに元の字幕を表示し，通知がなければ未確定のままにする．似た声を取り違える可能性があるため，本人確認には使えない．
+
 ### 訳文を読み上げる
 
 入力と翻訳は従来のモデルを使える．読み上げは明示的に `--speak` を付けたときだけ有効になる．まずファイルで出力と内容を確かめる．
