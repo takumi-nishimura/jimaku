@@ -5,7 +5,7 @@ import JimakuCore
 /// revision numbers and interruption decisions independent across speakers.
 @MainActor
 final class TranslationChannel {
-    enum Side: String, Encodable {
+    enum Side: String, Codable {
         case local, peer
 
         var listener: Side { self == .local ? .peer : .local }

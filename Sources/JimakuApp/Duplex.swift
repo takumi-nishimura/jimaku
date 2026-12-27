@@ -19,6 +19,8 @@ struct DuplexOptions {
     optional diarization model (setup-speakers). Shared input only.
     --unattributed-replies auto|ja|en keeps brief replies as source-only captions
     with side "unknown", including brief unassigned voices. Shared --json only.
+    --resolve-replies can emit a later speakerUpdate for an isolated reply.
+    Requires --speaker-context and --unattributed-replies. No text is repeated.
     --system captures system playback. --peer-pid captures only one playing process.
     Use headphones to avoid acoustic echo.
     --pcm writes raw stereo PCM16LE at 16 kHz to stdout, local then peer.
@@ -58,7 +60,8 @@ struct DuplexOptions {
     }
 
     init(_ arguments: [String]) throws {
-        let flags: Set<String> = ["--mic", "--system", "--pcm", "--suppress-bleed", "--shared-mic", "--speaker-context"]
+        let flags: Set<String> = ["--mic", "--system", "--pcm", "--suppress-bleed", "--shared-mic",
+                                  "--speaker-context", "--resolve-replies"]
         let values: Set<String> = ["--local-input", "--peer-input", "--local-file", "--peer-file",
                                    "--local-channel", "--peer-channel", "--seconds", "--peer-pid",
                                    "--shared-input", "--shared-file", "--shared-channel",
@@ -108,9 +111,14 @@ struct DuplexOptions {
             throw JimakuError("--suppress-bleed は2本のマイクまたはファイル専用です．")
         }
         let a = options["--local-input"], b = options["--peer-input"]
+        let context = options["--speaker-context"] != nil
+        let resolve = options["--resolve-replies"] != nil
+        if resolve && (!context || options["--unattributed-replies"] == nil) {
+            throw JimakuError("--resolve-replies には --speaker-context と --unattributed-replies が必要です．")
+        }
         let shared = ["--shared-mic", "--shared-input", "--shared-file"].filter { options[$0] != nil }
         if !shared.isEmpty || options["--local-reference"] != nil || options["--peer-reference"] != nil ||
-            options["--shared-channel"] != nil || options["--speaker-context"] != nil {
+            options["--shared-channel"] != nil || context {
             let incompatible = ["--local-file", "--peer-file", "--mic", "--system", "--peer-pid",
                                 "--local-input", "--peer-input", "--local-channel", "--peer-channel",
                                 "--local-gain-db", "--peer-gain-db", "--suppress-bleed",
@@ -131,7 +139,7 @@ struct DuplexOptions {
                 }
                 ids.append(id)
             }
-            references = IsolationReferences(local: x, peer: y, speakerContext: options["--speaker-context"] != nil)
+            references = IsolationReferences(local: x, peer: y, speakerContext: context, resolveReplies: resolve)
             let channel = try number("--shared-channel", maximum: 65_535)
             if let source {
                 guard channel == nil else { throw JimakuError("--shared-channel はマイク専用です．") }
@@ -351,7 +359,8 @@ final class DuplexRun {
             replyRecognizer = asr
             try await asr.waitUntilReady()
             if interrupted { throw CancellationError() }
-            isolation.unattributed = UnattributedReplies(recognizer: asr, language: options.source)
+            isolation.unattributed = UnattributedReplies(recognizer: asr, language: options.source,
+                                                        resolveReplies: self.options.references?.resolveReplies == true)
         }
         guard let left = local.session, let right = peer.session else {
             throw JimakuError("双方向通訳の準備が完了しなかった．")

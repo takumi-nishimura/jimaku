@@ -13,19 +13,62 @@ final class UnattributedReplies {
         let caption: Caption
     }
 
+    struct CaptionKey: Encodable {
+        let side = "unknown"
+        let block: Int
+        let revision: Int
+    }
+
+    /// A label for an existing source caption. It cannot be played or translated.
+    struct SpeakerUpdate: Encodable {
+        let speakerUpdate: CaptionKey
+        let estimatedSide: TranslationChannel.Side
+        let estimated = true
+        let sourceOnly = true
+        let anchor: IsolationSpan
+    }
+
     struct Statistics: Encodable {
         var attempted = 0
         var emitted = 0
         var rejectedTones = 0
+        var resolved: Int?
+    }
+
+    private struct Pending {
+        let key: CaptionKey
+        let span: Range<Int>
+        let side: TranslationChannel.Side
     }
 
     private let recognizer: any LanguageDetectingSpeechRecognizer & LanguageDetectionResetting
     private let fixed: CaptionLanguage?
+    private let resolveReplies: Bool
+    private var pending: Pending?
     private(set) var statistics = Statistics()
 
-    init(recognizer: any LanguageDetectingSpeechRecognizer & LanguageDetectionResetting, language: String) {
+    init(recognizer: any LanguageDetectingSpeechRecognizer & LanguageDetectionResetting, language: String,
+         resolveReplies: Bool = false) {
         self.recognizer = recognizer
         fixed = CaptionLanguage(rawValue: language)
+        self.resolveReplies = resolveReplies
+        if resolveReplies { statistics.resolved = 0 }
+    }
+
+    /// Consume the opportunity on the next speech window, even on abstention.
+    /// During quiet, expire it on the committed sample clock, never wall time.
+    func advance(through end: Int, speech: Bool, link: ReplyLink?) -> SpeakerUpdate? {
+        guard let previous = pending else { return nil }
+        guard speech else {
+            if end - previous.span.upperBound > 2 * AudioPair.rate { pending = nil }
+            return nil
+        }
+        pending = nil
+        guard let link, previous.span.lowerBound == link.start, previous.span.upperBound == link.end,
+              previous.side == link.side else { return nil }
+        statistics.resolved? += 1
+        return SpeakerUpdate(speakerUpdate: previous.key, estimatedSide: link.side,
+                             anchor: IsolationSpan(start: link.anchorStart, end: link.anchorEnd))
     }
 
     /// A single stable sinusoid obeys x[n-k] + x[n+k] = c * x[n].
@@ -46,7 +89,7 @@ final class UnattributedReplies {
         return power > 0 && neighbors - product * product / power < 0.0001 * power
     }
 
-    func transcribe(_ audio: ReplyAudio, overlaps: [IsolationSpan]? = nil) async throws -> Update? {
+    func transcribe(_ audio: ReplyAudio, overlaps: [IsolationSpan]? = nil, projection: AudioPair? = nil) async throws -> Update? {
         if Self.singleTone(audio.samples) {
             statistics.rejectedTones += 1
             return nil
@@ -63,6 +106,11 @@ final class UnattributedReplies {
         let language = fixed ?? result.language
         let caption = Caption.recording(block: block, span: audio.span, source: text, language: language)
         statistics.emitted += 1
+        if resolveReplies, audio.origin == .mixture, overlaps == nil, let projection,
+           projection.start == audio.start, (8_000...24_000).contains(audio.samples.count),
+           projection.local.count >= audio.samples.count + 6_400, let side = projection.soleProjection {
+            pending = Pending(key: CaptionKey(block: caption.block, revision: caption.revision), span: audio.span, side: side)
+        }
         return Update(replyAudio: audio.origin, threeWayOverlap: overlaps, from: language, caption: caption)
     }
 }

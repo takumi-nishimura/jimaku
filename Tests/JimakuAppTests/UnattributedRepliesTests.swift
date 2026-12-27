@@ -85,6 +85,61 @@ final class UnattributedRepliesTests: XCTestCase {
     }
 
     @MainActor
+    func testLaterEvidenceOnlyUpdatesTheOriginalCaptionKeyOnce() async throws {
+        let recognizer = ReplyRecognizer([.init(text: "お願いします", language: .japanese)])
+        let captions = UnattributedReplies(recognizer: recognizer, language: "ja", resolveReplies: true)
+        let voice = syllable(9_600)
+        let quiet = [Float](repeating: 0, count: 6_400)
+        let pair = AudioPair(start: 640, local: [Float](repeating: 0, count: 16_000), peer: voice + quiet)
+        let original = try await captions.transcribe(ReplyAudio(start: 640, samples: voice), projection: pair)
+        XCTAssertEqual(original?.side, "unknown")
+        XCTAssertEqual(original?.caption.source, "お願いします")
+        XCTAssertNil(captions.advance(through: 20_000, speech: false, link: nil))
+        let link = ReplyLink(start: 640, end: 10_240, side: .peer, anchorStart: 20_000, anchorEnd: 52_000)
+        let event = try XCTUnwrap(captions.advance(through: 58_400, speech: true, link: link))
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(event)) as? [String: Any])
+        let target = try XCTUnwrap(json["speakerUpdate"] as? [String: Any])
+        XCTAssertEqual(target["side"] as? String, "unknown")
+        XCTAssertEqual(target["block"] as? Int, original?.caption.block)
+        XCTAssertEqual(target["revision"] as? Int, original?.caption.revision)
+        XCTAssertEqual(json["estimatedSide"] as? String, "peer")
+        XCTAssertEqual(json["estimated"] as? Bool, true)
+        XCTAssertEqual(json["sourceOnly"] as? Bool, true)
+        XCTAssertEqual(json["anchor"] as? [String: Int], ["start": 20_000, "end": 52_000])
+        XCTAssertEqual(Set(json.keys), ["speakerUpdate", "estimatedSide", "estimated", "sourceOnly", "anchor"])
+        XCTAssertNil(captions.advance(through: 96_000, speech: true, link: link))
+        XCTAssertEqual(captions.statistics.emitted, 1)
+        XCTAssertEqual(captions.statistics.resolved, 1)
+        let windows = await recognizer.windows
+        XCTAssertEqual(windows.count, 1)
+    }
+
+    @MainActor
+    func testStaleUnpublishedOrMismatchedRepliesStayUnknown() async throws {
+        let voice = syllable(8_000)
+        let pair = AudioPair(start: 0, local: voice + [Float](repeating: 0, count: 6_400),
+                             peer: [Float](repeating: 0, count: 14_400))
+        let link = ReplyLink(start: 0, end: 8_000, side: .local, anchorStart: 20_000, anchorEnd: 52_000)
+        for reason in ["disabled", "empty", "intervening", "expired", "span", "speaker", "separated", "overlap"] {
+            let answer = reason == "empty" ? "[silence]" : "なるほど"
+            let recognizer = ReplyRecognizer([.init(text: answer, language: .japanese)])
+            let captions = UnattributedReplies(recognizer: recognizer, language: "auto", resolveReplies: reason != "disabled")
+            let audio = ReplyAudio(start: 0, samples: voice, origin: reason == "separated" ? .separated : .mixture)
+            let overlaps = reason == "overlap" ? [IsolationSpan(start: 0, end: 3_200)] : nil
+            _ = try await captions.transcribe(audio, overlaps: overlaps, projection: pair)
+            if reason == "intervening" || reason == "expired" {
+                XCTAssertNil(captions.advance(through: reason == "expired" ? 40_320 : 18_240,
+                                              speech: reason == "intervening", link: nil))
+            }
+            let first = ReplyLink(start: 0, end: reason == "span" ? 8_320 : 8_000,
+                                  side: reason == "speaker" ? .peer : .local, anchorStart: 20_000, anchorEnd: 52_000)
+            XCTAssertNil(captions.advance(through: 58_400, speech: true, link: first), reason)
+            XCTAssertNil(captions.advance(through: 96_000, speech: true, link: link), reason)
+            XCTAssertEqual(captions.statistics.resolved, reason == "disabled" ? nil : 0)
+        }
+    }
+
+    @MainActor
     func testFixedLanguageDoesNotImplyIdentity() async throws {
         let recognizer = ReplyRecognizer([.init(text: "わかりました", language: nil)])
         let captions = UnattributedReplies(recognizer: recognizer, language: "ja")

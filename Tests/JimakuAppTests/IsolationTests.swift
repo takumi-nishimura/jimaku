@@ -29,6 +29,12 @@ final class IsolationTests: XCTestCase {
         XCTAssertEqual(fixed.translation?.replies?.speech?.model, .haas)
         XCTAssertEqual(fixed.translation?.replies?.source, "ja")
         XCTAssertNil(fixed.translation?.replies?.target)
+        XCTAssertEqual(fixed.references?.resolveReplies, false)
+        let review = ["--shared-mic", "--speaker-context", "--resolve-replies"] + options
+        XCTAssertTrue(try XCTUnwrap(DuplexOptions(review + brief).references).resolveReplies)
+        XCTAssertThrowsError(try DuplexOptions(review))
+        XCTAssertThrowsError(try DuplexOptions(["--shared-mic", "--resolve-replies"] + options + brief))
+        XCTAssertThrowsError(try DuplexOptions(review + brief + ["--resolve-replies"]))
         XCTAssertThrowsError(try DuplexOptions(["--mic", "--system", "--json"] + brief))
         XCTAssertThrowsError(try DuplexOptions(["--shared-mic", "--pcm"] + Array(options.dropLast()) + brief))
         XCTAssertThrowsError(try DuplexOptions(["--shared-mic"] + options + ["--unattributed-replies", "de"]))
@@ -66,6 +72,51 @@ final class IsolationTests: XCTestCase {
                                       "pcm": "", "held": [], "checks": [], "windows": 0, "forced": 0]
         message.merge(values) { _, new in new }
         return try JSONDecoder().decode(IsolationCursor.Message.self, from: JSONSerialization.data(withJSONObject: message))
+    }
+
+    func testReplyLinksRequireNegotiationAndTwoBoundedNonoverlappingSpans() throws {
+        let config: [String: Any] = ["adjustments": [], "threeWayOverlap": [], "residualReplies": []]
+        var legacy = IsolationCursor(speakerContext: true, residualReplies: true)
+        var cursor = IsolationCursor(speakerContext: true, residualReplies: true, resolveReplies: true)
+        XCTAssertThrowsError(try cursor.accept(record(config), inputCount: 1, final: false))
+        var row = config
+        row["replyLinks"] = []
+        XCTAssertThrowsError(try legacy.accept(record(row), inputCount: 1, final: false))
+        for i in 0..<37 {
+            row["seq"] = i
+            row["start"] = cursor.received
+            row["count"] = i == 12 ? 16_640 : 0
+            row["windows"] = i == 12 ? 1 : 0
+            row["pcm"] = Data(count: i == 12 ? 16_640 * 4 : 0).base64EncodedString()
+            _ = try cursor.accept(record(row), inputCount: 1_280, final: false)
+        }
+        row["seq"] = 37
+        row["count"] = 32_000
+        row["windows"] = 1
+        var pcm = Data(count: 32_000 * 4)
+        for i in 0..<25_600 { pcm[4 * i] = 1 }
+        row["pcm"] = pcm.base64EncodedString()
+        let link: [String: Any] = ["start": 0, "end": 10_240, "side": "local",
+                                    "anchorStart": 16_640, "anchorEnd": 42_240]
+        for change: [String: Any] in [
+            ["start": -1], ["end": 20_000], ["end": 10_560], ["end": 7_680],
+            ["anchorStart": 16_320], ["anchorEnd": 40_640], ["anchorEnd": Int.max],
+            ["side": "unknown"], ["side": "peer"]
+        ] {
+            row["replyLinks"] = [link.merging(change) { _, new in new }]
+            XCTAssertThrowsError(try cursor.accept(record(row), inputCount: 1_280, final: false))
+        }
+        row["replyLinks"] = [link, link]
+        XCTAssertThrowsError(try cursor.accept(record(row), inputCount: 1_280, final: false))
+        row["replyLinks"] = [link]
+        for change: [String: Any] in [
+            ["forced": 1], ["windows": 0], ["threeWayOverlap": [["start": 16_640, "end": 20_000]]],
+            ["residualReplies": [["start": 16_640, "end": 20_000]]]
+        ] {
+            let invalid = row.merging(change) { _, new in new }
+            XCTAssertThrowsError(try cursor.accept(record(invalid), inputCount: 1_280, final: false))
+        }
+        XCTAssertNotNil(try cursor.accept(record(row), inputCount: 1_280, final: false))
     }
 
     func testFlushKeepsInterleavingAndHeldPositions() throws {
