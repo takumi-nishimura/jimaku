@@ -19,7 +19,8 @@ struct DuplexOptions {
     optional diarization model (setup-speakers). Shared input only.
     --unattributed-replies auto|ja|en keeps brief replies as source-only captions
     with side "unknown", including brief unassigned voices. Shared --json only.
-    --resolve-replies can emit a later speakerUpdate for an isolated reply.
+    --resolve-replies can label an isolated reply using the preceding or next
+    long turn. A separate speakerUpdate always follows the source caption.
     Requires --speaker-context and --unattributed-replies. No text is repeated.
     --system captures system playback. --peer-pid captures only one playing process.
     Use headphones to avoid acoustic echo.

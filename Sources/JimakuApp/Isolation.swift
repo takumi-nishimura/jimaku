@@ -49,6 +49,8 @@ struct ReplyLink: Decodable {
     let side: TranslationChannel.Side
     let anchorStart: Int
     let anchorEnd: Int
+
+    var usesPreviousTurn: Bool { anchorEnd <= start }
 }
 
 extension AudioPair {
@@ -88,6 +90,7 @@ struct IsolationCursor {
     private var recent: [IsolationCheck] = []
     private var adjustments: [IsolationCheck] = []
     private var overlaps: [IsolationSpan] = []
+    private var previousAnchor: (span: IsolationSpan, side: TranslationChannel.Side)?
 
     private let residualReplies: Bool
     private let resolveReplies: Bool
@@ -135,16 +138,27 @@ struct IsolationCursor {
             guard received <= span.start, span.start < span.end, span.end <= received + count,
                   (1_920...24_000).contains(span.end - span.start) else { throw error }
         }
+        let isolated = windows == 1 && forced == 0 && message.residualReplies?.isEmpty == true
+            && message.threeWayOverlap?.isEmpty == true
         if let link = message.replyLinks?.first {
-            guard windows == 1, forced == 0, message.residualReplies?.isEmpty == true,
-                  message.threeWayOverlap?.isEmpty == true, count >= 2 * AudioPair.rate,
-                  !link.side.includesRecovery(message.adjustments),
-                  0 <= link.start, link.start < link.end, link.end <= received,
+            guard isolated, !link.side.includesRecovery(message.adjustments),
+                  0 <= link.start, link.start < link.end, link.end <= received + count,
                   (8_000...24_000).contains(link.end - link.start),
-                  (6_400...32_000).contains(received - link.end),
-                  link.anchorStart == received, link.anchorEnd > received + 24_000,
-                  link.anchorEnd <= received + count - 6_400, link.anchorEnd <= received + 8 * AudioPair.rate
-            else { throw error }
+                  0 <= link.anchorStart, link.anchorStart < link.anchorEnd, link.anchorEnd <= received + count,
+                  (24_001...8 * AudioPair.rate).contains(link.anchorEnd - link.anchorStart) else { throw error }
+            if link.usesPreviousTurn {
+                // The short separator sees two seconds of history, of which
+                // at least half a second must belong to the preceding turn.
+                guard link.start == received, link.end <= received + count - 6_400,
+                      (6_400...24_000).contains(link.start - link.anchorEnd),
+                      let previousAnchor, previousAnchor.side == link.side,
+                      previousAnchor.span == IsolationSpan(start: link.anchorStart, end: link.anchorEnd)
+                else { throw error }
+            } else {
+                guard count >= 2 * AudioPair.rate, link.anchorStart == received,
+                      (6_400...32_000).contains(received - link.end),
+                      link.anchorEnd <= received + count - 6_400 else { throw error }
+            }
         }
         for (spans, changed) in [(checks, false), (message.adjustments ?? [], true)] {
             var previous = received
@@ -198,6 +212,14 @@ struct IsolationCursor {
         }
         let pair = AudioPair(start: received, local: local, peer: peer)
         if let link = message.replyLinks?.first, link.side != pair.soleProjection { throw error }
+        if resolveReplies && windows > 0 {
+            previousAnchor = nil
+            if isolated, let check = checks.first, check.start == received,
+               let side = pair.soleProjection, !side.includesRecovery(message.adjustments) {
+                // A natural recheck includes exactly 400 ms of closing quiet.
+                previousAnchor = (IsolationSpan(start: check.start, end: check.end - 6_400), side)
+            }
+        }
         submitted += inputCount
         sequence += 1
         ended = final
@@ -302,7 +324,7 @@ final class IsolationWorker {
         let hello = try await request(["type": "configure", "local": references.local.path, "peer": references.peer.path,
                                        "speakerContext": references.speakerContext, "residualReplies": residualReplies,
                                        "resolveReplies": references.resolveReplies])
-        let version = references.resolveReplies ? 7 : (residualReplies ? 6 : (references.speakerContext ? 5 : 2))
+        let version = references.resolveReplies ? 8 : (residualReplies ? 6 : (references.speakerContext ? 5 : 2))
         guard hello.type == "ready", hello.version == version,
               hello.rate == AudioPair.rate else {
             let hint = references.speakerContext ? " --speaker-context には setup-speakers も必要です．" : ""
@@ -334,8 +356,8 @@ final class IsolationWorker {
                 data.append(10)
                 try FileHandle.standardOutput.write(contentsOf: data)
             }
-            if let update = unattributed.advance(through: cursor.received, speech: reply.windows == 1,
-                                                  link: reply.replyLinks?.first) {
+            let link = reply.replyLinks?.first
+            if let update = unattributed.advance(through: cursor.received, speech: reply.windows == 1, link: link) {
                 try emit(update)
             }
             output = routed.pair
@@ -346,6 +368,9 @@ final class IsolationWorker {
                 if let update = try await unattributed.transcribe(audio, overlaps: overlaps,
                                                                   projection: isolated ? projection : nil) {
                     try emit(update)
+                    if let link, link.usesPreviousTurn, let label = unattributed.resolve(link) {
+                        try emit(label)
+                    }
                 }
             }
         }

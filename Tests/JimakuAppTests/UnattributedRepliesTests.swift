@@ -115,6 +115,35 @@ final class UnattributedRepliesTests: XCTestCase {
     }
 
     @MainActor
+    func testEarlierEvidenceCanLabelOnlyAnEmittedReplyAndConsumesTheLaterOpportunity() async throws {
+        let link = ReplyLink(start: 39_680, end: 49_920, side: .local, anchorStart: 0, anchorEnd: 25_600)
+        let later = ReplyLink(start: link.start, end: link.end, side: .local, anchorStart: 60_800, anchorEnd: 92_800)
+        let voice = syllable(10_240)
+        let pair = AudioPair(start: link.start, local: voice + [Float](repeating: 0, count: 6_400),
+                             peer: [Float](repeating: 0, count: 16_640))
+        for text in ["お願いします", "[silence]"] {
+            let recognizer = ReplyRecognizer([.init(text: text, language: .japanese)])
+            let captions = UnattributedReplies(recognizer: recognizer, language: "ja", resolveReplies: true)
+            XCTAssertNil(captions.advance(through: 56_320, speech: true, link: link))
+            let original = try await captions.transcribe(ReplyAudio(start: pair.start, samples: voice), projection: pair)
+            let update = captions.resolve(link)
+            if text == "[silence]" {
+                XCTAssertNil(original)
+                XCTAssertNil(update)
+            } else {
+                XCTAssertEqual(original?.side, "unknown")
+                XCTAssertEqual(update?.speakerUpdate.block, original?.caption.block)
+                XCTAssertEqual(update?.estimatedSide, .local)
+                XCTAssertEqual(update?.anchor, IsolationSpan(start: 0, end: 25_600))
+            }
+            XCTAssertNil(captions.resolve(link))
+            XCTAssertNil(captions.advance(through: 99_200, speech: true, link: later))
+            XCTAssertEqual(captions.statistics.resolved, original == nil ? 0 : 1)
+            XCTAssertEqual(captions.statistics.attempted, 1)
+        }
+    }
+
+    @MainActor
     func testStaleUnpublishedOrMismatchedRepliesStayUnknown() async throws {
         let voice = syllable(8_000)
         let pair = AudioPair(start: 0, local: voice + [Float](repeating: 0, count: 6_400),

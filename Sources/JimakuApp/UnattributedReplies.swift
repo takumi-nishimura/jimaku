@@ -58,13 +58,22 @@ final class UnattributedReplies {
     /// Consume the opportunity on the next speech window, even on abstention.
     /// During quiet, expire it on the committed sample clock, never wall time.
     func advance(through end: Int, speech: Bool, link: ReplyLink?) -> SpeakerUpdate? {
-        guard let previous = pending else { return nil }
         guard speech else {
-            if end - previous.span.upperBound > 2 * AudioPair.rate { pending = nil }
+            if let pending, end - pending.span.upperBound > 2 * AudioPair.rate { self.pending = nil }
             return nil
         }
+        guard let link, !link.usesPreviousTurn else {
+            pending = nil
+            return nil
+        }
+        return resolve(link)
+    }
+
+    /// For preceding evidence, call this only after writing the source caption.
+    func resolve(_ link: ReplyLink) -> SpeakerUpdate? {
+        guard let previous = pending else { return nil }
         pending = nil
-        guard let link, previous.span.lowerBound == link.start, previous.span.upperBound == link.end,
+        guard previous.span.lowerBound == link.start, previous.span.upperBound == link.end,
               previous.side == link.side else { return nil }
         statistics.resolved? += 1
         return SpeakerUpdate(speakerUpdate: previous.key, estimatedSide: link.side,

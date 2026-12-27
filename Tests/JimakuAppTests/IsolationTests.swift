@@ -119,6 +119,50 @@ final class IsolationTests: XCTestCase {
         XCTAssertNotNil(try cursor.accept(record(row), inputCount: 1_280, final: false))
     }
 
+    func testPriorAnchorMustBeTheLastCompleteWindowOnTheSameChannel() throws {
+        func packet(_ cursor: IsolationCursor, count: Int = 0, speech: Bool = false,
+                    peer: Bool = false, extra: [String: Any] = [:]) throws -> IsolationCursor.Message {
+            var pcm = Data(count: count * 4)
+            if speech {
+                for i in 0..<(count - 6_400) { pcm[4 * i + (peer ? 2 : 0)] = 64 }
+            }
+            var row: [String: Any] = ["seq": cursor.sequence, "start": cursor.received, "count": count,
+                                      "windows": speech ? 1 : 0, "pcm": pcm.base64EncodedString(),
+                                      "adjustments": [], "threeWayOverlap": [], "residualReplies": [], "replyLinks": []]
+            row.merge(extra) { _, new in new }
+            return try record(row)
+        }
+        var base = IsolationCursor(speakerContext: true, residualReplies: true, resolveReplies: true)
+        for _ in 0..<24 { _ = try base.accept(packet(base), inputCount: 1_280, final: false) }
+        for scenario in ["quiet", "intervening", "forced", "different", "unverified", "overlap"] {
+            var cursor = base
+            var info: [String: Any] = ["checks": [["start": 0, "end": 32_000, "local": 0, "peer": 0]]]
+            if scenario == "unverified" { info["checks"] = [] }
+            if scenario == "forced" { info["forced"] = 1 }
+            if scenario == "overlap" { info["threeWayOverlap"] = [["start": 0, "end": 3_200]] }
+            let first = try packet(cursor, count: 32_000, speech: true, peer: scenario == "different", extra: info)
+            _ = try cursor.accept(first, inputCount: 1_280, final: false)
+            for _ in 0..<5 { _ = try cursor.accept(packet(cursor), inputCount: 1_280, final: false) }
+            let gap = try packet(cursor, count: 7_680, speech: scenario == "intervening")
+            _ = try cursor.accept(gap, inputCount: 1_280, final: false)
+            for _ in 0..<12 { _ = try cursor.accept(packet(cursor), inputCount: 1_280, final: false) }
+            let link: [String: Any] = ["start": 39_680, "end": 49_920, "side": "local",
+                                       "anchorStart": 0, "anchorEnd": 25_600]
+            func reply(_ changes: [String: Any] = [:]) throws -> IsolationCursor.Message {
+                let value = link.merging(changes) { _, new in new }
+                return try packet(cursor, count: 16_640, speech: true, extra: ["replyLinks": [value]])
+            }
+            if scenario == "quiet" {
+                for edits in [["anchorStart": 320], ["anchorEnd": 25_280], ["end": Int.max], ["start": 39_360]] {
+                    XCTAssertThrowsError(try cursor.accept(reply(edits), inputCount: 1_280, final: false))
+                }
+                XCTAssertNotNil(try cursor.accept(reply(), inputCount: 1_280, final: false))
+            } else {
+                XCTAssertThrowsError(try cursor.accept(reply(), inputCount: 1_280, final: false), scenario)
+            }
+        }
+    }
+
     func testFlushKeepsInterleavingAndHeldPositions() throws {
         var cursor = IsolationCursor()
         XCTAssertNil(try cursor.accept(record(), inputCount: 2, final: false))

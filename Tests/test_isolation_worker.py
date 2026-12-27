@@ -48,7 +48,7 @@ class IsolationProtocolTests(unittest.TestCase):
                     resolve_replies=True,
                 ),
             )
-        self.assertEqual(events, [dict(type="ready", version=7, rate=16000)])
+        self.assertEqual(events, [dict(type="ready", version=8, rate=16000)])
 
     def test_residual_reply_requires_explicit_context_and_support(self):
         for row in (
@@ -115,13 +115,24 @@ class StreamingTests(unittest.TestCase):
 
         self.np = np
 
-    def reply_sequence(self, lengths, *, enabled=True, modify=None, packet=iso.PACKET):
+    def reply_sequence(
+        self, lengths, *, enabled=True, modify=None, packet=iso.PACKET, match=None
+    ):
         np = self.np
         calls = []
         windows = []
 
-        def separate(x, *, tails=None):
+        def separate(x, *, tails=None, on_match=None):
             calls.append(len(x))
+            if on_match:
+                voice = np.array([1.0, 0])
+                edges = np.flatnonzero(np.diff(np.r_[False, x != 0, False]))
+                for i, (a, b) in enumerate(edges.reshape(-1, 2)):
+                    args = (a, b, 0, voice, voice)
+                    if match:
+                        args = match(i, args)
+                    if args:
+                        on_match(*args)
             return np.stack((x, np.zeros_like(x))), []
 
         def refine(
@@ -151,6 +162,62 @@ class StreamingTests(unittest.TestCase):
         ]
         rows.append(worker.push(b"", final=True))
         return calls, windows, rows
+
+    def test_prior_speech_labels_the_current_reply_only_once_and_without_more_calls(
+        self,
+    ):
+        lengths = [-11, 101, -30, 29, -25, 95, -20]
+        for packet in (iso.PACKET, 487):
+            before = self.reply_sequence(lengths, enabled=False, packet=packet)
+            after = self.reply_sequence(lengths, packet=packet)
+            self.assertEqual(before[:2], after[:2])
+            links = []
+            for old, new in zip(before[2], after[2], strict=True):
+                for link in new.pop("replyLinks"):
+                    self.assertEqual(link["start"], new["start"])
+                    links.append(link)
+                self.assertEqual(old, new)
+            self.assertEqual(
+                links,
+                [
+                    dict(
+                        start=142 * iso.FRAME,
+                        end=171 * iso.FRAME,
+                        side="local",
+                        anchorStart=11 * iso.FRAME,
+                        anchorEnd=112 * iso.FRAME,
+                    )
+                ],
+            )
+
+    def test_order_alone_never_confirms_a_reply_and_a_later_anchor_can_still_help(self):
+        other = self.np.array([0.0, 1.0])
+        for match in (
+            lambda i, v: None if i else v,
+            lambda i, v: (*v[:3], other, v[4]) if i else v,
+            lambda i, v: (*v[:4], other) if i else v,
+            lambda i, v: (v[0], v[1], 1, *v[3:]) if i else v,
+            lambda i, v: (v[0], v[0] + iso.FRAME, *v[2:]) if not i else v,
+        ):
+            _, _, rows = self.reply_sequence([95, -25, 31, -25, 95, -20], match=match)
+            links = [link for row in rows for link in row["replyLinks"]]
+            self.assertEqual([x["anchorStart"] for x in links], [176 * iso.FRAME])
+
+    def test_prior_speech_requires_an_intact_adjacent_anchor_and_enough_of_its_tail(
+        self,
+    ):
+        for lengths in [
+            [90, -85, 31, -25],
+            [90, -23, 8, -25, 31, -25],
+            [90, -25, 24, -25],
+            [90, -25, 31],
+            [405, -25, 31, -25],
+            [77, -25, 31, -25],
+            [90, -25, 96, -25],
+        ]:
+            with self.subTest(lengths=lengths):
+                _, _, rows = self.reply_sequence(lengths)
+                self.assertFalse(any(row["replyLinks"] for row in rows))
 
     def test_joint_history_confirms_exactly_one_earlier_span_without_extra_inference(
         self,

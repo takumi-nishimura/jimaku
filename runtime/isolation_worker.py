@@ -14,6 +14,7 @@ from pathlib import Path
 if __package__:
     from .separate import (
         FRAME,
+        MIN_SIMILARITY,
         RATE,
         SIDES,
         Separator,
@@ -26,6 +27,7 @@ if __package__:
 else:
     from separate import (
         FRAME,
+        MIN_SIMILARITY,
         RATE,
         SIDES,
         Separator,
@@ -79,14 +81,40 @@ class ReplyCandidate:
     end: int
     side: int
 
+    @property
+    def brief(self):
+        return self.end - self.start <= BRIEF * FRAME
+
 
 class ReplyReview:
     """Check the preceding utterance again inside the new separation window."""
 
-    def __init__(self):
+    def __init__(self, *, compare_previous=False):
+        self.compare_previous = compare_previous
+        self.continuity = None
         self.history = None
         self.past = None
         self.evidence = None
+
+    @staticmethod
+    def matching_side(matches, boundary):
+        """Compare two regions identified separately in one short-window pass."""
+        if len(matches) != 2:
+            return None
+        before, after = sorted(matches, key=lambda m: m[0])
+        a, b, side, projected, raw = before
+        c, d, other, next_projected, next_raw = after
+        # The separator's grid can precede the current onset by one frame.
+        if (
+            side != other
+            or b > boundary
+            or c < boundary - FRAME
+            or min(b - a, d - max(c, boundary)) < 25 * FRAME
+            or not projected @ next_projected >= MIN_SIMILARITY
+            or not raw @ next_raw >= MIN_SIMILARITY
+        ):
+            return None
+        return side
 
     @staticmethod
     def exclusive(audio, tracks, side):
@@ -132,12 +160,12 @@ class ReplyReview:
         )
 
     def link(self, previous, current, start):
-        """Map a complete short span into the history, including its onset shift."""
+        """Verify the preceding span on the current pass, accounting for the onset shift."""
         if (
             previous is None
             or current is None
             or current.side != previous.side
-            or current.end - current.start <= BRIEF * FRAME
+            or previous.brief == current.brief
             or not QUIET * FRAME <= current.start - previous.end <= CONTEXT
             or self.history is None
             or self.past is None
@@ -145,18 +173,25 @@ class ReplyReview:
             return None
         offset = len(self.past) - start
         a, b = previous.start + offset, previous.end + offset
+        if current.brief:
+            # Only a tail of the earlier long turn fits in the two-second
+            # history. Neither adjacency nor a single merged match is enough.
+            a = max(0, a)
+            if self.continuity != current.side or b - a < 25 * FRAME:
+                return None
         if (
             a < 0
             or b > len(self.past)
             or not self.exclusive(self.past[a:b], self.history[:, a:b], current.side)
         ):
             return None
+        reply, anchor = (current, previous) if current.brief else (previous, current)
         return dict(
-            start=previous.start,
-            end=previous.end,
+            start=reply.start,
+            end=reply.end,
             side=SIDES[current.side],
-            anchorStart=current.start,
-            anchorEnd=current.end,
+            anchorStart=anchor.start,
+            anchorEnd=anchor.end,
         )
 
 
@@ -175,6 +210,12 @@ def resolve(separate, signal, prefix, count, *, refine=None, review=None):
             candidate = np.zeros((2, len(source)), dtype=np.float32)
             result, _ = separate(source, tails=candidate)
             endings.append(candidate[:, first : first + count])
+        elif review is not None and review.compare_previous:
+            # Keep the embeddings local to this call. Only the agreed side
+            # survives, and no extra embedding or separation is requested.
+            matches = []
+            result, _ = separate(source, on_match=lambda *m: matches.append(m))
+            review.continuity = review.matching_side(matches, first)
         else:
             result, _ = separate(source)
         if (
@@ -182,7 +223,7 @@ def resolve(separate, signal, prefix, count, *, refine=None, review=None):
             or not np.isfinite(result).all()
         ):
             raise ValueError("bad output")
-        if review is not None and skip == 0 and count >= LONG_WINDOW:
+        if review is not None and skip == 0:
             # The primary pass already saw both utterances. Do not run it again.
             review.history = result[:, :first]
             review.past = signal[:first]
@@ -240,7 +281,7 @@ class Utterances:
         self.refine = refine
         self.residual_replies = residual_replies
         self.resolve_replies = resolve_replies
-        self.previous_reply = None
+        self.previous = None
         self.continuing = False
         self.context = b""
         self.pending = bytearray()
@@ -271,19 +312,22 @@ class Utterances:
             self.scanned = 0
             self.quiet = 0
             review = None
+            brief = count <= (BRIEF + QUIET) * FRAME
             if (
                 self.resolve_replies
                 and speech
                 and ended
                 and not self.continuing
-                and (
-                    count <= (BRIEF + QUIET) * FRAME or self.previous_reply is not None
-                )
+                and (brief or count >= LONG_WINDOW)
             ):
-                review = ReplyReview()
+                review = ReplyReview(
+                    compare_previous=(
+                        brief and self.previous is not None and not self.previous.brief
+                    )
+                )
             self.continuing = speech and not ended
             if speech:
-                previous_reply, self.previous_reply = self.previous_reply, None
+                previous, self.previous = self.previous, None
                 signal, prefix = aligned(self.context, data, ended=ended)
 
                 def refine(current, tracks, views, tails, retry):
@@ -312,14 +356,14 @@ class Utterances:
                         residuals.append(
                             dict(start=self.start + first, end=self.start + stop)
                         )
-                    previous = 0
+                    overlap_end = 0
                     for first, stop in overlaps:
-                        if not previous <= first < stop <= count:
+                        if not overlap_end <= first < stop <= count:
                             raise ValueError("bad overlap interval")
                         three_way.append(
                             dict(start=self.start + first, end=self.start + stop)
                         )
-                        previous = stop
+                        overlap_end = stop
                     if (
                         updated.shape != tracks.shape
                         or not np.isfinite(updated).all()
@@ -330,13 +374,13 @@ class Utterances:
                         candidate = review.candidate(
                             self.start, current, updated, views
                         )
-                        if (
-                            candidate
-                            and candidate.end - candidate.start <= BRIEF * FRAME
-                        ):
-                            self.previous_reply = candidate
-                        elif link := review.link(previous_reply, candidate, self.start):
+                        link = review.link(previous, candidate, self.start)
+                        if link:
                             links.append(link)
+                        # A long anchor may support both neighbors. An already
+                        # labeled reply must never be offered a second time.
+                        if candidate and not (link and candidate.brief):
+                            self.previous = candidate
                     if updated is not tracks:
                         before = pcm16(tracks)
                         changed = (pcm16(updated) != before).sum(axis=1)
@@ -395,8 +439,8 @@ class Utterances:
                 output.extend(bytes(count * 4))
             self.context = (self.context + data)[-LONG_CONTEXT * 2 :]
             self.start += count
-            if self.previous_reply and self.start - self.previous_reply.end > CONTEXT:
-                self.previous_reply = None
+            if self.previous and self.start - self.previous.end > CONTEXT:
+                self.previous = None
 
         while len(self.pending) >= (self.scanned + FRAME) * 2:
             frame = samples(self.pending[2 * self.scanned : 2 * (self.scanned + FRAME)])
@@ -486,7 +530,7 @@ def serve(stream, emit, initialize=load):
         raise ValueError("residual replies unavailable")
     if processor.resolve_replies != resolve_replies:
         raise ValueError("delayed attribution unavailable")
-    version = 7 if resolve_replies else 6 if residuals else 5 if enabled else 2
+    version = 8 if resolve_replies else 6 if residuals else 5 if enabled else 2
     emit(dict(type="ready", version=version, rate=RATE))
     seq = 0
     while True:
