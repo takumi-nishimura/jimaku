@@ -117,6 +117,23 @@ class ReplyCaptions(unittest.TestCase):
         self.assertEqual(counts["duplicateReply"]["neither"], 1)
         self.assertEqual(counts["retained"]["afterOnly"], 1)
 
+    def test_short_primary_and_reply_can_both_be_unassigned(self):
+        prior = caption("peer", "Please continue.")
+        primary = dict(side="unknown", sourceOnly=True, caption=prior[0]["caption"])
+        reply = dict(
+            side="unknown", sourceOnly=True, caption=caption(block=2)[0]["caption"]
+        )
+        counts = score([sample()], prior, [primary, reply], unattributed=True)["counts"]
+        self.assertEqual(counts["primaryMatch"]["beforeOnly"], 1)
+        self.assertEqual(counts["primaryRetained"]["both"], 1)
+        self.assertEqual(counts["retained"]["afterOnly"], 1)
+        duplicate = score([sample()], prior, prior + [primary], unattributed=True)[
+            "counts"
+        ]
+        self.assertEqual(duplicate["primaryRetained"]["beforeOnly"], 1)
+        solo = score([sample(gap=None)], [], [reply], unattributed=True)["counts"]
+        self.assertNotIn("primaryRetained", solo)
+
     def test_primary_voice_cannot_count_as_the_absent_reply(self):
         first = caption("peer", "Please continue.")
         false = caption(recovered=True)

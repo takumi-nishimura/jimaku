@@ -164,13 +164,8 @@ def outcomes(case, events, *, unattributed=False):
             if e["from"] == language
         )
 
-    language = case["language"]
-    primary = "en" if language == "ja" else "ja"
-    gap = case["gap"]
-    expected = units(case["word"], language)
-    match = units(text(language), language) == expected
-    if unattributed:
-        exact = [units(r, language) == expected for r in replies]
+    def coverage(language, expected, joined):
+        exact = sum(units(r, language) == expected for r in replies)
         # A reply split across blocks may match when joined. Joining two
         # identical replies, however, must not conceal a repeated caption.
         individual = sum(
@@ -178,21 +173,30 @@ def outcomes(case, events, *, unattributed=False):
             for e in events
             if e["from"] == language
         )
-        duplicates = max(int(match), individual) + sum(exact) > 1
-        retained = (match or any(exact)) and not duplicates
+        duplicates = max(int(joined), individual) + exact > 1
+        return (joined or exact > 0) and not duplicates, duplicates, exact > 0
+
+    language = case["language"]
+    primary = "en" if language == "ja" else "ja"
+    gap = case["gap"]
+    expected = units(case["word"], language)
+    match = units(text(language), language) == expected
+    if unattributed:
+        retained, duplicates, anonymous = coverage(language, expected, match)
         yield "retained", retained
         yield "duplicateReply", duplicates
-        yield "unattributedMatch", any(exact)
+        yield "unattributedMatch", anonymous
         yield "unattributedText", bool(replies)
         yield "extraUnattributed", len(replies) > 1
         yield "enrolledRetained" if case["enrolled"] else "outsiderRetained", retained
         if gap is not None and gap < 0:
             yield "overlapRetained", retained
     if gap is not None:
-        yield (
-            "primaryMatch",
-            units(text(primary), primary) == units(case["primary"], primary),
-        )
+        sentence = units(case["primary"], primary)
+        assigned = units(text(primary), primary) == sentence
+        yield "primaryMatch", assigned
+        if unattributed:
+            yield "primaryRetained", coverage(primary, sentence, assigned)[0]
     if case["enrolled"]:
         yield "match", match
         yield (
