@@ -256,7 +256,7 @@ jimaku --translate-final-only       # Translate only finalized captions to reduc
 {"side":"unknown","sourceOnly":true,"replyAudio":"mixture","from":"ja","caption":{"stage":"final","block":1,"revision":1,"start":11.4,"end":11.58,"sourceLanguage":"ja","source":"はい。","translationComplete":false}}
 ```
 
-- `sourceOnly: true` のときは訳文の後続通知を待たない．`to` は付かず，両側の認識・翻訳履歴と読み上げには入らない．認識できなければ字幕を作らない．自動判定で言語が分からない場合は `from` と `sourceLanguage` も省略する．
+- `sourceOnly: true` のときは訳文の後続通知を待たない．`to` は付かず，両側の認識・翻訳履歴と読み上げには入らない．翻訳に使う履歴が変わるため，後続の原文が同じでも訳語が変わることがある．認識できなければ字幕を作らない．自動判定で言語が分からない場合は `from` と `sourceLanguage` も省略する．
 - `block` は `side` ごとに数え，`start` と `end` は元の入力の秒数で表す．発話順に並べるときは時刻を使う．`replyAudio` には混合音の `mixture`，分離音の `separated`，先行話者の音を引いた `residual` のいずれかを出す．
 - 終了時の `isolation.unattributedReplies` に認識に渡した件数 `attempted`，字幕になった件数 `emitted`，単音として除いた件数 `rejectedTones` を出す．`unassignedSamples` と分離の診断値は，未確定字幕への振り分け前の値である．
 
