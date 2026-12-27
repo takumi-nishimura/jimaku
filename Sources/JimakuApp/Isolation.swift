@@ -78,6 +78,15 @@ struct IsolationCursor {
         let threeWayOverlap: [IsolationSpan]?
         let residualReplies: [IsolationSpan]?
         let replyLinks: [ReplyLink]?
+        let pendingReply: IsolationSpan?
+
+        /// A successful preceding match and a pending next-turn match are exclusive.
+        var reviewableReply: IsolationSpan? {
+            if let link = replyLinks?.first, link.usesPreviousTurn {
+                return IsolationSpan(start: link.start, end: link.end)
+            }
+            return pendingReply
+        }
     }
 
     private(set) var sequence = 0
@@ -140,6 +149,11 @@ struct IsolationCursor {
         }
         let isolated = windows == 1 && forced == 0 && message.residualReplies?.isEmpty == true
             && message.threeWayOverlap?.isEmpty == true
+        if let span = message.pendingReply {
+            guard isolated, message.replyLinks?.isEmpty == true, span.start == received,
+                  span.start < span.end, span.end <= received + count - 6_400,
+                  (8_000...24_000).contains(span.end - span.start) else { throw error }
+        }
         if let link = message.replyLinks?.first {
             guard isolated, !link.side.includesRecovery(message.adjustments),
                   0 <= link.start, link.start < link.end, link.end <= received + count,
@@ -212,6 +226,9 @@ struct IsolationCursor {
         }
         let pair = AudioPair(start: received, local: local, peer: peer)
         if let link = message.replyLinks?.first, link.side != pair.soleProjection { throw error }
+        if message.pendingReply != nil {
+            guard let side = pair.soleProjection, !side.includesRecovery(message.adjustments) else { throw error }
+        }
         if resolveReplies && windows > 0 {
             previousAnchor = nil
             if isolated, let check = checks.first, check.start == received,
@@ -324,7 +341,7 @@ final class IsolationWorker {
         let hello = try await request(["type": "configure", "local": references.local.path, "peer": references.peer.path,
                                        "speakerContext": references.speakerContext, "residualReplies": residualReplies,
                                        "resolveReplies": references.resolveReplies])
-        let version = references.resolveReplies ? 8 : (residualReplies ? 6 : (references.speakerContext ? 5 : 2))
+        let version = references.resolveReplies ? 9 : (residualReplies ? 6 : (references.speakerContext ? 5 : 2))
         guard hello.type == "ready", hello.version == version,
               hello.rate == AudioPair.rate else {
             let hint = references.speakerContext ? " --speaker-context には setup-speakers も必要です．" : ""
@@ -361,12 +378,13 @@ final class IsolationWorker {
                 try emit(update)
             }
             output = routed.pair
-            let isolated = routed.replies.count == 1 && reply.forced == 0 && reply.residualReplies?.isEmpty == true
             for audio in routed.replies {
                 let rate = Double(AudioPair.rate)
                 let overlaps = cursor.threeWayOverlap(start: Double(audio.start) / rate, end: Double(audio.span.upperBound) / rate)
+                let review = routed.replies.count == 1
+                    && reply.reviewableReply == IsolationSpan(start: audio.start, end: audio.span.upperBound)
                 if let update = try await unattributed.transcribe(audio, overlaps: overlaps,
-                                                                  projection: isolated ? projection : nil) {
+                                                                  projection: review ? projection : nil) {
                     try emit(update)
                     if let link, link.usesPreviousTurn, let label = unattributed.resolve(link) {
                         try emit(label)

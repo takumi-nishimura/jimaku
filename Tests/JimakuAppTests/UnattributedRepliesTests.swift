@@ -76,6 +76,7 @@ final class UnattributedRepliesTests: XCTestCase {
         let json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(XCTUnwrap(b))) as? [String: Any]
         XCTAssertEqual(json?["side"] as? String, "unknown")
         XCTAssertEqual(json?["sourceOnly"] as? Bool, true)
+        XCTAssertNil(json?["speakerUpdatePossible"])
         XCTAssertNil(json?["to"])
         XCTAssertNil(json?["synthesis"])
         let caption = try XCTUnwrap(json?["caption"] as? [String: Any])
@@ -94,6 +95,7 @@ final class UnattributedRepliesTests: XCTestCase {
         let original = try await captions.transcribe(ReplyAudio(start: 640, samples: voice), projection: pair)
         XCTAssertEqual(original?.side, "unknown")
         XCTAssertEqual(original?.caption.source, "お願いします")
+        XCTAssertEqual(original?.speakerUpdatePossible, true)
         XCTAssertNil(captions.advance(through: 20_000, speech: false, link: nil))
         let link = ReplyLink(start: 640, end: 10_240, side: .peer, anchorStart: 20_000, anchorEnd: 52_000)
         let event = try XCTUnwrap(captions.advance(through: 58_400, speech: true, link: link))
@@ -132,6 +134,7 @@ final class UnattributedRepliesTests: XCTestCase {
                 XCTAssertNil(update)
             } else {
                 XCTAssertEqual(original?.side, "unknown")
+                XCTAssertEqual(original?.speakerUpdatePossible, true)
                 XCTAssertEqual(update?.speakerUpdate.block, original?.caption.block)
                 XCTAssertEqual(update?.estimatedSide, .local)
                 XCTAssertEqual(update?.anchor, IsolationSpan(start: 0, end: 25_600))
@@ -140,6 +143,29 @@ final class UnattributedRepliesTests: XCTestCase {
             XCTAssertNil(captions.advance(through: 99_200, speech: true, link: later))
             XCTAssertEqual(captions.statistics.resolved, original == nil ? 0 : 1)
             XCTAssertEqual(captions.statistics.attempted, 1)
+        }
+    }
+
+    @MainActor
+    func testDefinitiveUnknownNeverWaitsForOrAcceptsALaterLabel() async throws {
+        for reason in ["brief", "notRetained", "separated", "residual", "overlap"] {
+            let recognizer = ReplyRecognizer([.init(text: "はい", language: .japanese)])
+            let captions = UnattributedReplies(recognizer: recognizer, language: "ja", resolveReplies: true)
+            let sound = syllable(reason == "brief" ? 7_680 : 8_000)
+            let origin: ReplyAudio.Origin = reason == "residual" ? .residual : reason == "separated" ? .separated : .mixture
+            let audio = ReplyAudio(start: 0, samples: sound, origin: origin)
+            let pair = AudioPair(start: 0, local: sound + [Float](repeating: 0, count: 6_400),
+                                 peer: [Float](repeating: 0, count: sound.count + 6_400))
+            let overlaps = reason == "overlap" ? [IsolationSpan(start: 0, end: 3_200)] : nil
+            let result = try await captions.transcribe(audio, overlaps: overlaps, projection: reason == "notRetained" ? nil : pair)
+            let json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(XCTUnwrap(result))) as? [String: Any]
+            XCTAssertEqual(json?["side"] as? String, "unknown", reason)
+            XCTAssertEqual(json?["speakerUpdatePossible"] as? Bool, false, reason)
+            XCTAssertNil(json?["estimatedSide"])
+            XCTAssertEqual(result?.caption.source, "はい")
+            let link = ReplyLink(start: 0, end: sound.count, side: .local, anchorStart: 16_000, anchorEnd: 48_000)
+            XCTAssertNil(captions.advance(through: 54_400, speech: true, link: link), reason)
+            XCTAssertEqual(captions.statistics.resolved, 0)
         }
     }
 

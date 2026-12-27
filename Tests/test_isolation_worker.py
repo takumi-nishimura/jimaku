@@ -48,7 +48,7 @@ class IsolationProtocolTests(unittest.TestCase):
                     resolve_replies=True,
                 ),
             )
-        self.assertEqual(events, [dict(type="ready", version=8, rate=16000)])
+        self.assertEqual(events, [dict(type="ready", version=9, rate=16000)])
 
     def test_residual_reply_requires_explicit_context_and_support(self):
         for row in (
@@ -227,13 +227,17 @@ class StreamingTests(unittest.TestCase):
             before = self.reply_sequence(lengths, enabled=False, packet=packet)
             after = self.reply_sequence(lengths, packet=packet)
             self.assertEqual(before[:2], after[:2])
-            links = []
+            links, pending = [], []
             for previous, current in zip(before[2], after[2], strict=True):
+                if span := current.pop("pendingReply", None):
+                    self.assertEqual(span["start"], current["start"])
+                    pending.append(span)
                 updates = current.pop("replyLinks")
                 if updates:
                     self.assertEqual(current["start"], 73 * iso.FRAME)
                 links.extend(updates)
                 self.assertEqual(previous, current)
+            self.assertEqual(pending, [dict(start=11 * iso.FRAME, end=41 * iso.FRAME)])
             self.assertEqual(
                 links,
                 [
@@ -246,6 +250,24 @@ class StreamingTests(unittest.TestCase):
                     )
                 ],
             )
+
+    def test_pending_reply_depends_on_voiced_frames_and_agreement_not_duration(self):
+        def conflict(index, review, views, tracks):
+            review.evidence[1, :, 2] = 1
+
+        for lengths, modify, expected in [
+            ([24, -30], None, []),
+            ([12, -5, 12, -30], None, []),
+            ([25, -30], conflict, []),
+            ([25, -30], None, [dict(start=0, end=25 * iso.FRAME)]),
+            ([30], None, []),
+        ]:
+            with self.subTest(lengths=lengths, modify=modify):
+                _, _, rows = self.reply_sequence(lengths, modify=modify)
+                self.assertEqual(
+                    [r["pendingReply"] for r in rows if "pendingReply" in r], expected
+                )
+                self.assertFalse(any(r["replyLinks"] for r in rows))
 
     def test_delayed_attribution_abstains_on_weak_history_or_an_intervening_turn(self):
         def conflict(index, review, views, tracks):

@@ -8,6 +8,7 @@ final class UnattributedReplies {
         let side = "unknown"
         let sourceOnly = true
         let replyAudio: ReplyAudio.Origin
+        let speakerUpdatePossible: Bool?
         let threeWayOverlap: [IsolationSpan]?
         let from: CaptionLanguage?
         let caption: Caption
@@ -120,6 +121,8 @@ final class UnattributedReplies {
            projection.local.count >= audio.samples.count + 6_400, let side = projection.soleProjection {
             pending = Pending(key: CaptionKey(block: caption.block, revision: caption.revision), span: audio.span, side: side)
         }
-        return Update(replyAudio: audio.origin, threeWayOverlap: overlaps, from: language, caption: caption)
+        return Update(replyAudio: audio.origin,
+                      speakerUpdatePossible: resolveReplies ? pending?.key.block == block : nil,
+                      threeWayOverlap: overlaps, from: language, caption: caption)
     }
 }

@@ -119,6 +119,37 @@ final class IsolationTests: XCTestCase {
         XCTAssertNotNil(try cursor.accept(record(row), inputCount: 1_280, final: false))
     }
 
+    func testPendingIntervalRequiresOneCompleteUnrecoveredReply() throws {
+        var cursor = IsolationCursor(speakerContext: true, residualReplies: true, resolveReplies: true)
+        let config: [String: Any] = ["adjustments": [], "threeWayOverlap": [], "residualReplies": [], "replyLinks": []]
+        for i in 0..<11 {
+            let empty = try record(config.merging(["seq": i]) { _, new in new })
+            _ = try cursor.accept(empty, inputCount: 1_280, final: false)
+        }
+        var pcm = Data(count: 14_400 * 4)
+        for i in 0..<8_000 { pcm[4 * i] = 64 }
+        var row = config
+        row["seq"] = 11
+        row["windows"] = 1
+        row["count"] = 14_400
+        row["pcm"] = pcm.base64EncodedString()
+        row["pendingReply"] = ["start": 0, "end": 8_000]
+        for edit: [String: Any] in [
+            ["pendingReply": ["start": 0, "end": 7_999]],
+            ["pendingReply": ["start": 0, "end": 8_001]],
+            ["pendingReply": ["start": -1, "end": 8_000]],
+            ["forced": 1], ["windows": 0], ["pcm": Data(count: pcm.count).base64EncodedString()],
+            ["threeWayOverlap": [["start": 0, "end": 3_200]]],
+            ["adjustments": [["start": 0, "end": 14_400, "local": 8_000, "peer": 0, "localRecovered": true]]]
+        ] {
+            let bad = try record(row.merging(edit) { _, new in new })
+            XCTAssertThrowsError(try cursor.accept(bad, inputCount: 320, final: false))
+        }
+        let message = try record(row)
+        XCTAssertEqual(message.reviewableReply, IsolationSpan(start: 0, end: 8_000))
+        XCTAssertNotNil(try cursor.accept(message, inputCount: 320, final: false))
+    }
+
     func testPriorAnchorMustBeTheLastCompleteWindowOnTheSameChannel() throws {
         func packet(_ cursor: IsolationCursor, count: Int = 0, speech: Bool = false,
                     peer: Bool = false, extra: [String: Any] = [:]) throws -> IsolationCursor.Message {
@@ -156,7 +187,9 @@ final class IsolationTests: XCTestCase {
                 for edits in [["anchorStart": 320], ["anchorEnd": 25_280], ["end": Int.max], ["start": 39_360]] {
                     XCTAssertThrowsError(try cursor.accept(reply(edits), inputCount: 1_280, final: false))
                 }
-                XCTAssertNotNil(try cursor.accept(reply(), inputCount: 1_280, final: false))
+                let message = try reply()
+                XCTAssertEqual(message.reviewableReply, IsolationSpan(start: 39_680, end: 49_920))
+                XCTAssertNotNil(try cursor.accept(message, inputCount: 1_280, final: false))
             } else {
                 XCTAssertThrowsError(try cursor.accept(reply(), inputCount: 1_280, final: false), scenario)
             }

@@ -455,6 +455,14 @@ class Utterances:
         if final and self.pending:
             speech = self.quiet > 0 or np.mean(samples(self.pending) ** 2) > 0.002**2
             commit(len(self.pending) // 2, speech)
+        # Announce a newly retained reply once, never its tentative identity.
+        # A preceding-turn match already carries the interval in replyLinks.
+        review = {}
+        if self.resolve_replies:
+            review["replyLinks"] = links
+            pending = self.previous
+            if pending and pending.brief and pending.start >= start:
+                review["pendingReply"] = dict(start=pending.start, end=pending.end)
         return dict(
             start=start,
             count=self.start - start,
@@ -464,7 +472,7 @@ class Utterances:
             windows=windows,
             forced=forced,
             **({"residualReplies": residuals} if self.residual_replies else {}),
-            **({"replyLinks": links} if self.resolve_replies else {}),
+            **review,
             **(
                 {"adjustments": adjustments, "threeWayOverlap": three_way}
                 if self.refine is not None
@@ -530,7 +538,7 @@ def serve(stream, emit, initialize=load):
         raise ValueError("residual replies unavailable")
     if processor.resolve_replies != resolve_replies:
         raise ValueError("delayed attribution unavailable")
-    version = 8 if resolve_replies else 6 if residuals else 5 if enabled else 2
+    version = 9 if resolve_replies else 6 if residuals else 5 if enabled else 2
     emit(dict(type="ready", version=version, rate=RATE))
     seq = 0
     while True:

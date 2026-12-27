@@ -20,7 +20,8 @@ struct DuplexOptions {
     --unattributed-replies auto|ja|en keeps brief replies as source-only captions
     with side "unknown", including brief unassigned voices. Shared --json only.
     --resolve-replies can label an isolated reply using the preceding or next
-    long turn. A separate speakerUpdate always follows the source caption.
+    long turn. A speakerUpdate can follow only when the source caption has
+    speakerUpdatePossible: true. Otherwise the speaker stays unknown.
     Requires --speaker-context and --unattributed-replies. No text is repeated.
     --system captures system playback. --peer-pid captures only one playing process.
     Use headphones to avoid acoustic echo.
