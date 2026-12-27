@@ -2,11 +2,38 @@
 
 import argparse
 import json
+import os
+import stat
 import time
 from pathlib import Path
+from typing import BinaryIO
 
 
-def watch(directory: Path, cursor: int, wait: float, limit: int) -> dict:
+def open_session_file(path: Path) -> BinaryIO:
+    """Do not follow an individual file into a reserved session or wait on a FIFO."""
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("Expected a regular private session file")
+        return os.fdopen(descriptor, "rb")
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def read_session_object(path: Path) -> dict:
+    with open_session_file(path) as handle:
+        data = handle.read((1 << 20) + 1)
+    if len(data) > 1 << 20:
+        raise ValueError("Oversized session metadata")
+    value = json.loads(data)
+    if not isinstance(value, dict):
+        raise ValueError("Invalid session metadata")
+    return value
+
+
+def ordinary_session(directory: Path) -> tuple[Path, dict]:
     directory = directory.resolve(strict=True)
     for path in (directory, *directory.parents):
         if not path.name:
@@ -22,17 +49,22 @@ def watch(directory: Path, cursor: int, wait: float, limit: int) -> dict:
             except FileNotFoundError:
                 continue
             raise ValueError("This recording is reserved for local minutes")
-    metadata = json.loads((directory / "session.json").read_bytes())
+    metadata = read_session_object(directory / "session.json")
     schema = metadata["schema"]
     if type(schema) is not int or not (
         (schema == 1 and "provider" not in metadata)
         or (schema == 2 and metadata.get("provider") == "jimaku")
     ):
         raise ValueError("Unsupported session schema")
+    return directory, metadata
+
+
+def watch(directory: Path, cursor: int, wait: float, limit: int) -> dict:
+    directory, metadata = ordinary_session(directory)
     deadline = time.monotonic() + wait
     terminal = directory / "end.json"
     events = []
-    with (directory / "events.jsonl").open("rb") as journal:
+    with open_session_file(directory / "events.jsonl") as journal:
         if cursor > journal.seek(0, 2):
             raise ValueError("Cursor extends beyond the journal")
         if cursor:
