@@ -41,6 +41,7 @@ Live captions and two-way English–Japanese translation for macOS
 
 字幕・録音・通訳
   jimaku live [--mic]           ライブ字幕と日英翻訳．引数なしの jimaku と同じ
+  jimaku live --mic --speakers  マイクの字幕に「自分」や「話者1」を表示
   jimaku record [DIR] [--mic]   音声と字幕を保存し，停止後に自動で再文字起こし
   jimaku duplex --help          2人の音声を分けて双方向に通訳する方法を確認
 
@@ -90,10 +91,15 @@ command_help() {
     case "$1" in
         live)
             cat <<'USAGE'
-jimaku live [--mic | --file AUDIO] [--save [DIRECTORY] [--speakers]]
+jimaku live [--mic | --file AUDIO] [--speakers [--no-profile]] [--save [DIRECTORY]]
   ライブ字幕と翻訳．既定では保存しない．--save は字幕を保存する．
   音声も残すには jimaku record，翻訳を止めるには --to off を使う．
   例  jimaku live --mic --from ja --to en
+      jimaku live --mic --speakers --to off
+  --speakers      字幕に「話者1」「話者2」などを表示．声の登録や保存は不要．
+                  登録した声と一致した発話は「自分」，交替や重なりは「複数」と表示．
+  --no-profile    本人照合と話者番号の再確認を省き，匿名で表示．
+  --headless で --speakers を使うときは --save が必要．保存する話者区間は匿名．
   ファイルでの速度計測  --file AUDIO --benchmark realtime|offline
   連携用  [--machine-readable] は --save が必要．標準出力は状態通知だけになる．
 USAGE
@@ -101,15 +107,16 @@ USAGE
         record)
             cat <<'USAGE'
 jimaku record [DIRECTORY] [--mic | --file AUDIO] [--speakers | --no-speakers]
-              [--no-reprocess | --no-profile]
+              [--no-reprocess] [--no-profile]
   例  jimaku record --mic
       jimaku record ./meeting --mic --speakers
       jimaku record ./lecture --no-reprocess
   翻訳は既定でオフ．保存先を省略すると ~/Jimaku/sessions/ 配下の日時名を使う．
   Ctrl+C で録音を閉じ，元の記録を残して1回だけ再処理する．もう一度押すと再処理を中止．
   --no-reprocess  録音とライブ字幕だけを保存
-  --no-profile    再処理時に登録した声と照合しない
-  --speakers      録音中から匿名話者を推定．--no-speakers で話者推定と照合を無効化
+  --no-profile    本人照合と録音中の話者番号の再確認を省く
+  --speakers      録音中の字幕にも話者を表示し，匿名の話者区間を保存
+  --no-speakers   話者推定と照合を無効化
   再処理結果は2番目の Session: に表示した reprocessed/<id>/ に保存する．
   読み出し例  jimaku session export ./meeting --reprocessed --output meeting.txt
 USAGE
@@ -166,6 +173,7 @@ jimaku voice tts register --file WAV --transcript TEXT_FILE
 jimaku voice tts status                英語読み上げ用の参照先を確認
 jimaku voice tts forget                参照先の登録を解除．元のファイルは残る
   voice register はファイルを省くとマイクを30秒間使用する．照合用の登録と読み上げ用の登録は別．
+  登録後は jimaku live --mic --speakers で自分の発話に「自分」と表示する．
 USAGE
             ;;
         duplex)

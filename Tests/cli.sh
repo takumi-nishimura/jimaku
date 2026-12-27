@@ -62,6 +62,8 @@ forwarded=$(printf 'launched\n<--file>\n<%s>\n<--check-audio>' "$file")
 expect "$forwarded" --file "$file" --check-audio
 expect "$(printf 'launched\n<--mic>')" --mic
 expect "$(printf 'launched\n<--mic>')" live --mic
+expect "$(printf 'launched\n<--mic>\n<--speakers>')" live --mic --speakers
+expect "$(printf 'launched\n<--speakers>\n<--no-profile>')" live --speakers --no-profile
 expect "$(printf 'launched\n<--draft-model>\n<base>')" --draft-model base
 expect "$(printf 'launched\n<--engine>\n<cohere>')" --engine cohere
 expect "$(printf 'launched\n<--engine>\n<cohere>\n<--draft-model>\n<nano>')" \
@@ -115,6 +117,7 @@ expect "$("$cli" help setup)" setup speech --help
 expect "$("$cli" help dev)" dev check --help
 "$cli" --help | grep -Fqx 'Live captions and two-way English–Japanese translation for macOS'
 "$cli" live --help | grep -Fq -- '[--draft-model MODEL]'
+"$cli" live --help | grep -Fq -- '[--speakers [--no-profile]] [--save [DIRECTORY]]'
 "$cli" live --help | grep -Fq -- '[--engine whispercpp|cohere|speechcpp]'
 "$cli" record --help | grep -Fq -- '[--cohere-transcript-mode verbatim|clean]'
 "$cli" record --help | grep -Fq -- '--no-reprocess'

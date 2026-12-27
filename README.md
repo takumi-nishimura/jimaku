@@ -11,6 +11,7 @@ Apple Silicon Mac で，再生音声やマイク音声を端末内で認識・�
 | やりたいこと | コマンド |
 |---|---|
 | 画面にライブ字幕と翻訳を表示する | `jimaku live` |
+| 対面の会話で話者ごとに字幕にラベルを付ける | `jimaku live --mic --speakers --to off` |
 | マイク音声の字幕だけを保存する | `jimaku live --mic --to off --save ./captions` |
 | 対面会議を録音し，終了後に再文字起こしする | `jimaku record ./meeting --mic` |
 | 再生音声を録音し，ライブ字幕と音声だけを残す | `jimaku record ./lecture --no-reprocess` |
@@ -93,6 +94,7 @@ printf 'feedback=フィードバック\nHaas=ハース,ハウス\n' > terms.txt
 ```sh
 jimaku live                              # System audio, with automatic translation in either direction
 jimaku live --mic                        # Microphone audio, with the same language defaults
+jimaku live --mic --speakers             # Show speaker labels without saving the conversation
 jimaku live --from en                    # English to Japanese
 jimaku live --mic --from ja --to off     # Japanese microphone captions without translation
 jimaku live --mic --from ja --to en      # Japanese to English from the microphone
@@ -523,21 +525,28 @@ jimaku session reprocess ./meeting
 jimaku session export ./meeting/reprocessed/ID
 ```
 
-- 登録済みなら通常の再処理で話者分離と本人照合を自動で行う．相手の声は不要．録音時に `--speakers` がなくても使える．`--no-profile` で今回は照合を省き，`--no-speakers` で話者分離も省ける．機械可読モードや通常のライブ字幕での自動照合は行わない．
+- 登録済みなら通常の再処理で話者分離と本人照合を自動で行う．相手の声は不要．録音時に `--speakers` がなくても使える．`--no-profile` で今回は照合を省き，`--no-speakers` で話者分離も省ける．機械可読モードでは自動照合を行わない．
 - 認識と翻訳を終了後，匿名の話者区間を求め，発話が重ならない部分を照合する．長い発話は最大6秒ずつに分ける．2秒以上の有効な音声があり，前後半の両方が登録した声に似る場合だけを候補にする．同じ話者番号でも別の発話には判定を引き継がない．
 - `watch` では元の `speaker_window` に加えて，照合した区間を `speaker_match`（`status: self`）で確認できる．最終状態は `complete`，一部の区間を処理できなかった場合は `partial`，照合できなかった場合は `unavailable`．照合結果に声の特徴量は含めない．
 - `export` は字幕の半分を超える区間を同一話者が占め，その発話全体を照合できたときだけ「自分」と表示する．短い相づちは匿名のまま，話者の交替・重複では名前を省く．`reprocess --json` の字幕自体には後から判定した話者を含めない．
 - 声の類似度による推定なので，環境の変化や似た声で見落とし・誤判定が起こり得る．大切な発言は元の録音で確認する．
 
-### 匿名の話者分離
+### ライブ字幕で話者を見分ける
 
 ```sh
-./jimaku setup speakers
-jimaku record ./meeting --mic --speakers
-jimaku session watch ./meeting --reprocessed
+./jimaku setup speakers                     # 未導入のときだけ．setup profile にも含まれる
+jimaku live --mic --speakers --to off       # 対面の会話．翻訳なし，保存なし
+jimaku live --speakers                      # PCの再生音声を翻訳して表示
+jimaku live --mic --speakers --no-profile   # 登録した自分の声も匿名で表示
+jimaku record ./meeting --mic --speakers    # 録音中にも表示し，終了後に再文字起こし
 ```
 
-話者分離は `./jimaku install --with-speakers` または `./jimaku setup speakers` で用意し，`jimaku doctor` の `speakers_ready` でファイルの準備状況を確認する．`--speakers` を指定すると，字幕の処理と並行して匿名の話者番号を推定し，`speaker_window` イベントとして追記する．クライアントは発話と話者区間を時刻で対応付けられる．重なった区間は番号を省き，処理が滞った場合は判定できなかった範囲を記録する．番号と音声特徴はセッションごとに初期化する．
+- `--speakers` を付けると，字幕の左に「話者1」「話者2」などが色付きで表示される．声の登録は不要．番号はそのセッション内での推定で，別の会議には引き継がない．入力は1つなので，オンライン会議でPCの再生音声だけを選ぶと，そこに含まれない自分のマイク音声は判定できない．
+- [自分の声を登録](#自分の声を登録する実験用)していれば，重なりがなく，声を照合できた発話だけ「自分」に変わる．短い相づちや不確かな発話には番号が残る．同じ番号の別の発話に「自分」を引き継がない．
+- ECAPA が導入済みなら，声を未登録でも発話ごとに話者番号を再確認する．重なりのない発話で番号が何度も入れ替わる場合は，前・中・後の声が一致したときだけ匿名の番号にまとめる．相手の声の特徴量はそのセッションのメモリ内だけで使い，ファイルには残さない．`--no-profile` を付けるとこの再確認と本人照合を省ける．
+- 判定には数秒かかることがある．先に字幕を表示し，結果が届くと表示中の該当行だけを更新する．1行に交替や同時発話が含まれれば「複数」，発話区間が字幕の半分以下など，判定材料が不足する場合は空欄になる．話者分離や照合が遅れても字幕は続く．
+- `live --speakers` だけでは字幕も録音も保存しない．`--save` や `record` では，ライブ中の話者区間を匿名の `speaker_window` として記録する．ライブの「自分」と再確認後の番号は画面だけに表示するため，書き出し時の番号と異なることがある．録音後の照合結果は再処理先の `speaker_match` に記録する．
+- `live --headless --speakers` には `--save` が必要．画面を出さない連携ではライブ中の本人照合は行わない．`jimaku doctor` の `speakers_ready` で話者分離の準備状況を確認できる．
 
 ### 発話交替の予測（実験用）
 
