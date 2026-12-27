@@ -10,6 +10,7 @@ from pathlib import Path
 from benchmarks.asr import RATE, errors, units
 
 NANO = "cohere-transcribe-2.0-nano"
+COHERE = "cohere-transcribe-2.0"
 HAAS = "haas-ja-v1.5"
 
 
@@ -58,7 +59,7 @@ def recognize(sdk: Path, model: str, language: str, windows: list) -> list[str]:
         "--device",
         "auto",
     ]
-    if model == NANO:
+    if model in (NANO, COHERE):
         command += ["--transcript-mode", "verbatim"]
     result = subprocess.run(
         command, input=payload, stdout=subprocess.PIPE, check=True, timeout=180

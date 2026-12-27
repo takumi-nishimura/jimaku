@@ -557,7 +557,17 @@ uv run --no-project --python "$python" python benchmarks/reply_captions.py lobby
 
 `retained` は返事側の原文または未確定字幕で正規化後の返事が1回だけ一致した件数，`duplicateReply` は複数回一致した件数．話者付きの原文一致 `match`，未確定の原文一致 `unattributedMatch`，不在側の字幕 `absentText` を分けて確認する．先行文も短い場合があるため，話者付きの一致 `primaryMatch` と未確定を含む1回だけの一致 `primaryRetained` を併記する．`beforeOnly` は追加前だけ，`afterOnly` は追加後だけ，`both` は両方，`neither` はどちらにも該当しなかった試行を数える．訳の意味や実際の話者の本人性は判定しない．
 
-通常は言語ごとに未登録者4人の単独発声を調べ，うち1人を全タイミングで先行文に重ねる．`--all-offsets` を付けると4人とも全タイミングで評価する（各組の未登録者160件）．`--quiet-replies` を付けると登録者，未登録者とも返事の振幅だけを半分にする．単独音声による認識と係数の計算にも同じ振幅を使う．
+日本語の返事の聞き取りだけを比べるには，保存したZIPから日本語の返事を1つずつ取り出し，言語を日本語に固定して `speech.cpp` の各モデルに同じ区間を渡す．下の例では `lobby.zip` だけを使う．複数のセットは `lobby studio` のように並べて指定する．
+
+```sh
+./jimaku setup-speech cohere-transcribe-2.0-nano kanaria-v1.0
+uv run --no-project --python "$python" python benchmarks/reply_recognition.py "$scratch" lobby \
+    --compare kanaria-v1.0
+```
+
+`--compare` を省略すると通常版のCohere，Haas，KanariaをNanoと比較する．比較するモデルは事前に `setup-speech` で準備する．`matched` は正規化後に原文と一致した件数，`gained` と `lost` はそれぞれNanoでは一致せず比較先で一致した件数と，その逆の件数．`audioSHA256` は切り出した音声と区切りが全モデルで一致するか確認するための値．話者の判定，重なった声の分離，字幕の採否は評価に含まない．
+
+`replies.py` は通常，言語ごとに未登録者4人の単独発声を調べ，うち1人を全タイミングで先行文に重ねる．`--all-offsets` を付けると4人とも全タイミングで評価する（各組の未登録者160件）．`--quiet-replies` を付けると登録者，未登録者とも返事の振幅だけを半分にする．単独音声による認識と係数の計算にも同じ振幅を使う．
 
 録音開始位置の影響は，同じ `--load-clips` に対して `--lead-samples 0` と `--lead-samples 159` などを比較する．16 kHzの1フレーム内（0〜319サンプル）で先頭の無音を延ばし，両方の発話と採点区間を同じだけ遅らせる．参照音声と発話間隔は変えない．0以外では出力の `leadSamples` に追加したサンプル数を記録する．
 
