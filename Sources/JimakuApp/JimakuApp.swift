@@ -124,7 +124,15 @@ struct LiveOptions {
         var segmentation: String?
         var window: Int?
         var context: Int?
-        var targetSpecified = defaults != nil
+        let recordingCommand = defaults == nil && args.first == "record"
+        var targetSpecified = defaults != nil || recordingCommand
+        if recordingCommand {
+            index = 1
+            target = nil
+            record = true
+            autoReprocess = true
+            save = .automatic(RuntimePaths.resolveSessionsDirectory())
+        }
         if let defaults {
             source = defaults.language
             target = defaults.target == "off" ? nil : defaults.target
@@ -137,6 +145,14 @@ struct LiveOptions {
             let option = args[index]
             index += 1
             switch option {
+            case "--save" where recordingCommand, "--record" where recordingCommand,
+                 "--auto-reprocess" where recordingCommand:
+                throw JimakuError("jimaku record は保存先を1つ指定するか省略する．再処理を省くには --no-reprocess を使う．")
+            case "--no-reprocess":
+                guard recordingCommand && autoReprocess else {
+                    throw JimakuError("--no-reprocess は jimaku record で1回だけ指定できる．")
+                }
+                autoReprocess = false
             case "--speak": speak = true
             case "--tts-profile":
                 guard !linkedVoice else { throw JimakuError("--tts-profile の重複指定です．") }
@@ -262,8 +278,15 @@ struct LiveOptions {
                 default: file = URL(fileURLWithPath: value)
                 }
             default:
-                throw JimakuError("Unknown option \(option). See jimaku --help.")
+                guard recordingCommand, !option.isEmpty, !option.hasPrefix("-"),
+                      case .automatic = save else {
+                    throw JimakuError("Unknown argument \(option). See jimaku \(recordingCommand ? "record" : "live") --help.")
+                }
+                save = .directory(URL(fileURLWithPath: option, isDirectory: true))
             }
+        }
+        if recordingCommand && (machineReadable || checkAudio) {
+            throw JimakuError("jimaku record と --machine-readable，--check-audio は併用できない．")
         }
         if autoReprocess {
             guard defaults == nil, save != nil, record, !machineReadable, !checkAudio else {
@@ -530,16 +553,14 @@ struct Jimaku {
                 try FileHandle.standardOutput.write(contentsOf: result)
                 return
             }
-            if arguments.first == "record" {
-                if arguments == ["record", "--help"] || arguments == ["record", "-h"] {
-                    print("""
-                    jimaku record [DIRECTORY] [--mic | --file AUDIO] [--from auto|en|ja] [--to auto|en|ja|off]
-                    Save audio and captions, then reprocess once. Default input is system audio, translation off.
-                    Use Ctrl+C to finish recording. Stop again during reprocessing to cancel it.
-                    """)
-                    return
-                }
-                arguments = try LiveOptions.recordArguments(Array(arguments.dropFirst()))
+            if arguments == ["record", "--help"] || arguments == ["record", "-h"] {
+                print("""
+                jimaku record [DIRECTORY] [--mic | --file AUDIO] [--from auto|en|ja] [--to auto|en|ja|off]
+                              [--no-reprocess | --no-profile] [--speakers | --no-speakers]
+                Save audio and captions, then reprocess once unless --no-reprocess is set.
+                Default input is system audio, translation off. Use Ctrl+C to stop each step.
+                """)
+                return
             }
             if arguments.first == "voice" {
                 let args = Array(arguments.dropFirst())

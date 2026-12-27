@@ -51,14 +51,6 @@ struct ReplayResources {
 }
 
 extension LiveOptions {
-    static func recordArguments(_ args: [String]) throws -> [String] {
-        guard !args.contains("--save"), !args.contains("--record"), !args.contains("--auto-reprocess"),
-              args.first?.isEmpty != true else {
-            throw JimakuError("jimaku record に続けて保存先を1つだけ指定するか，省略する．")
-        }
-        return ["--to", "off", "--record", "--auto-reprocess", "--save"] + args
-    }
-
     mutating func selectReplay(_ resources: ReplayResources) {
         let cpuOnly = speech?.device == "cpu"
         let full: ASREngine?

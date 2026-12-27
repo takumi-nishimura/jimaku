@@ -9,20 +9,39 @@ final class ReprocessingTests: XCTestCase {
                                     constrained: false, scratchSpace: true)
 
     func testRecordingShortcutAndIncompatibleAutomaticRequests() throws {
-        let shorthand = try LiveOptions(LiveOptions.recordArguments(["folder", "--mic", "--no-profile"]))
+        let shorthand = try LiveOptions(["record", "folder", "--mic", "--no-profile"])
         XCTAssertTrue(shorthand.mic && shorthand.record && shorthand.autoReprocess && shorthand.skipProfile)
         XCTAssertNil(shorthand.target)
         guard case .directory(let path) = shorthand.save else { return XCTFail("Missing recording destination") }
         XCTAssertEqual(path.lastPathComponent, "folder")
-        let automatic = try LiveOptions(LiveOptions.recordArguments(["--to", "en"]))
+        let automatic = try LiveOptions(["record", "--to", "en"])
         XCTAssertEqual(automatic.target, "en")
         guard case .automatic = automatic.save else { return XCTFail("Missing timestamped destination") }
         XCTAssertFalse(try LiveOptions(["--save", "--record"]).autoReprocess)
-        XCTAssertThrowsError(try LiveOptions.recordArguments(["--save"]))
+        XCTAssertThrowsError(try LiveOptions(["record", "--save"]))
         for args in [["--save"], ["--record"], ["--save", "--record", "--machine-readable"]] {
             XCTAssertThrowsError(try LiveOptions(args + ["--auto-reprocess"]))
         }
         XCTAssertThrowsError(try LiveOptions(["--auto-reprocess"], defaults: saved))
+    }
+
+    func testRecordingWithoutReplayIsExplicitAndDoesNotChangeLiveDefaults() throws {
+        let options = try LiveOptions(["record", "--mic", "meeting folder", "--no-reprocess", "--speakers"])
+        XCTAssertTrue(options.mic && options.record && options.speakers)
+        XCTAssertFalse(options.autoReprocess)
+        XCTAssertNil(options.target)
+        guard case .directory(let directory) = options.save else { return XCTFail("Missing destination") }
+        XCTAssertEqual(directory.lastPathComponent, "meeting folder")
+        let saved = try LiveOptions(["--mic", "--save", "--record"])
+        XCTAssertEqual(saved.target, "auto")
+        XCTAssertFalse(saved.autoReprocess)
+        for args in [["--no-reprocess"], ["record", "one", "two"], ["record", ""],
+                     ["record", "--file", "--no-reprocess", "two"], ["record", "--record"],
+                     ["record", "--no-reprocess", "--auto-reprocess"],
+                     ["record", "--machine-readable", "--no-reprocess"],
+                     ["record", "--no-reprocess", "--no-reprocess"]] {
+            XCTAssertThrowsError(try LiveOptions(args), "\(args)")
+        }
     }
 
     func testUsesOneFullModelForTranscriptionOnly() throws {

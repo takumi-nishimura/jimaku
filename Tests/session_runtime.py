@@ -1823,6 +1823,24 @@ print("self", flush=True)
             self.assertFalse((child / "audio.caf").exists())
             self.assertFalse((child / "reprocessed").exists())
 
+    def test_record_without_reprocessing_keeps_audio_and_live_transcript(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            _, _, session, audio, args, env = self.record_fixture(Path(scratch))
+            with wave.open(str(audio), "wb") as stream:
+                stream.setparams((1, 2, 16000, 0, "NONE", ""))
+                stream.writeframes(array.array("h", [4000, -4000] * 24000).tobytes())
+            result = subprocess.run(
+                [*args, "--no-reprocess"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((session / "audio.caf").stat().st_size)
+            self.assertIn("live speech", export_session(session))
+            self.assertFalse((session / "reprocessed").exists())
+
     def test_record_replays_only_on_intentional_stop(self):
         for signum in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
             with self.subTest(signum=signum), tempfile.TemporaryDirectory() as scratch:
