@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import os
@@ -29,23 +30,74 @@ def read_private_file(path: Path, limit: int) -> bytes:
 
 
 def reference_data(audio: Path, transcript: Path) -> tuple[bytes, int, str]:
-    text = read_private_file(transcript, 4096).decode("utf-8-sig").strip()
+    return parse_reference(
+        read_private_file(audio, 4 << 20), read_private_file(transcript, 4096)
+    )
+
+
+def parse_reference(wav: bytes, transcript: bytes) -> tuple[bytes, int, str]:
+    text = transcript.decode("utf-8-sig").strip()
     if not any(c.isalnum() for c in text) or "\x00" in text:
         raise ValueError("Invalid reference transcript")
-    with wave.open(io.BytesIO(read_private_file(audio, 4 << 20)), "rb") as wav:
-        rate = wav.getframerate()
-        frames = wav.getnframes()
+    with wave.open(io.BytesIO(wav), "rb") as wav_file:
+        rate = wav_file.getframerate()
+        frames = wav_file.getnframes()
         if not (
-            wav.getnchannels() == 1
-            and wav.getsampwidth() == 2
+            wav_file.getnchannels() == 1
+            and wav_file.getsampwidth() == 2
             and 8000 <= rate <= 48000
             and rate <= frames <= 30 * rate
         ):
             raise ValueError("Invalid reference WAV format")
-        pcm = wav.readframes(frames)
+        pcm = wav_file.readframes(frames)
         if len(pcm) != frames * 2 or not any(pcm):
             raise ValueError("Missing reference audio")
         return pcm, rate, text
+
+
+def link_reference(state: Path, audio: Path, transcript: Path) -> None:
+    if __package__:
+        from .voice_profile import TTS_LINK, write_record
+    else:
+        from voice_profile import TTS_LINK, write_record
+
+    if not audio.is_absolute() or not transcript.is_absolute():
+        raise ValueError("Expected absolute reference paths")
+    wav = read_private_file(audio, 4 << 20)
+    text = read_private_file(transcript, 4096)
+    parse_reference(wav, text)
+    write_record(
+        state / TTS_LINK,
+        {
+            "schema": 1,
+            "audio": str(audio),
+            "transcript": str(transcript),
+            "audioSHA256": hashlib.sha256(wav).hexdigest(),
+            "textSHA256": hashlib.sha256(text).hexdigest(),
+        },
+    )
+
+
+def linked_reference(state: Path) -> tuple[bytes, int, str]:
+    if __package__:
+        from .voice_profile import TTS_LINK, read_record
+    else:
+        from voice_profile import TTS_LINK, read_record
+
+    record = read_record(state / TTS_LINK)
+    audio = Path(record["audio"])
+    transcript = Path(record["transcript"])
+    if not audio.is_absolute() or not transcript.is_absolute():
+        raise ValueError("Expected absolute reference paths")
+    wav = read_private_file(audio, 4 << 20)
+    text = read_private_file(transcript, 4096)
+    if (
+        hashlib.sha256(wav).hexdigest() != record["audioSHA256"]
+        or hashlib.sha256(text).hexdigest() != record["textSHA256"]
+    ):
+        raise ValueError("Reference changed since registration")
+    # Parse the same bytes we verified, never reopen the supplied paths.
+    return parse_reference(wav, text)
 
 
 class Commands:
@@ -171,7 +223,14 @@ def main() -> None:
         config = commands.next()
         if config is None or config["type"] != "configure":
             raise ValueError("Missing reference")
-        reference = reference_data(Path(config["audio"]), Path(config["transcript"]))
+        if config.get("ttsProfile") is True:
+            if "audio" in config or "transcript" in config:
+                raise ValueError("Conflicting references")
+            reference = linked_reference(Path(os.environ["JIMAKU_STATE"]))
+        else:
+            reference = reference_data(
+                Path(config["audio"]), Path(config["transcript"])
+            )
         reason = "model_unavailable"
         generate = load(Path(sys.argv[1]), reference)
         reason = "synthesis_failed"

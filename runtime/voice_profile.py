@@ -1,4 +1,4 @@
-"""One device-local ECAPA reference for speaker matching, never for synthesis."""
+"""Keep the local speaker vector and optional synthesis links independent."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ else:
     from separation_model import ECAPA, assets
 
 PROFILE = "voice-profile.json"
+TTS_LINK = "tts-link.json"
 DIMENSIONS = 192
 RATE = 16_000
 MAX_BYTES = 30 * RATE * 4
@@ -45,8 +46,8 @@ def private_file(info) -> None:
         raise ValueError("Unsafe voice profile")
 
 
-def load_profile(state: Path) -> list[float]:
-    fd = os.open(state / PROFILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+def read_record(path: Path) -> dict:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as handle:
         private_file(os.fstat(fd))
         data = handle.read(16385)
@@ -55,29 +56,42 @@ def load_profile(state: Path) -> list[float]:
     record = json.loads(data)
     if (
         not isinstance(record, dict)
-        or record.get("model") != ECAPA.weights_sha256
-        or record.get("schema") != 1
+        or type(record.get("schema")) is not int
+        or record["schema"] != 1
     ):
+        raise ValueError("Incompatible profile")
+    return record
+
+
+def load_profile(state: Path) -> list[float]:
+    record = read_record(state / PROFILE)
+    if record.get("model") != ECAPA.weights_sha256:
         raise ValueError("Incompatible voice profile")
     return validate(record.get("embedding"))
 
 
 def save_profile(state: Path, vector: list[float]) -> None:
     record = {"schema": 1, "model": ECAPA.weights_sha256, "embedding": validate(vector)}
+    write_record(state / PROFILE, record)
+
+
+def write_record(path: Path, record: dict) -> None:
     # Publish atomically without replacing a concurrent enrolment or a symlink.
-    fd, name = tempfile.mkstemp(dir=state, prefix=".voice-")
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".voice-")
     try:
         with os.fdopen(fd, "w") as handle:
-            json.dump(record, handle, allow_nan=False)
+            json.dump(record, handle, allow_nan=False, ensure_ascii=False)
             handle.flush()
             os.fsync(handle.fileno())
-        os.link(name, state / PROFILE)
+        if os.stat(name).st_size > 16384:
+            raise ValueError("Oversized profile")
+        os.link(name, path)
     finally:
         os.unlink(name)
 
 
-def forget(state: Path) -> None:
-    path = state / PROFILE
+def forget(state: Path, *, tts: bool = False) -> None:
+    path = state / (TTS_LINK if tts else PROFILE)
     try:
         private_file(path.lstat())
         path.unlink()
@@ -158,9 +172,32 @@ def read_pcm(stream, limit: int) -> bytes:
 
 
 def serve(action: str, state: Path, stream, emit) -> None:
-    if action == "forget":
-        forget(state)
+    if action in ("tts-forget", "forget"):
+        forget(state, tts=action == "tts-forget")
         emit("absent")
+        return
+    if action in ("tts-register", "tts-status"):
+        if __package__:
+            from .reference_voice import linked_reference, link_reference
+        else:
+            from reference_voice import linked_reference, link_reference
+
+        if action == "tts-status":
+            if not os.path.lexists(state / TTS_LINK):
+                emit("absent")
+                return
+            linked_reference(state)
+        else:
+            if os.path.lexists(state / TTS_LINK):
+                emit("exists")
+                return
+            emit("ready")
+            line = stream.readline(16385)
+            if not line.endswith(b"\n") or len(line) > 16384:
+                raise ValueError("Invalid request")
+            links = json.loads(line)
+            link_reference(state, Path(links["audio"]), Path(links["transcript"]))
+        emit("registered")
         return
     if action == "status":
         try:

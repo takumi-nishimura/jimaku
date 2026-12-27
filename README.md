@@ -141,7 +141,7 @@ jimaku --translate-final-only       # Translate only finalized captions to reduc
 
 - ファイル通訳は新しいディレクトリの `to-local/` に自分が聞く訳，`to-peer/` に相手が聞く訳を書き出す．既存パスへの書き込みやデバイスへの再生は行わない．
 - ライブでは会議アプリの入力に `$VIRTUAL_MIC` に対応する仮想デバイスを選び，アプリの再生先をヘッドホンにする．`--local-output` は自分が聞く出力，`--peer-output` は相手が聞く出力．2つの出力UIDは互いに異なり，入力デバイスとも重ならないようにする．`--system` で読み上げる際はJimaku自身の再生を取得から除く．スピーカーからマイクへの音響的な回り込みは残る．
-- `--speech-interrupt` は同じ方向の古い読み上げだけを打ち切る．`--voice-reference` と `--voice-transcript` はローカル側が日本語のときだけ使える．入力を話者本人の声に限定できる場合に使用する．
+- `--speech-interrupt` は同じ方向の古い読み上げだけを打ち切る．`--tts-profile` または `--voice-reference` と `--voice-transcript` の組はローカル側が日本語のときだけ使える．入力を話者本人の声に限定できる場合に使用する．
 
 #### 聞き手の発話に合わせて読み上げる（実験用）
 
@@ -347,6 +347,22 @@ uv run --no-project python benchmarks/reply_updates.py duplex.jsonl
 - `reference_voice_ready` でモデルとランタイムの準備状況を確認できる．MLX Audio 0.6.10があれば再利用し，なければ専用のPython環境を作る．この経路ではCustomVoiceの取得は不要．
 - 参照は1～30秒のモノラルPCM16 WAV（8～48 kHz，4 MiB以内）とUTF-8テキスト（4096バイト以内）で，両方とも通常のファイルを指定する．シンボリックリンクは受け付けない．`--speak --from ja --to en` だけで利用できる．
 - 入力開始前にローカルでモデルと参照音声を準備する．参照ファイルやそのパスをセッションに転記せず，録音を自動選択しない．シェルの履歴・プロセス一覧には引数のパスが残り得る．合成結果にも声の特徴が含まれるため，保存先や出力先を確認する．
+
+#### 読み上げ用の参照ファイルを登録する
+
+```sh
+jimaku voice tts register --file my-reference.wav --transcript my-reference.txt
+jimaku voice tts status
+jimaku --mic --from ja --to en --speak --tts-profile
+# 2つの独立した入力での双方向通訳（自分の日本語を相手に英語で届ける）
+jimaku duplex --mic --system --json --speak --tts-profile \
+  --local-output "$HEADPHONES" --peer-output "$VIRTUAL_MIC"
+jimaku voice tts forget
+```
+
+- 話者照合用の `voice register` とは別の登録．自分の声か，合成の許可を得た声だけを使う．出力先を確認し，本人だけが話す入力で使う．声の照合を通った発言だけを読み上げる仕組みではない．
+- 所有者だけが読み書きできる `JIMAKU_STATE/tts-link.json` に，指定した2ファイルの絶対パスと内容のSHA-256を記録する．音声・書き起こしを複製しない．元のファイルは残しておく．移動や変更後は `voice tts forget` で登録だけを解除して登録し直す．
+- `--tts-profile` を明示したときだけ，既存の日本語から英語への読み上げで参照する．相手から自分への方向，話者を推定する共有マイク，録音後の再処理には使わない．`status` は参照の有効性を確認し，合成モデルを起動しない．
 
 ### 録音終了後に自動で再処理する
 

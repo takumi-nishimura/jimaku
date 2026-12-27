@@ -39,6 +39,20 @@ final class DuplexTranslationTests: XCTestCase {
         XCTAssertThrowsError(try DuplexOptions(["--mic", "--system", "--pcm", "--engine", "cohere"]))
     }
 
+    func testLinkedVoiceRequiresExplicitJapaneseLocalSpeechAndSeparateInputs() throws {
+        let args = inputs + outputs + ["--tts-profile"]
+        let config = try XCTUnwrap(DuplexOptions(args).translation)
+        XCTAssertEqual(config.local.reference, .linked)
+        XCTAssertNil(config.peer.reference)
+        XCTAssertThrowsError(try DuplexOptions(inputs + ["--tts-profile"]))
+        XCTAssertThrowsError(try DuplexOptions(args + ["--local-language", "en"]))
+        XCTAssertThrowsError(try DuplexOptions(args + ["--voice-reference", "x", "--voice-transcript", "y"]))
+        XCTAssertThrowsError(try LiveOptions(["--from", "ja", "--to", "en", "--tts-profile"]))
+        XCTAssertThrowsError(try LiveOptions(["--from", "en", "--to", "ja", "--tts-profile", "--speak"]))
+        XCTAssertThrowsError(try LiveOptions(["--from", "ja", "--to", "en", "--tts-profile", "--speak",
+                                             "--machine-readable"]))
+    }
+
     func testLanguageAndModelsAreBoundToTheSourceSide() throws {
         let args = ["--engine", "speechcpp", "--local-model", "haas-ja-v1.5",
                     "--peer-model", "nemotron-3.5-asr-streaming-0.6b", "--speech-stream",

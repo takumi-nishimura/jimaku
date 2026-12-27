@@ -3,7 +3,7 @@ import JimakuCore
 
 struct DuplexTranslation {
     static let flags: Set<String> = [
-        "--json", "--drafts", "--no-vad", "--speech-stream", "--speak", "--speech-interrupt", "--turn-taking"
+        "--json", "--tts-profile", "--drafts", "--no-vad", "--speech-stream", "--speak", "--speech-interrupt", "--turn-taking"
     ]
     static let values: Set<String> = [
         "--local-language", "--engine", "--speech-device", "--speech-model", "--local-model", "--peer-model",
@@ -72,6 +72,7 @@ struct DuplexTranslation {
                 args += ["--speech-model", model]
             }
             if isLocal {
+                if options["--tts-profile"] != nil { args.append("--tts-profile") }
                 for key in ["--voice-reference", "--voice-transcript"] {
                     if let value = options[key] { args += [key, value] }
                 }

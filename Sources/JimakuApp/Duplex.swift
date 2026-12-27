@@ -35,7 +35,7 @@ struct DuplexOptions {
       [--speech-stream] [--speech-device auto|cpu|gpu] [--turn-taking]
       [--speak --local-output UID --peer-output UID [--speech-interrupt]]
       [--speak --speech-wav NEW_DIRECTORY] (files only)
-      [--voice-reference WAV --voice-transcript TEXT_FILE] (local ja to peer en only)
+      [--tts-profile | --voice-reference WAV --voice-transcript TEXT_FILE] (local ja to peer en only)
     The default local language is ja. Each output is named for its listener.
     --turn-taking predicts listener activity from two independent inputs, reports
     changes on stderr and, with --speak, defers or cancels speech for busy listeners.
@@ -127,7 +127,7 @@ struct DuplexOptions {
             let incompatible = ["--local-file", "--peer-file", "--mic", "--system", "--peer-pid",
                                 "--local-input", "--peer-input", "--local-channel", "--peer-channel",
                                 "--local-gain-db", "--peer-gain-db", "--suppress-bleed",
-                                "--speak", "--drafts", "--voice-reference", "--voice-transcript"]
+                                "--speak", "--drafts", "--tts-profile", "--voice-reference", "--voice-transcript"]
             guard shared.count == 1, incompatible.allSatisfy({ options[$0] == nil }),
                   profile != (options["--local-reference"] != nil), let second = options["--peer-reference"] else {
                 throw JimakuError("単一入力には --local-profile または --local-reference と，--peer-reference が必要です．読み上げ，暫定字幕，複数入力は併用できない．")

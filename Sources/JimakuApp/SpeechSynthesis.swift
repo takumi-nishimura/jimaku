@@ -1,9 +1,9 @@
 import Foundation
 import JimakuCore
 
-struct ReferenceVoice {
-    let audio: URL
-    let transcript: URL
+enum ReferenceVoice: Equatable {
+    case files(audio: URL, transcript: URL)
+    case linked
 }
 
 struct SpeechRequest: Equatable {
@@ -116,6 +116,9 @@ final class SpeechSynthesizer {
             }
             child.executableURL = python
             child.arguments = ["-B", script.path, model.path]
+            var env = ProcessInfo.processInfo.environment
+            env["JIMAKU_STATE"] = state.path
+            child.environment = env
             child.standardError = FileHandle.nullDevice
         } else {
             let name = language == .english ? "qwen3-tts-0.6b" : "irodori-tts-v5-pdd4"
@@ -152,10 +155,17 @@ final class SpeechSynthesizer {
     }
 
     func ready() async throws {
-        if let reference {
-            try send(["type": "configure", "audio": reference.audio.path, "transcript": reference.transcript.path])
+        switch reference {
+        case .files(let audio, let transcript):
+            try send(["type": "configure", "audio": audio.path, "transcript": transcript.path])
+        case .linked:
+            try send(["type": "configure", "ttsProfile": true])
+        case nil: break
         }
         let hello = try await read()
+        if reference == .linked && hello.reason == "invalid_reference" {
+            throw JimakuError("音声合成用の登録と参照ファイルを jimaku voice tts status で確認する．")
+        }
         if reference != nil && hello.reason == "invalid_reference" {
             throw JimakuError("参照音声は1～30秒のモノラルPCM16 WAV，書き起こしはUTF-8のテキストファイルを指定する．")
         }

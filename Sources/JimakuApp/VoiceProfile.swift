@@ -9,6 +9,9 @@ final class VoiceProfileWorker {
     jimaku voice status                    Check whether a local profile is registered
     jimaku voice forget                    Delete the local profile (does not edit past sessions)
 
+    jimaku voice tts register --file WAV --transcript TEXT_FILE
+    jimaku voice tts status | forget       Manage a separate link for Japanese to English synthesis
+
     Registration captures 30 seconds from the default microphone unless --file is given.
     Keep one voice, at least 3 seconds of speech, and no music. No reference audio is saved.
     """
@@ -46,14 +49,21 @@ final class VoiceProfileWorker {
     }
 
     func exchange(_ pcm: [Float]? = nil) async throws -> String {
+        var packet = Data()
+        if let pcm {
+            var size = UInt32(pcm.count * 4).littleEndian
+            packet = Data(bytes: &size, count: 4)
+            pcm.withUnsafeBytes { packet.append(contentsOf: $0) }
+        }
+        return try await exchange(packet: packet)
+    }
+
+    private func exchange(packet: Data) async throws -> String {
         let worker = process
         let timeout = DispatchWorkItem { if worker.isRunning { worker.terminate() } }
         DispatchQueue.global().asyncAfter(deadline: .now() + 45, execute: timeout)
         defer { timeout.cancel() }
-        if let pcm {
-            var size = UInt32(pcm.count * 4).littleEndian
-            var packet = Data(bytes: &size, count: 4)
-            pcm.withUnsafeBytes { packet.append(contentsOf: $0) }
+        if !packet.isEmpty {
             let destination = input
             try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
                 DispatchQueue.global().async { [packet] in
@@ -70,6 +80,10 @@ final class VoiceProfileWorker {
     static func command(_ args: [String], state: URL) async throws {
         if args.isEmpty || args == ["--help"] || args == ["-h"] {
             print(help)
+            return
+        }
+        if args.first == "tts" {
+            try await synthesisLink(Array(args.dropFirst()), state: state)
             return
         }
         let file = args.count == 3 && args[1] == "--file" && !args[2].isEmpty && !args[2].hasPrefix("-")
@@ -93,6 +107,27 @@ final class VoiceProfileWorker {
         case "unsuitable": throw JimakuError("静かな場所で，自分だけが音割れせずに3秒以上話す音声を用意する．")
         default: throw unavailable
         }
+    }
+
+    private static func synthesisLink(_ args: [String], state: URL) async throws {
+        let register = args.count == 5 && args[0] == "register" && args[1] == "--file" && args[3] == "--transcript"
+            && [args[2], args[4]].allSatisfy { !$0.isEmpty && !$0.hasPrefix("-") }
+        guard register || args == ["status"] || args == ["forget"] else { throw JimakuError(help) }
+        let worker = try VoiceProfileWorker(state: state, action: "tts-" + args[0])
+        defer { worker.stop() }
+        var result = try await worker.exchange()
+        if register {
+            if result == "exists" { throw JimakuError("音声合成用の登録を入れ替えるには jimaku voice tts forget で解除する．") }
+            guard result == "ready" else { throw unavailable }
+            var packet = try JSONEncoder().encode(["audio": URL(fileURLWithPath: args[2]).path,
+                                                   "transcript": URL(fileURLWithPath: args[4]).path])
+            packet.append(10)
+            result = try await worker.exchange(packet: packet)
+        }
+        guard result == "registered" || (!register && result == "absent") else {
+            throw JimakuError("音声合成用の参照音声・書き起こしの形式と，登録後の移動や変更を確認する．")
+        }
+        print(result)
     }
 
     private static func capture(file: URL?) async throws -> [Float] {

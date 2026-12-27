@@ -117,6 +117,7 @@ struct LiveOptions {
         var speechDevice: String?
         var streaming: Bool?
         var keywords: URL?
+        var linkedVoice = false
         var voiceAudio: URL?
         var voiceText: URL?
         var engineSpecified = false
@@ -137,6 +138,9 @@ struct LiveOptions {
             index += 1
             switch option {
             case "--speak": speak = true
+            case "--tts-profile":
+                guard !linkedVoice else { throw JimakuError("--tts-profile の重複指定です．") }
+                linkedVoice = true
             case "--speech-interrupt": interruptSpeech = true
             case "--speech-output", "--speech-wav":
                 guard index < args.count, !args[index].isEmpty, !args[index].hasPrefix("--") else {
@@ -401,11 +405,16 @@ struct LiveOptions {
             && speechName == nil && speechDevice == nil && streaming == nil && keywords == nil
             && draftModel == nil && draftsOverride != true && enableVad && !translateFinalOnly
             && cohereTranscriptMode == nil
-        if voiceAudio != nil || voiceText != nil {
+        if linkedVoice {
+            guard speak, source == "ja", target == "en", voiceAudio == nil, voiceText == nil else {
+                throw JimakuError("--tts-profile は --speak --from ja --to en 専用です．参照ファイルとの併用はできない．")
+            }
+            reference = .linked
+        } else if voiceAudio != nil || voiceText != nil {
             guard speak, source == "ja", target == "en", let voiceAudio, let voiceText else {
                 throw JimakuError("--voice-reference WAV と --voice-transcript FILE には --speak --from ja --to en を指定する．")
             }
-            reference = ReferenceVoice(audio: voiceAudio, transcript: voiceText)
+            reference = .files(audio: voiceAudio, transcript: voiceText)
         }
         if speak {
             guard target != nil, defaults == nil, !machineReadable, !checkAudio else {
@@ -491,11 +500,12 @@ struct Jimaku {
                    [--json] [--timing] [--check-audio] [--translate-final-only]
                    [--benchmark realtime|offline]
                    [--speak [--speech-output UID | --speech-wav NEW_DIRECTORY] [--speech-interrupt]]
-                   [--voice-reference WAV --voice-transcript TEXT_FILE]
+                   [--tts-profile | --voice-reference WAV --voice-transcript TEXT_FILE]
                    [--machine-readable] [--save [DIRECTORY] [--record] [--speakers]]
                    [--auto-reprocess [--no-profile]]
             jimaku record [DIRECTORY] [--mic | --file AUDIO] [--from auto|en|ja] [--to auto|en|ja|off]
             jimaku --list-input-devices | --list-output-devices
+            jimaku voice tts register --file WAV --transcript TEXT_FILE | status | forget
             jimaku voice register [--file AUDIO] | status | forget
             jimaku duplex --help
             jimaku recover DIRECTORY [--copy-to NEW_DIRECTORY] [--json | --machine-readable]

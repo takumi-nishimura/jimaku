@@ -1,5 +1,6 @@
 """Check the private voice worker without a model or an audio device."""
 
+import io
 import json
 import os
 import subprocess
@@ -12,6 +13,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from runtime import reference_voice as voice
+from runtime import voice_profile as profile
 
 
 class ReferenceTests(unittest.TestCase):
@@ -50,6 +52,44 @@ class ReferenceTests(unittest.TestCase):
                 text.write_bytes(content)
                 with self.assertRaises(ValueError):
                     voice.reference_data(audio, text)
+
+    def test_link_is_independent_private_and_bound_to_both_originals(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            audio, transcript = root / "source.wav", root / "source.txt"
+            with wave.open(str(audio), "wb") as stream:
+                stream.setparams((1, 2, 16000, 0, "NONE", ""))
+                stream.writeframes(b"\x01\x00" * 16000)
+            transcript.write_text("private words")
+            profile.save_profile(root, [1.0] + [0.0] * 191)
+            request = (
+                json.dumps(dict(audio=str(audio), transcript=str(transcript))).encode()
+                + b"\n"
+            )
+            replies = []
+            profile.serve("tts-register", root, io.BytesIO(request), replies.append)
+            self.assertEqual(replies, ["ready", "registered"])
+            link = root / profile.TTS_LINK
+            self.assertEqual(link.stat().st_mode & 0o777, 0o600)
+            self.assertNotIn("private words", link.read_text())
+            self.assertEqual(
+                voice.linked_reference(root), voice.reference_data(audio, transcript)
+            )
+            profile.forget(root)
+            self.assertTrue(link.exists())
+            for source in (audio, transcript):
+                original = source.read_bytes()
+                source.write_bytes(original[:-1] + b"x")
+                with self.assertRaises(ValueError):
+                    voice.linked_reference(root)
+                source.write_bytes(original)
+            profile.save_profile(root, [1.0] + [0.0] * 191)
+            profile.serve("tts-forget", root, io.BytesIO(), replies.append)
+            self.assertFalse(link.exists())
+            self.assertTrue(audio.exists() and transcript.exists())
+            self.assertTrue((root / profile.PROFILE).is_file())
+            with self.assertRaises(FileNotFoundError):
+                voice.linked_reference(root)
 
     def test_failing_worker_does_not_print_reference_paths_or_transcript(self):
         with tempfile.TemporaryDirectory() as root:

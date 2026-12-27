@@ -47,7 +47,7 @@ jimaku [--mic] [--from auto|en|ja] [--to auto|en|ja|off] [--no-vad]
        [--json] [--timing] [--check-audio] [--translate-final-only]
        [--benchmark realtime|offline]
        [--speak [--speech-output UID | --speech-wav NEW_DIRECTORY] [--speech-interrupt]]
-       [--voice-reference WAV --voice-transcript TEXT_FILE]
+       [--tts-profile | --voice-reference WAV --voice-transcript TEXT_FILE]
        [--machine-readable] [--save [DIRECTORY] [--record] [--speakers]]
 
        [--auto-reprocess [--no-profile]]
@@ -66,6 +66,7 @@ jimaku reprocess DIRECTORY [--engine whispercpp|cohere|speechcpp] [--from auto|e
        [--segmentation live|fixed|long-form] [--window SECONDS] [--context SECONDS]
 jimaku setup-speakers  Prepare optional local speaker diarization
 jimaku setup-speech MODEL...  Prepare the optional speech.cpp runtime and selected models
+jimaku voice tts register --file WAV --transcript TEXT_FILE | status | forget
 jimaku voice register [--file AUDIO] | status | forget    Manage a private speaker profile
 jimaku setup-profile          Prepare speaker matching and anonymous diarization
 jimaku setup-voice            Prepare Qwen3-TTS Base for Japanese reference audio
