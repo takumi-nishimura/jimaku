@@ -673,7 +673,8 @@ struct Jimaku {
             guard !options.machineReadable || options.save != nil else {
                 throw JimakuError("--machine-readable requires --save.")
             }
-            if options.autoReprocess, let destination = options.save {
+            // Only the status-only protocol may write into local-minutes storage.
+            if !options.machineReadable, let destination = options.save {
                 switch destination {
                 case .directory(let directory), .automatic(let directory):
                     try SessionStorage.requireOrdinarySession(directory)

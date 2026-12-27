@@ -459,7 +459,7 @@ jimaku session export ./restored --output restored.txt
 - `input_gap` は別の意味を持つ．`start`／`startSample` は実際に受け取ったサンプル列上の境界，`missingSeconds` はその境界で失われた実時間の見積もりである．欠落した音声はサンプル列に存在しないため，偽の `end`／`endSample` 区間へ変換しない．`reason` は固定値 `capture_loss` で，0.25秒以上の空きを検出した場合に記録する．
 - `end` の `status` は `complete`・`stopped`・`failed` のいずれか，`reason` は固定値である．`complete` は全入力が coverage または明示的な未処理区間で説明できることだけを意味し，全入力が coverage の場合だけ `input_processed`，未処理入力を伴う場合は `unprocessed_input` になる．`stopped` は `SIGINT`・`SIGTERM` や端末終了時の `SIGHUP` による `user_stop`，失敗は `asr_worker_failure`，`translator_failure`，`asr_worker_unavailable`，`translator_unavailable`，`input_unavailable`，`storage_failure`，`processing_failure`，復旧時の `unexpected_termination` などの固定 reason を使う．終了イベントに自由文 `message` は保存せず，詳細な診断はローカルファイルだけに残す．
 - 保存付きヘッドレス実行や復旧で `--machine-readable` を指定できる．stdout は `protocol:"jimaku-machine-readable"`，`version:1`，`provider:"jimaku"`，ライフサイクル `state`，不透明な `session` ID，終了時の `status`／`reason` と秒数・件数だけを持つ1行JSONに限る．発話本文，訳文，backend の自由文，保存先パスは stdout／stderr に出さない．backend の stderr と詳細エラーはセッション内の `backend-diagnostics.log`／`error.txt` にだけ記録する．
-- 機密会議用の保存先は起動前に親フォルダへ `.<保存先名>.confidential` を置く．通常の `watch`，`export`，`recover`，`reprocess` はこの印，セッション内の `.confidential`，または `jimaku-providers` 配下を検出すると子セッションも含めて拒否する．これは誤操作を防ぐための確認であり，同一ユーザーによるファイルの直接閲覧は制限しない．
+- 機密会議用の保存先は起動前に親フォルダへ `.<保存先名>.confidential` を置く．通常の `record`（`--no-reprocess` を含む），`live --save` と `session` の各読み出し・復旧操作は，この印，セッション内の `.confidential`，または `jimaku-providers` 配下を検出すると子セッションも含めて拒否する．機密会議の保存には専用の `live --machine-readable --save DIRECTORY` 連携を使う．これは誤操作を防ぐための確認であり，同一ユーザーによるファイルの直接閲覧は制限しない．
 ### 録音後の再文字起こし
 
 ```sh

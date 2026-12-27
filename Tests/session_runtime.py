@@ -1823,6 +1823,47 @@ print("self", flush=True)
             self.assertFalse((child / "audio.caf").exists())
             self.assertFalse((child / "reprocessed").exists())
 
+    def test_record_reserved_destination_requires_status_only_capture(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            _, _, session, audio, args, env = self.record_fixture(root)
+            self.write_test_audio(audio)
+            (root / f".{session.name}.confidential").touch()
+
+            def capture(*options):
+                return subprocess.run(
+                    [args[0], *options, *args[3:], "--to", "off"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+
+            for options in (
+                ("record", str(session)),
+                ("record", "--no-reprocess", str(session)),
+                ("live", "--save", str(session)),
+                ("--save", str(session), "--record"),
+            ):
+                with self.subTest(options=options):
+                    blocked = capture(*options)
+                    self.assertNotEqual(blocked.returncode, 0)
+                    self.assertIn("reserved for local minutes", blocked.stderr)
+                    self.assertFalse(blocked.stdout)
+                    self.assertFalse(session.exists())
+
+            status_only = capture(
+                "live", "--machine-readable", "--save", str(session), "--record"
+            )
+            self.assertEqual(status_only.returncode, 0, status_only.stdout)
+            self.assertEqual(status_only.stderr, "")
+            self.assertNotIn("live speech", status_only.stdout)
+            self.assertEqual(
+                json.loads(status_only.stdout.splitlines()[-1])["status"], "complete"
+            )
+            self.assertTrue((session / "audio.caf").stat().st_size)
+            self.assertFalse((session / "reprocessed").exists())
+
     def test_record_without_reprocessing_keeps_audio_and_live_transcript(self):
         with tempfile.TemporaryDirectory() as scratch:
             _, _, session, audio, args, env = self.record_fixture(Path(scratch))
