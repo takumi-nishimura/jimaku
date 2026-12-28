@@ -4,6 +4,8 @@ Live captions and two-way English–Japanese translation for macOS
 
 Apple Silicon Mac で，再生音声やマイク音声を端末内で認識・翻訳し，操作中のウィンドウに字幕を重ねる．
 
+リリースごとの変更は [CHANGELOG.md](CHANGELOG.md) を参照．
+
 ## 目的からコマンドを選ぶ
 
 初回は[セットアップと起動](#セットアップと起動)を参照．入力の既定はPCの再生音声．マイクを使うときは `--mic` を付ける．
