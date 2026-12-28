@@ -4,6 +4,8 @@
 
 ## [未リリース]
 
+## [0.3.0]（2026-12-28）
+
 - `jimaku live --mic --speakers` で「話者1」「話者2」などを色分けして表示できます．自分の声を登録すると，一致した発話は「自分」と表示されます．字幕は先に表示され，話者の判定が届くと該当行が更新されます．ライブ表示のみなら録音や保存は不要です．
 - `jimaku record` は音声と字幕を保存し，停止後に端末内で再文字起こしします．再文字起こしの方式は自動で選ばれ，`--no-reprocess` で省略できます．`--speakers` を付けると録音中も話者が表示されます．
 - 声の登録・確認・削除を `jimaku voice` にまとめました．照合用の声と読み上げ用の参照音声は別々に管理します．
@@ -22,6 +24,7 @@
 - macOSの再生音声やマイクから，日本語と英語のライブ字幕・翻訳を表示します．
 - 字幕セッションと録音の保存，匿名の話者分離，保存した録音の再文字起こしに対応しました．
 
-[未リリース]: https://github.com/takumi-nishimura/jimaku/compare/v0.2.0...main
+[未リリース]: https://github.com/takumi-nishimura/jimaku/compare/v0.3.0...main
+[0.3.0]: https://github.com/takumi-nishimura/jimaku/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/takumi-nishimura/jimaku/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/takumi-nishimura/jimaku/tree/v0.1.0
