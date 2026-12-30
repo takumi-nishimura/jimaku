@@ -181,6 +181,8 @@ def _records(directory: Path, schema: int):
 
 def load_session_records(
     directory: Path,
+    *,
+    raw_source: bool = False,
 ) -> tuple[
     list[UtteranceRecord],
     list[TranslationRecord],
@@ -207,6 +209,14 @@ def load_session_records(
             if not text:
                 continue
             if kind == "utterance":
+                if not raw_source and "cleanup" in event:
+                    cleanup = event["cleanup"]
+                    if not isinstance(cleanup, dict) or not isinstance(
+                        cleanup.get("text"), str
+                    ):
+                        raise ValueError("Invalid caption cleanup")
+                    # Keep empty sources indexed for translations spanning multiple blocks.
+                    text = normalize_line(cleanup["text"])
                 utterances[block] = UtteranceRecord(block, start, end, text)
             else:
                 first = event.get("translationStartBlock")
@@ -282,12 +292,14 @@ def build_cues(
             start = min(t.start, min(m.start for m in members))
             end = max(t.end, max(m.end for m in members))
             source = (
-                join_sources([m.source for m in members]) if content == "both" else None
+                (join_sources([m.source for m in members]) or None)
+                if content == "both"
+                else None
             )
             cues.append(cue(start, end, source, t.text))
             i = last + 1
         else:
-            if content != "translation":
+            if content != "translation" and u.source:
                 cues.append(cue(u.start, u.end, u.source, None))
             i += 1
     return sorted(cues, key=lambda cue: cue.start)
@@ -363,8 +375,16 @@ def render_vtt(cues: list[ExportCue]) -> str:
     return "WEBVTT\n\n" + "\n\n".join(blocks) + "\n"
 
 
-def export_session(directory: Path, fmt: str = "text", content: str = "both") -> str:
-    utterances, translations, speaker_turns, matches = load_session_records(directory)
+def export_session(
+    directory: Path,
+    fmt: str = "text",
+    content: str = "both",
+    *,
+    raw_source: bool = False,
+) -> str:
+    utterances, translations, speaker_turns, matches = load_session_records(
+        directory, raw_source=raw_source
+    )
     cues = build_cues(utterances, translations, speaker_turns, content, matches)
     if fmt == "text":
         return render_text(cues)
@@ -406,6 +426,11 @@ def main() -> None:
         choices=("both", "source", "translation"),
         default="both",
     )
+    parser.add_argument(
+        "--raw-source",
+        action="store_true",
+        help="Use the original ASR text before cleanup",
+    )
     parser.add_argument("--output", type=Path)
     options = parser.parse_args()
     try:
@@ -414,7 +439,12 @@ def main() -> None:
             if options.reprocessed
             else options.directory
         )
-        rendered = export_session(directory, fmt=options.fmt, content=options.content)
+        rendered = export_session(
+            directory,
+            fmt=options.fmt,
+            content=options.content,
+            raw_source=options.raw_source,
+        )
         if options.output is not None:
             write_new_file(options.output, rendered)
         else:

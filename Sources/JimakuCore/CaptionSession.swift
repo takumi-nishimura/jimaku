@@ -245,6 +245,16 @@ public struct Caption: Codable, Sendable, Equatable {
     public let start: Double
     public let end: Double
     public let source: String
+    public private(set) var cleanup: CaptionCleanup?
+    public var displaySource: String { cleanup?.text ?? source }
+
+    public func cleaned(using processor: JapaneseCleanup?, language: CaptionLanguage?) -> Caption {
+        var result = self
+        result.cleanup = stage == .final && (language ?? sourceLanguage) == .japanese
+            ? processor?.apply(source) : nil
+        return result
+    }
+
     public let sourceLanguage: CaptionLanguage?
     public var translation: String?
     /// Stable draft prefix committed by exact LocalAgreement. Once committed,
@@ -259,7 +269,7 @@ public struct Caption: Codable, Sendable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case block, revision, stage, start, end, source, sourceLanguage, translation
-        case committedSource, committedTranslation, translationComplete, translationStartBlock
+        case committedSource, committedTranslation, translationComplete, translationStartBlock, cleanup
     }
 
     public init(from decoder: Decoder) throws {
@@ -278,6 +288,7 @@ public struct Caption: Codable, Sendable, Equatable {
             // Older streams cannot distinguish a partial translation of final ASR.
             translationComplete: try fields.decodeIfPresent(Bool.self, forKey: .translationComplete) ?? false
         )
+        cleanup = try fields.decodeIfPresent(CaptionCleanup.self, forKey: .cleanup)
         translationStartBlock = try fields.decodeIfPresent(Int.self, forKey: .translationStartBlock)
     }
 

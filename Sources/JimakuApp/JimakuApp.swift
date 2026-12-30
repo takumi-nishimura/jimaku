@@ -75,6 +75,7 @@ private final class MachineReadableReporter {
 
 struct LiveOptions {
     var source = "auto"
+    var cleanup: JapaneseCleanup? = JapaneseCleanup()
     var target: String? = "ja"
     var engine: ASREngine = .whispercpp
     var speech: SpeechOptions?
@@ -148,6 +149,8 @@ struct LiveOptions {
             case "--save" where recordingCommand, "--record" where recordingCommand,
                  "--auto-reprocess" where recordingCommand:
                 throw JimakuError("jimaku record は保存先を1つ指定するか省略する．再処理を省くには --no-reprocess を使う．")
+            case "--no-cleanup":
+                cleanup = nil
             case "--no-reprocess":
                 guard recordingCommand && autoReprocess else {
                     throw JimakuError("--no-reprocess は jimaku record で1回だけ指定できる．")
@@ -231,7 +234,7 @@ struct LiveOptions {
                 } else {
                     save = .automatic(RuntimePaths.resolveSessionsDirectory())
                 }
-            case "--from", "--to", "--file", "--engine", "--draft-model", "--cohere-transcript-mode",
+            case "--dictionary", "--from", "--to", "--file", "--engine", "--draft-model", "--cohere-transcript-mode",
                  "--voice-reference", "--voice-transcript",
                  "--speech-model", "--speech-device", "--speech-keywords", "--segmentation", "--window", "--context":
                 guard index < args.count, !args[index].hasPrefix("--") else {
@@ -240,6 +243,8 @@ struct LiveOptions {
                 let value = args[index]
                 index += 1
                 switch option {
+                case "--dictionary":
+                    cleanup = try JapaneseCleanup.loadDictionary(value)
                 case "--from": source = value
                 case "--to":
                     targetSpecified = true
@@ -298,6 +303,9 @@ struct LiveOptions {
         }
         if speakers && defaults == nil && headless && save == nil {
             throw JimakuError("--headless で --speakers を使う場合は，話者区間の保存先に --save を指定してください．")
+        }
+        if args.contains("--no-cleanup") && args.contains("--dictionary") {
+            throw JimakuError("--dictionary と --no-cleanup は併用できません．")
         }
         if mic && file != nil {
             throw JimakuError("--mic と --file は同時に指定できない．")
@@ -555,6 +563,7 @@ struct Jimaku {
                    [--machine-readable] [--whole-file] [--cohere-transcript-mode verbatim|clean]
                    [--segmentation live|fixed|long-form] [--window SECONDS] [--context SECONDS]
 
+            Japanese final captions use rule-based cleanup. Use --no-cleanup or --dictionary FILE.
             Use --engine cohere --draft-model nano for Nano drafts.
             Cohere transcript mode defaults to verbatim.
             Drafts are enabled in the overlay and require --drafts with --headless.
@@ -575,9 +584,14 @@ struct Jimaku {
                 print("""
                 jimaku record [DIRECTORY] [--mic | --file AUDIO] [--from auto|en|ja] [--to auto|en|ja|off]
                               [--no-reprocess] [--no-profile] [--speakers | --no-speakers]
+                              [--no-cleanup | --dictionary FILE]
                 Save audio and captions, then reprocess once unless --no-reprocess is set.
                 Default input is system audio, translation off. Use Ctrl+C to stop each step.
                 """)
+                return
+            }
+            if arguments.first == "review-cleanup" {
+                try CleanupReview.run(Array(arguments.dropFirst()))
                 return
             }
             if arguments.first == "voice" {
@@ -842,6 +856,7 @@ private final class LiveSession {
             if options.disableSpeakers { args.append("--no-speakers") }
             if options.lowPower { args.append("--low-power") }
             var next = try LiveOptions.reprocessing(directory: directory, arguments: args, state: stateDirectory)
+            next.cleanup = options.cleanup
             next.saveOnly = true
             next.cohereTranscriptMode = next.engine == .cohere || next.speech?.model.isCohere == true
                 ? options.cohereTranscriptMode : nil
@@ -1335,7 +1350,8 @@ private final class LiveSession {
             )
             let encoder = JSONEncoder()
             do {
-                try await pass.run(interrupted: { self.interrupted }) { caption in
+                try await pass.run(interrupted: { self.interrupted }) { raw in
+                    let caption = raw.cleaned(using: self.options.cleanup, language: CaptionLanguage(rawValue: self.options.source))
                     try storage.append(caption)
                     if options.machineReadable || options.saveOnly { return }
                     if options.json {
@@ -1343,7 +1359,7 @@ private final class LiveSession {
                         row.append(10)
                         try FileHandle.standardOutput.write(contentsOf: row)
                     } else {
-                        print(caption.source)
+                        if !caption.displaySource.isEmpty { print(caption.displaySource) }
                     }
                 }
             } catch {
@@ -1387,7 +1403,7 @@ private final class LiveSession {
             }
         }
         do {
-            try await deliver(session, fixedLanguage: nil, translators: [:], storage: storage, encoder: JSONEncoder())
+            try await deliver(session, fixedLanguage: CaptionLanguage(rawValue: options.source), translators: [:], storage: storage, encoder: JSONEncoder())
             try await feed.value
         } catch {
             feed.cancel()
@@ -1402,7 +1418,8 @@ private final class LiveSession {
     ) async throws {
         for await event in session.events {
             switch event {
-            case .caption(let caption):
+            case .caption(let raw):
+                let caption = raw.cleaned(using: options.cleanup, language: fixedLanguage)
                 let expectsTranslation = (fixedLanguage ?? caption.sourceLanguage)
                     .map { translators[$0] != nil } ?? false
                 overlay?.update(caption, expectsTranslation: expectsTranslation)
@@ -1412,7 +1429,7 @@ private final class LiveSession {
                     try speechQueue.receive(caption, target: language)
                 }
                 if let benchmark {
-                    try benchmark.emit(caption)
+                    try benchmark.emit(raw)
                 } else if options.machineReadable || options.saveOnly {
                     break
                 } else if options.json {
@@ -1421,7 +1438,7 @@ private final class LiveSession {
                     try FileHandle.standardOutput.write(contentsOf: json)
                 } else if options.headless && caption.stage == .final &&
                     (!expectsTranslation || caption.translation != nil) {
-                    let text = caption.translation ?? caption.source
+                    let text = caption.translation ?? caption.displaySource
                     if !text.isEmpty {
                         print(text)
                     }

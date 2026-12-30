@@ -200,7 +200,7 @@ final class CaptionOverlay {
 
     func update(_ caption: Caption, expectsTranslation: Bool) {
         guard !isClosed else { return }
-        let trimmedSource = caption.source.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSource = caption.displaySource.trimmingCharacters(in: .whitespacesAndNewlines)
         let incomingTranslation = caption.translation
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .flatMap { $0.isEmpty ? nil : $0 }

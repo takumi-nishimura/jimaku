@@ -68,6 +68,36 @@ class SessionExportTests(unittest.TestCase):
         )
         return directory
 
+    def test_cleaned_sources_preserve_grouped_translations_and_raw_export(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            events = self.sample_events()[:4]
+            events[1]["cleanup"] = {"text": ""}
+            events[2]["cleanup"] = {"text": "補正後"}
+            session = self.write_session(Path(tmp), events)
+            for fmt in ("text", "srt", "vtt"):
+                result = export_session(session, fmt)
+                self.assertIn("補正後", result)
+                self.assertIn("Slowly", result)
+                self.assertIn("ゆっくり", export_session(session, fmt, raw_source=True))
+            events[2]["cleanup"] = {"text": ""}
+            self.write_session(session, events)
+            self.assertIn("Slowly", export_session(session))
+            self.assertEqual(export_session(session, content="source"), "")
+
+    def test_review_rejects_reserved_sessions_before_starting_swift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session = self.write_session(Path(tmp), self.sample_events())
+            (session / ".confidential").touch()
+            result = subprocess.run(
+                [sys.executable, SCRIPT_PATH.with_name("review_cleanup.py"), session],
+                capture_output=True,
+                check=False,
+                timeout=5,
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stdout, b"")
+            self.assertIn(b"ordinary Jimaku session", result.stderr)
+
     def sample_events(self) -> list[dict]:
         return [
             {
