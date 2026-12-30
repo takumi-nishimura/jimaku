@@ -44,6 +44,7 @@ struct SessionEvent: Codable {
     var endSample: Int?
     var reason: String?
     var source: String?
+    var cleanup: CaptionCleanup?
     var language: String?
     var translation: String?
     var translationStartBlock: Int?
@@ -269,6 +270,7 @@ final class SessionStorage {
             kind: caption.translation == nil ? "utterance" : "translation",
             utterance: caption.block, revision: caption.revision, start: caption.start, end: caption.end,
             source: caption.translation == nil ? caption.source : nil,
+            cleanup: caption.translation == nil ? caption.cleanup : nil,
             language: caption.sourceLanguage?.rawValue ?? (metadata.language == "auto" ? nil : metadata.language),
             translation: caption.translation,
             translationStartBlock: caption.translationStartBlock,

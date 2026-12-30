@@ -105,6 +105,25 @@ class SessionRuntimeTests(unittest.TestCase):
             self.assertNotEqual(same.returncode, 0)
             self.assertEqual(same.stdout, b"")
 
+    def test_cleanup_replay_uses_raw_text_and_filters_unchanged_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            terms = Path(tmp) / "dictionary.json"
+            terms.write_text('{"用後":"用語"}')
+            row = {"utterance": 1, "start": 0, "end": 1, "source": "えっと、用後"}
+            previous = {"text": "用語", "rules": ["dictionary"], "version": 1}
+            result = subprocess.run(
+                [APP_BINARY, "review-cleanup", "--dictionary", terms, "--changes-only"],
+                input=json.dumps(row) + "\n" + json.dumps({**row, "cleanup": previous}),
+                text=True,
+                capture_output=True,
+                timeout=5,
+                check=True,
+            )
+            output = json.loads(result.stdout)
+            self.assertEqual(output["text"], "用語")
+            self.assertEqual(output["previous"], row["source"])
+            self.assertEqual(output["rules"], ["filler", "dictionary"])
+
     def test_whole_file_rejects_incompatible_options_before_starting(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
@@ -633,6 +652,11 @@ serve(sys.stdin.buffer, sys.stdout, generate, args.language)
                     ("final", "暫定字幕です。確定字幕です", "ja"),
                 ],
             )
+            self.assertNotIn("cleanup", captions[0])
+            self.assertNotIn("cleanup", captions[1])
+            self.assertEqual(
+                captions[2]["cleanup"]["text"], "暫定字幕です．確定字幕です"
+            )
             self.assertNotIn("committedSource", captions[0])
             self.assertEqual(captions[1]["committedSource"], "暫定字幕です。")
             self.assertEqual(captions[2]["committedSource"], "暫定字幕です。")
@@ -774,7 +798,7 @@ parser.add_argument("--transcript-mode", choices=("verbatim", "clean"), default=
 args = parser.parse_args()
 
 def generate(pcm, *, language, word_timestamps):
-    return SimpleNamespace(text="確定字幕です", segments=[])
+    return SimpleNamespace(text="えっと、確定字幕です", segments=[])
 
 serve(sys.stdin.buffer, sys.stdout, generate, args.language)
 """
@@ -938,6 +962,8 @@ while True:
             )
             utterances = [event for event in events if event["kind"] == "utterance"]
             self.assertEqual(len(utterances), 1)
+            self.assertEqual(utterances[0]["source"], "えっと、確定字幕です")
+            self.assertEqual(utterances[0]["cleanup"]["text"], "確定字幕です")
             self.assertAlmostEqual(utterances[0]["start"], 0.85, places=6)
             self.assertAlmostEqual(utterances[0]["end"], 2.15, places=6)
             end_events = [event for event in events if event["kind"] == "end"]

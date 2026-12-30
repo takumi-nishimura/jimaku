@@ -77,7 +77,7 @@ capture_help() {
 
 認識と読み上げ
   [--engine whispercpp|cohere|speechcpp] [--draft-model MODEL]
-  [--cohere-transcript-mode verbatim|clean] [--no-vad]
+  [--cohere-transcript-mode verbatim|clean] [--no-cleanup | --dictionary FILE] [--no-vad]
   [--speech-model MODEL] [--speech-device auto|cpu|gpu]
   [--speech-stream | --no-speech-stream] [--speech-keywords FILE]
   [--translate-final-only] [--speak [--speech-output UID | --speech-wav NEW_DIRECTORY]
@@ -128,7 +128,7 @@ jimaku session watch DIRECTORY [--reprocessed] [--cursor BYTES] [--wait SECONDS]
 jimaku session export DIRECTORY [--reprocessed] [--format text|srt|vtt] [--output NEW_FILE]
 jimaku session reprocess DIRECTORY [--to off] [--no-profile]
 jimaku session recover DIRECTORY [--copy-to NEW_DIRECTORY]
-  watch と export は元の字幕を読む．再処理が1件なら --reprocessed，複数なら reprocessed/<id>/ を指定．
+  watch は原文と補正情報を返す．export で原文を使うには --raw-source．再処理が1件なら --reprocessed，複数なら reprocessed/<id>/ を指定．
   例  jimaku session export ./meeting --reprocessed --format srt --output meeting.srt
 USAGE
             ;;
@@ -146,7 +146,7 @@ USAGE
 jimaku session reprocess DIRECTORY [--from auto|en|ja] [--to auto|en|ja|off]
        [--speakers | --no-speakers] [--no-profile] [--json | --machine-readable] [--timing]
        [--engine whispercpp|cohere|speechcpp] [--speech-model MODEL] [--speech-device auto|cpu|gpu]
-       [--whole-file] [--cohere-transcript-mode verbatim|clean]
+       [--whole-file] [--cohere-transcript-mode verbatim|clean] [--no-cleanup | --dictionary FILE]
        [--segmentation live|fixed|long-form] [--window SECONDS] [--context SECONDS]
   元の録音を残し，方式を自動選択する．翻訳を省くには --to off．
   --segmentation live は録音時の区切り方．fixed は発話区間検出なしのCohere Full．
@@ -199,10 +199,12 @@ USAGE
   例  ./jimaku setup speech cohere-transcribe-2.0 cohere-transcribe-2.0-nano
 USAGE
             ;;
+        'dev review-cleanup') echo './jimaku dev review-cleanup DIRECTORY [--reprocessed] [--dictionary FILE] [--changes-only]' ;;
         dev|'dev worker'|'dev check'|'dev build')
             cat <<'USAGE'
 ./jimaku dev build                  準備済みの依存関係でアプリをビルド
 ./jimaku dev check                  モデルを取得せずテストを実行
+./jimaku dev review-cleanup DIR     保存した日本語原文の補正を再現する（JSONL）
 jimaku dev worker [--language ja|en|auto] [--model GGML_MODEL] [--draft-model MODEL]
   バイナリ入力のWhisperワーカーを起動する．
 jimaku live --file AUDIO --benchmark realtime|offline
@@ -566,6 +568,11 @@ if [ "$help_requested" = 1 ]; then
 fi
 
 case "$action" in
+    'dev review-cleanup')
+        require_source_repo "$action"
+        export CLANG_MODULE_CACHE_PATH="${CLANG_MODULE_CACHE_PATH:-$script_dir/.build/modules}"
+        exec python3 -B "$runtime_dir/review_cleanup.py" "$@"
+        ;;
     'dev check')
         [ "$#" -eq 0 ] || usage_error dev
         require_source_repo "$action"
