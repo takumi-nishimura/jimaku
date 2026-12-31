@@ -45,6 +45,7 @@ class Word(TypedDict):
     start: float
     end: float
     suspect: NotRequired[bool]
+    tokens: NotRequired[list[Word]]
 
 
 class TimedSegment(TypedDict):
@@ -246,6 +247,7 @@ def timed_pieces(
                 pieces.append(
                     {
                         "word": text,
+                        "tokens": words[group : index + 1],
                         "start": max(first, words[group]["start"]),
                         "end": min(last, word["end"]),
                         "suspect": any(

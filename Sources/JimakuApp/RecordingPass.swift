@@ -105,6 +105,12 @@ struct RecordingPiece: Codable, Sendable {
     var end: Double
     var speaker: Int?
     var suspect: Bool?
+    struct Token: Codable, Sendable {
+        let word: String
+        let start: Double
+        let end: Double
+    }
+    var tokens: [Token]?
 }
 
 struct RecordingReply: Sendable {
@@ -133,7 +139,7 @@ struct RecordingAttempt: Encodable {
     let warning: String?
     let untrimmed: String?
 
-    init(_ region: RecordingPlan.Region, reply: RecordingReply) {
+    init(_ region: RecordingPlan.Region, reply: RecordingReply, turns: [SpeakerTurn] = []) {
         start = region.input.lowerBound
         stop = region.input.upperBound
         ownedStart = region.owned.lowerBound
@@ -167,6 +173,12 @@ struct RecordingAttempt: Encodable {
         // just the alignable pieces and silently lose the rest of a sentence.
         let compact = { (text: String) in text.filter { !$0.isWhitespace } }
         aligned = !parts.isEmpty && parts.count == reply.pieces.count && compact(parts.map(\.text).joined()) == compact(text)
+        if aligned && !turns.isEmpty && warning == nil {
+            lines = zip(parts, reply.pieces).flatMap { line, piece in
+                line.split(tokens: piece.tokens ?? [], offset: region.input.lowerBound, turns: turns)
+            }
+            return
+        }
         lines = aligned ? parts : clean.isEmpty ? [] : [
             Line(start: region.owned.lowerBound, stop: region.owned.upperBound, text: text, speaker: nil)
         ]
@@ -267,18 +279,20 @@ final class RecordingPass {
     private let audio: WholeFileAudio
     private let recognizer: ASRWorkerRecognizer
     private let storage: SessionStorage
-    private let plan: RecordingPlan
+    private let plan: RecordingPlan?
     private let speakers: Bool
+    private let turns: [SpeakerTurn]
     private var nextBlock = 1
     private let attempts: FileHandle
 
     init(audio: WholeFileAudio, recognizer: ASRWorkerRecognizer, storage: SessionStorage,
-         plan: RecordingPlan, speakers: Bool) throws {
+         plan: RecordingPlan?, speakers: Bool, turns: [SpeakerTurn]) throws {
         self.audio = audio
         self.recognizer = recognizer
         self.storage = storage
         self.plan = plan
         self.speakers = speakers
+        self.turns = turns
         let file = storage.directory.appendingPathComponent("recognition.jsonl")
         let fd = open(file.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
@@ -293,7 +307,7 @@ final class RecordingPass {
         let owned = plan == .longForm ? region.input.lowerBound..<(region.input.lowerBound + padded.count) : region.owned
         let job = AudioWindow.recording(block: nextBlock, samples: padded, start: region.input.lowerBound, owned: owned)
         let reply = try await recognizer.recording(job, speakers: speakers)
-        return RecordingAttempt(region, reply: reply)
+        return RecordingAttempt(region, reply: reply, turns: turns)
     }
 
     func run(interrupted: () -> Bool, emit: (Caption) throws -> Void) async throws {
@@ -301,12 +315,20 @@ final class RecordingPass {
         let encoder = JSONEncoder()
         var previous: RecordingAttempt?
         defer { try? attempts.close() }
-        for (index, region) in plan.regions(total: audio.totalSamples).enumerated() {
+        let regions: [RecordingPlan.Region]
+        if let plan {
+            regions = plan.regions(total: audio.totalSamples)
+        } else {
+            // Android auto mode must redetect the language per Silero utterance.
+            regions = try await audio.utterances().map { .init(input: $0, owned: $0) }
+        }
+        var cursor = 0
+        for (index, region) in regions.enumerated() {
             if interrupted() { return }
             let samples = try audio.samples(in: region.input)
             let primary = try await recognize(region, samples: samples)
             var retries: [RecordingAttempt] = []
-            if plan != .longForm, let warning = primary.warning, region.owned.count >= 320 {
+            if plan != nil, plan != .longForm, let warning = primary.warning, region.owned.count >= 320 {
                 for retry in region.repairs(warning: warning, samples: samples) {
                     if interrupted() { return }
                     retries.append(try await recognize(retry, samples: audio.samples(in: retry.input)))
@@ -355,11 +377,19 @@ final class RecordingPass {
                     startSample: gap.lowerBound, endSample: gap.upperBound, reason: "signal_without_text"
                 ))
             }
-            try storage.append(SessionEvent(
-                kind: "asr_coverage", start: Double(span.lowerBound) / rate, end: Double(span.upperBound) / rate,
-                startSample: span.lowerBound, endSample: span.upperBound
-            ))
+            // Like CaptionSession, include silence inspected by VAD in coverage.
+            try cover(cursor..<span.upperBound)
+            cursor = span.upperBound
         }
+        if !interrupted(), cursor < audio.totalSamples { try cover(cursor..<audio.totalSamples) }
+    }
+
+    private func cover(_ span: Range<Int>) throws {
+        let rate = Double(AudioWindows.sampleRate)
+        try storage.append(SessionEvent(
+            kind: "asr_coverage", start: Double(span.lowerBound) / rate, end: Double(span.upperBound) / rate,
+            startSample: span.lowerBound, endSample: span.upperBound
+        ))
     }
 
     /// Speaker indices are local to a model call. Do not connect identities
@@ -393,5 +423,62 @@ final class RecordingPass {
             previous = point
         }
         return turns
+    }
+}
+
+extension RecordingAttempt.Line {
+    /// Keep the original text slices, including punctuation omitted by the aligner.
+    func split(tokens: [RecordingPiece.Token], offset: Int, turns: [SpeakerTurn]) -> [Self] {
+        guard tokens.count > 1, speaker == nil else { return [self] }
+        let rate = Double(AudioWindows.sampleRate)
+        var low = 0, high = turns.count
+        while low < high {
+            let mid = (low + high) / 2
+            if turns[mid].end * rate <= Double(start) { low = mid + 1 } else { high = mid }
+        }
+        var cursor = text.startIndex, first = text.startIndex
+        var result: [Self] = []
+        var prior: Int?, previousTime = Double(start) - 1
+        var left = start
+        for token in tokens {
+            let word = token.word.trimmingCharacters(in: .whitespacesAndNewlines)
+            let time = Double(offset) + (token.start + token.end) * rate / 2
+            guard token.start >= 0, token.end >= token.start, time >= previousTime,
+                  time >= Double(start) - 1, time <= Double(stop) + 1 else { return [self] }
+            if word.isEmpty { continue }
+            guard let range = text.range(of: word, range: cursor..<text.endIndex) else { return [self] }
+            cursor = range.upperBound
+            while low < turns.count && turns[low].end * rate <= time { low += 1 }
+            guard low < turns.count else { break }
+            let turn = turns[low]
+            guard turn.start * rate <= time else { continue }
+            // An explicit overlap may form its own unlabelled group. Silence never does.
+            let id = turn.speaker ?? 0
+            if let prior, prior != id {
+                let cut = Int((turn.start * rate).rounded())
+                guard cut > left, cut < stop, Double(cut) > previousTime,
+                      range.lowerBound > first else { return [self] }
+                result.append(Self(start: left, stop: cut, text: String(text[first..<range.lowerBound]), speaker: nil))
+                first = range.lowerBound
+                left = cut
+            }
+            prior = id
+            previousTime = time
+        }
+        guard !result.isEmpty else { return [self] }
+        result.append(Self(start: left, stop: stop, text: String(text[first...]), speaker: nil))
+        // A one-character fragment stays with the shorter neighbour. Overlap
+        // evidence then keeps the merged line anonymous during export.
+        while result.count > 1, let i = result.firstIndex(where: {
+            $0.text.trimmingCharacters(in: .whitespacesAndNewlines).count <= 1
+        }) {
+            let joinLeft = i > 0 && (i == result.count - 1 || result[i-1].text.count <= result[i+1].text.count)
+            let j = joinLeft ? i-1 : i
+            let a = result[j], b = result[j+1]
+            result.replaceSubrange(j...j+1, with: [Self(start: a.start, stop: b.stop, text: a.text + b.text, speaker: nil)])
+        }
+        // Do not turn part of a valid sentence into a filtered standalone fragment.
+        guard result.allSatisfy({ !CaptionTextFilter.clean($0.text).isEmpty }) else { return [self] }
+        return result
     }
 }

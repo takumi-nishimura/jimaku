@@ -87,6 +87,11 @@ struct Piece {
     std::string text;
     int speaker = -1;
     bool suspect = false;
+    struct TimedToken {
+        double start, end;
+        std::string text;
+    };
+    std::vector<TimedToken> tokens{};
 };
 
 std::string owned_text(const speech_result* result, const Window& window, Boundary& boundary,
@@ -147,6 +152,7 @@ std::string owned_text(const speech_result* result, const Window& window, Bounda
             pieces.back().text += tokens[i].text;
             pieces.back().end = std::max(pieces.back().end, end);
         }
+        pieces.back().tokens.push_back({start, end, tokens[i].text});
         if (end - start > 2.5) pieces.back().suspect = true;
     }
     return selected;
@@ -207,7 +213,14 @@ void serve(speech_model* model, const Options& options) {
                     std::cout << R"({"start":)" << std::setprecision(12) << piece.start
                               << R"(,"end":)" << piece.end << R"(,"speaker":)" << piece.speaker
                               << R"(,"suspect":)" << (piece.suspect ? "true" : "false")
-                              << R"(,"word":")" << wire::json_escape(piece.text) << R"("})";
+                              << R"(,"word":")" << wire::json_escape(piece.text) << R"(","tokens":[)";
+                    for (size_t j = 0; j < piece.tokens.size(); ++j) {
+                        const auto& token = piece.tokens[j];
+                        if (j) std::cout << ',';
+                        std::cout << R"({"start":)" << token.start << R"(,"end":)" << token.end
+                                  << R"(,"word":")" << wire::json_escape(token.text) << R"("})";
+                    }
+                    std::cout << "]}";
                 }
                 std::cout << ']';
             }
