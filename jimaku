@@ -46,6 +46,8 @@ Live captions and two-way English–Japanese translation for macOS
   jimaku duplex --help          2人の音声を分けて双方向に通訳する方法を確認
 
 保存した会話
+  jimaku sync                   Androidの録音をWi-Fi経由で差分同期
+  jimaku session receive        AndroidからUSBで録音を受信
   jimaku session open           保存先をFinderで開く
   jimaku session watch DIR      発話と終了状態をJSONで読む
   jimaku session export DIR     テキスト・SRT・WebVTTに書き出す
@@ -124,6 +126,7 @@ USAGE
         session)
             cat <<'USAGE'
 jimaku session open
+jimaku session receive [--serial SERIAL] [--root DIRECTORY]
 jimaku session watch DIRECTORY [--reprocessed] [--cursor BYTES] [--wait SECONDS] [--limit COUNT]
 jimaku session export DIRECTORY [--reprocessed] [--format text|srt|vtt] [--output NEW_FILE]
 jimaku session reprocess DIRECTORY [--to off] [--no-profile]
@@ -133,6 +136,7 @@ jimaku session recover DIRECTORY [--copy-to NEW_DIRECTORY]
 USAGE
             ;;
         'session open') echo 'jimaku session open    JIMAKU_SESSIONS_DIR または ~/Jimaku/sessions/ をFinderで開く．' ;;
+        'session receive') exec python3 -B "$runtime_dir/session_receive.py" --help ;;
         'session watch') exec python3 -B "$runtime_dir/session_watch.py" --help ;;
         'session export') exec python3 -B "$runtime_dir/session_export.py" --help ;;
         'session recover')
@@ -556,6 +560,7 @@ case "${1:-}" in
         esac ;;
     setup-speakers|setup-speech|setup-profile|setup-voice|setup-separation)
         action="setup ${1#setup-}"; shift ;;
+    sync) shift; if [ "$help_requested" = 1 ]; then set -- --help; fi; exec python3 -B "$runtime_dir/session_sync.py" "$script_dir/jimaku" "$@" ;;
     open|watch|export|recover|reprocess) action="session $1"; shift ;;
     turns|separate) action="audio $1"; shift ;;
     build|check|worker) action="dev $1"; shift ;;
@@ -686,7 +691,7 @@ case "$action" in
         export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
         exec "$python" -B "$runtime_dir/separate.py" "$@"
         ;;
-    'session watch'|'session export')
+    'session watch'|'session export'|'session receive')
         script="$runtime_dir/session_${action#session }.py"
         if [ ! -r "$script" ]; then
             printf '%s\n' 'jimaku: Run ./jimaku setup from the source directory first.' >&2

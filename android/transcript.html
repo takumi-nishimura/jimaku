@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>jimaku ｜ 文字起こしの試作</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font:15px system-ui,sans-serif;color:var(--foreground,#202729)}
+main{max-width:410px;margin:auto;background:#fcfbf7;color:#232e30;border:1px solid #d8dedb;border-radius:24px;overflow:hidden}
+header,footer{display:flex;align-items:center;justify-content:space-between;padding:14px 20px;gap:12px}
+header{border-bottom:1px solid #e3e5df}
+h1{font-size:17px;margin:0;letter-spacing:.04em}
+#clock{font:14px ui-monospace,monospace;font-variant-numeric:tabular-nums}
+#status{color:#a73930;font-size:12px}
+section{position:relative}
+article{height:416px;overflow:auto;overscroll-behavior:contain;overflow-anchor:none;padding:4px 22px 40px;scrollbar-width:thin;scrollbar-color:#c7cfca transparent}
+article p{font-size:17px;line-height:1.87;margin:20px 0 0;letter-spacing:.025em;overflow-wrap:anywhere}
+time{display:block;color:#617570;font:12px ui-monospace,monospace;margin:0 0 6px}
+#draft{color:#677977}
+#draft:after{content:"";display:inline-block;width:2px;height:1em;vertical-align:-.1em;margin-left:3px;background:#11806d}
+footer{border-top:1px solid #e3e5df;color:#526560;font-size:13px}
+button{border:0;border-radius:30px;font:inherit;font-weight:600;cursor:pointer;padding:0 16px;min-height:48px;color:white;background:#16594e}
+#stop{background:#fae4df;color:#962f27}
+#back{padding:0 12px;font-size:12px}
+footer{flex-wrap:wrap}
+aside{font-size:12px;text-align:center;margin:10px auto 0;color:var(--muted-foreground,#687370)}
+</style>
+<main>
+<header><h1>開発ミーティング</h1><div><span id="status">● 録音中</span>　<span id="clock"></span></div></header>
+<section>
+<article tabindex="0" aria-label="会議の文字起こし"></article>
+
+</section>
+<footer><button id="back" hidden>↓ 最新へ</button><span id="mode" role="status">最新を表示中</span><button id="stop">■　録音を終了</button></footer>
+</main>
+<aside>架空の会議を使ったデモです．マイクは使いません．</aside>
+<script>
+const $=s=>document.querySelector(s), log=$('article'),back=$('#back'),stopButton=$('#stop');
+const fmt=s=>[Math.floor(s/60),s%60].map(x=>String(x).padStart(2,'0')).join(':');
+const historyRows=[
+[0,'今日は，来週の体験会で参加者に試してもらう内容を決めたいと思います．'],
+[12,'前回は最初に機能を全部説明しましたよね．今回は実際に使ってもらう時間をもう少し増やしてみませんか？'],
+[26,'そうですね．最初の説明を短くして，まず二人で話してもらいましょう．'],
+[37,'その間に，話した内容がどう記録されるかを見てもらうと分かりやすいと思います．'],
+[49,'会話の途中で，少し前に決めたことを確認したくなる場面もありそうですね．'],
+[61,'たとえば，集合時間をもう一度確認したいときですね．画面を上に戻して読んでいる間も，録音は続けたいです．']];
+const lines=['えっと，読み返している間は，今見ている文章が動かないようにしましょう．','新しい発言があれば，下に件数を出しておくのはどうでしょうか？','それなら，読み終えたところで最新の発言に戻れますね．','最後に，記録した内容を見ながら，決まったことを確認してもらいましょう．','当日は会場の後ろにも席を用意して，声の聞こえ方を確かめたいです．','では，資料の準備は木曜日までにお願いします．'];
+let following,unread,seconds,index,step,current,timer,running;
+function paragraph(at,text){
+ const p=document.createElement('p'),time=document.createElement('time');
+ time.textContent=fmt(at);p.append(time,document.createTextNode(text));log.append(p);return p;
+}
+function paint(){
+ $('#clock').textContent=fmt(seconds);
+ back.hidden=following;$('#mode').hidden=!following;
+ back.textContent='↓ 最新へ'+(unread?' · 新着 '+unread+'件':'');
+ $('#mode').textContent=following?(running?'最新を表示中':'全文を表示中'):'読み返し中';
+ if(following)log.scrollTop=log.scrollHeight;
+}
+function follow(value){following=value;if(value)unread=0;paint()}
+log.onscroll=()=>follow(log.scrollHeight-log.clientHeight-log.scrollTop<3);
+back.onclick=()=>follow(true);
+function finish(){
+ clearInterval(timer);running=false;
+ if(current){current.lastChild.data=current.lastChild.data.replace(/^えっと，/,'');current.removeAttribute('id')}
+ $('#status').textContent='終了';stopButton.textContent='もう一度試す';paint();
+}
+function tick(){
+ seconds++;
+ if(!current){current=paragraph(seconds,'');current.id='draft';if(!following)unread++}
+ const text=lines[index];
+ current.lastChild.data=text.slice(0,++step*4);
+ if(step*4>=text.length){
+ current.lastChild.data=text.replace(/^えっと，/,'');current.removeAttribute('id');current=null;index++;step=0;
+ if(index===lines.length)return finish();
+ }
+ paint();
+}
+function start(){
+ log.replaceChildren();historyRows.forEach(row=>paragraph(...row));
+ running=true;following=true;unread=0;seconds=75;index=0;step=0;current=null;
+ $('#status').textContent='● 録音中';stopButton.textContent='■　録音を終了';
+ tick();timer=setInterval(tick,1000);
+}
+stopButton.onclick=()=>running?finish():start();
+start();
+</script>
+</html>

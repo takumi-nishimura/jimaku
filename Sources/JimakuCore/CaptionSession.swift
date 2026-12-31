@@ -476,6 +476,7 @@ public actor CaptionSession {
     private let recognizer: any SpeechRecognizer
     private let translator: (any CaptionTranslator)?
     private let languageRecognizer: (any LanguageDetectingSpeechRecognizer)?
+    private let detectEachUtterance: Bool
     private let boundaryRecognizer: (any ForcedBoundarySpeechRecognizer)?
     private let translators: [CaptionLanguage: any CaptionTranslator]
     private let emitTranslationPartials: Bool
@@ -552,6 +553,7 @@ public actor CaptionSession {
         self.recognizer = recognizer
         self.translator = translator
         self.languageRecognizer = nil
+        self.detectEachUtterance = false
         self.boundaryRecognizer = forcedBoundaryRecognizer
         self.translators = [:]
         self.emitTranslationPartials = emitTranslationPartials
@@ -571,6 +573,7 @@ public actor CaptionSession {
     public init(
         detecting recognizer: any LanguageDetectingSpeechRecognizer,
         translators: [CaptionLanguage: any CaptionTranslator],
+        detectEachUtterance: Bool = false,
         emitTranslationPartials: Bool = true,
         enableDrafts: Bool = true,
         previewForcedContinuations: Bool = false,
@@ -586,6 +589,7 @@ public actor CaptionSession {
         self.recognizer = recognizer
         self.translator = nil
         self.languageRecognizer = recognizer
+        self.detectEachUtterance = detectEachUtterance
         self.boundaryRecognizer = forcedBoundaryRecognizer
         self.translators = translators
         self.emitTranslationPartials = emitTranslationPartials
@@ -786,6 +790,7 @@ public actor CaptionSession {
     }
 
     private func shouldResetLanguageDetection(for job: AudioWindow) -> Bool {
+        if detectEachUtterance { return true }
         guard languageRecognizer != nil, let lastSpeechEnd else { return false }
         let start = Double(job.span.lowerBound) / Double(AudioWindows.sampleRate)
         return start - lastSpeechEnd >= Self.languageRedetectionGap
@@ -855,7 +860,7 @@ public actor CaptionSession {
         var effectiveLanguage = language
         // Each incremental decoder starts with fresh language detection. An
         // acronym from a draft must not lock later turns to the wrong language.
-        if languageRecognizer != nil && !windows.incrementalRecognition {
+        if languageRecognizer != nil && !windows.incrementalRecognition && !detectEachUtterance {
             if let lockedSourceLanguage {
                 effectiveLanguage = lockedSourceLanguage
             } else if let language {

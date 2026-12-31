@@ -1417,6 +1417,25 @@ final class CaptionSessionTests: XCTestCase {
         XCTAssertEqual(second?.sourceLanguage, .english)
     }
 
+    func testPerUtteranceDetectionSwitchesWithoutLongSilence() async {
+        let recognizer = ResettableBilingualRecognizer()
+        let session = CaptionSession(
+            detecting: recognizer, translators: [:], detectEachUtterance: true, enableDrafts: false
+        )
+        let utterance = audio(0.6) + audio(0.8, amplitude: 0)
+        await session.append(utterance + utterance)
+        await session.finish()
+        var languages: [CaptionLanguage] = []
+        for await event in session.events {
+            if case let .caption(caption) = event, caption.stage == .final, let language = caption.sourceLanguage {
+                languages.append(language)
+            }
+        }
+        let resets = await recognizer.resetCount
+        XCTAssertEqual(resets, 2)
+        XCTAssertEqual(languages, [.english, .japanese])
+    }
+
     func testAutomaticTranslationRedetectsLanguageAfterLongSilence() async {
         let recognizer = ResettableBilingualRecognizer()
         let toJapanese = ImmediateTranslator()

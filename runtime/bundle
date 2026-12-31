@@ -12,7 +12,7 @@ fi
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Helpers"
 cp "$binary" "$app/Contents/MacOS/jimaku"
 cp "$runtime/Info.plist" "$app/Contents/Info.plist"
-for script in translate.py speakers.py session_watch.py session_export.py cohere_asr_worker.py cohere_model.py speech_runtime.py voice_model.py reference_voice.py voice_profile.py turn_taking.py separation_model.py separate.py isolation_worker.py speaker_context.py setup_speakers.py; do
+for script in translate.py speakers.py session_watch.py session_export.py session_receive.py session_sync.py sync_qr.swift cohere_asr_worker.py cohere_model.py speech_runtime.py voice_model.py reference_voice.py voice_profile.py turn_taking.py separation_model.py separate.py isolation_worker.py speaker_context.py setup_speakers.py; do
     cp "$runtime/$script" "$app/Contents/Resources/$script"
 done
 cp "$whisper_worker" "$app/Contents/Helpers/jimaku-whisper-worker"
