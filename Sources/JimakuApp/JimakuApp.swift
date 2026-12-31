@@ -1203,6 +1203,7 @@ private final class LiveSession {
         } else {
             session = CaptionSession(
                 detecting: detectingRecognizer, translators: translators,
+                detectEachUtterance: options.wholeFile && ProcessInfo.processInfo.environment["JIMAKU_ANDROID_BILINGUAL"] == "1",
                 emitTranslationPartials: emitTranslationPartials,
                 enableDrafts: options.enableDrafts,
                 previewForcedContinuations: hasAlignedContinuations,
