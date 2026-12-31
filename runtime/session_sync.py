@@ -3,6 +3,7 @@
 import argparse
 import fcntl
 import hashlib
+import html
 import http.client
 import json
 import os
@@ -165,7 +166,48 @@ class Packet:
         self.file.seek(0)
 
 
-def result(folder):
+def write_transcripts(folder, run, cues):
+    """Keep generated files separate from the immutable session and phone payload."""
+    dest = folder / "sync-export"
+    if dest.is_symlink():
+        raise ValueError("書き出し先にリンクは使用できません")
+    dest.mkdir(mode=0o700, exist_ok=True)
+    rows = []
+    lines = [f"# {folder.name}", ""]
+    for cue in cues:
+        rows.append(
+            dict(
+                start=cue.start,
+                end=cue.end,
+                speaker=cue.speaker,
+                is_self=cue.is_self,
+                text=cue.source,
+            )
+        )
+        stamp = export.format_timestamp(export.to_milliseconds(cue.start), ".")
+        label = f" **{cue.label}**" if cue.label else ""
+        text = re.sub(
+            r"([\\`*_{}\[\]~|])", r"\\\1", html.escape(cue.source, quote=False)
+        )
+        lines.extend([f"`{stamp}`{label} {text}", ""])
+    document = dict(recording=folder.name, run=run.name, utterances=rows)
+    for name, content in (
+        ("transcript.md", "\n".join(lines)),
+        ("transcript.json", json.dumps(document, ensure_ascii=False, indent=2) + "\n"),
+    ):
+        path = dest / name
+        data = content.encode()
+        try:
+            with watch.open_session_file(path) as existing:
+                if existing.read(len(data) + 1) == data:
+                    continue
+        except FileNotFoundError:
+            pass
+        atomic(path, data)
+        print("書き出し", path, flush=True)
+
+
+def export_result(folder):
     _, meta = watch.ordinary_session(folder)
     runs = folder / "reprocessed"
     if runs.is_symlink():
@@ -182,11 +224,12 @@ def result(folder):
             continue
         if watch.read_session_object(run / "end.json").get("status") != "complete":
             continue
-        utterances, _, turns, _ = export.load_session_records(run)
-        index = export.SpeakerIndex(turns)
+        utterances, _, turns, matches = export.load_session_records(run)
+        cues = export.build_cues(utterances, [], turns, "source", matches)
+        write_transcripts(folder, run, cues)
         lines = []
-        for u in utterances:
-            speaker, _ = index.evidence(u.start, u.end)
+        for u in cues:
+            speaker = u.speaker
             labels = (
                 [dict(start=u.start, end=u.end, speaker=speaker)]
                 if speaker and speaker <= 26
@@ -252,15 +295,11 @@ def pull(client, root, r, preview=False):
     return folder
 
 
-def send(client, folder, row):
-    data = result(folder)
-    if data is None:
-        return False
+def send(client, folder, row, data):
     digest = hashlib.sha256(data).hexdigest()
     if data and row.get("result") != digest:
         client.request("/result/" + row["id"] + "/" + row["hash"] + "/" + digest, data)
         print("高精度版を返送", folder.name, flush=True)
-    return True
 
 
 def terms_data(terms):
@@ -400,8 +439,18 @@ def main():
     parser.add_argument(
         "--no-reprocess", action="store_true", help="新しい再処理を開始しない"
     )
-    parser.add_argument(
-        "--wait", action="store_true", help="再処理後に同じ接続先へ返送"
+    delivery = parser.add_mutually_exclusive_group()
+    delivery.add_argument(
+        "--wait",
+        action="store_true",
+        default=True,
+        help="再処理後にそのまま返送（標準）",
+    )
+    delivery.add_argument(
+        "--defer-return",
+        dest="wait",
+        action="store_false",
+        help="今回再処理する録音は次回の同期で返送",
     )
     parser.add_argument(
         "--root",
@@ -443,61 +492,111 @@ def main():
 
 def sync(cli, args, client, terms=None):
     jobs = []
-    for r in json.loads(client.request("/list")):
-        folder = pull(client, args.root, r, args.preview)
-        if folder and not send(client, folder, r) and not args.no_reprocess:
-            jobs.append((folder, r))
-    if not args.preview:
-        client.request("/finish", b"")
+    failed = []
+    pending = []
+    errors = (
+        OSError,
+        http.client.HTTPException,
+        ValueError,
+        EOFError,
+        subprocess.SubprocessError,
+    )
+
+    def deliver(folder, row, data):
+        try:
+            send(client, folder, row, data)
+        except errors as exc:
+            pending.append(folder.name)
+            print(folder.name, "返送保留．次回の同期で再送します", exc, file=sys.stderr)
+
+    def finish():
+        if failed:
+            return
+        try:
+            client.request("/finish", b"")
+        except errors as exc:
+            print("端末への完了通知に失敗しました", exc, file=sys.stderr)
+
+    for row in json.loads(client.request("/list")):
+        try:
+            folder = pull(client, args.root, row, args.preview)
+            if not folder:
+                continue
+            data = export_result(folder)
+            if data is not None:
+                deliver(folder, row, data)
+            elif not args.no_reprocess:
+                jobs.append((folder, row))
+        except errors as exc:
+            failed.append(row["id"])
+            print(row["id"], "取得・書き出し失敗", exc, file=sys.stderr)
+    if args.preview:
+        if failed:
+            raise ValueError("確認失敗 " + ", ".join(failed))
+        return
+
+    wait = args.wait and bool(jobs)
+    if not wait:
+        finish()
+    print(
+        "取得処理終了．"
+        + (
+            "返送までAndroidの同期画面を開いたままにしてください"
+            if wait
+            else "Androidは閉じて構いません"
+        ),
+        flush=True,
+    )
+    for i, (folder, row) in enumerate(jobs, 1):
+        print(f"再文字起こし中 [{i}/{len(jobs)}]", folder, flush=True)
+        try:
+            reprocess(cli, folder, row, terms)
+            data = export_result(folder)
+            if data is None:
+                raise ValueError("完了した再処理結果がありません")
+            if args.wait:
+                deliver(folder, row, data)
+            elif data:
+                pending.append(folder.name)
+        except errors as exc:
+            failed.append(folder.name)
+            print(folder.name, "再処理・書き出し失敗", exc, file=sys.stderr)
+    if wait:
+        finish()
+    if pending:
         print(
-            "転送完了．"
-            + (
-                "返送まで同期待機を続けてください"
-                if args.wait and jobs
-                else "Androidは閉じて構いません"
-            ),
-            flush=True,
+            f"次回返送予定 {len(pending)}件．Androidの同期画面を開いて再度 jimaku sync を実行してください"
         )
-    failed = False
-    for folder, row in jobs:
-        print("再文字起こし中", folder, flush=True)
-        language = rx.input_language(row.get("language"))
-        proc = subprocess.run(
-            [
-                cli,
-                "session",
-                "reprocess",
-                str(folder),
-                "--engine",
-                "cohere",
-                "--from",
-                language,
-                "--to",
-                "off",
-                *(
-                    ["--whole-file"]
-                    if language == "auto"
-                    else ["--segmentation", "fixed"]
-                ),
-                "--speakers",
-                *(["--dictionary", str(terms)] if terms and language != "en" else []),
-            ],
-            stdout=subprocess.DEVNULL,
-            env={
-                **os.environ,
-                "JIMAKU_ANDROID_BILINGUAL": "1" if language == "auto" else "0",
-            },
-        )
-        if proc.returncode:
-            failed = True
-            continue
-        if args.wait:
-            try:
-                send(client, folder, row)
-            except (OSError, http.client.HTTPException, ValueError):
-                print("返送保留．次回の同期で再送します")
     if failed:
-        raise ValueError("再処理できなかった録音があります．録音はMacに保存済みです")
+        raise ValueError("同期失敗 " + ", ".join(failed))
+    print("Macでの同期処理が終了しました")
+
+
+def reprocess(cli, folder, row, terms):
+    language = rx.input_language(row.get("language"))
+    subprocess.run(
+        [
+            cli,
+            "session",
+            "reprocess",
+            str(folder),
+            "--engine",
+            "cohere",
+            "--from",
+            language,
+            "--to",
+            "off",
+            *(["--whole-file"] if language == "auto" else ["--segmentation", "fixed"]),
+            "--speakers",
+            *(["--dictionary", str(terms)] if terms and language != "en" else []),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        env={
+            **os.environ,
+            "JIMAKU_ANDROID_BILINGUAL": "1" if language == "auto" else "0",
+        },
+    )
 
 
 if __name__ == "__main__":

@@ -46,7 +46,7 @@ Live captions and two-way English–Japanese translation for macOS
   jimaku duplex --help          2人の音声を分けて双方向に通訳する方法を確認
 
 保存した会話
-  jimaku sync                   Androidの録音をWi-Fi経由で差分同期
+  jimaku sync                   Androidの録音を差分取得し，再文字起こしして返送
   jimaku session receive        AndroidからUSBで録音を受信
   jimaku session open           保存先をFinderで開く
   jimaku session watch DIR      発話と終了状態をJSONで読む
