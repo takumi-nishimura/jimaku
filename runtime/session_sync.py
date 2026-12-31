@@ -65,6 +65,9 @@ def atomic(path, data):
 
 
 class Client:
+    CONNECT_TIMEOUT = 6
+    RESPONSE_TIMEOUT = 100
+
     def __init__(self, host, store, qr=False, pair=False):
         self.host = host
         self.token = ""
@@ -107,16 +110,29 @@ class Client:
         ctx.check_hostname = False
         # Authenticate the exact certificate before sending any request or token.
         ctx.verify_mode = ssl.CERT_NONE
-        conn = http.client.HTTPSConnection(self.host, context=ctx, timeout=100)
-        conn.connect()
-        cert = conn.sock.getpeercert(binary_form=True)
-        if not cert:
+        # Fail promptly on an unreachable address. Once connected, allow the
+        # full pairing prompt and long pauses while the phone hashes recordings.
+        conn = http.client.HTTPSConnection(
+            self.host, context=ctx, timeout=self.CONNECT_TIMEOUT
+        )
+        try:
+            conn.connect()
+            cert = conn.sock.getpeercert(binary_form=True)
+            if not cert:
+                raise ValueError("端末証明書を取得できません")
+            pin = hashlib.sha256(cert).hexdigest()
+            if self.pin and pin != self.pin:
+                raise ValueError("端末証明書が変更されました")
+            conn.sock.settimeout(self.RESPONSE_TIMEOUT)
+        except TimeoutError as exc:
             conn.close()
-            raise ValueError("端末証明書を取得できません")
-        pin = hashlib.sha256(cert).hexdigest()
-        if self.pin and pin != self.pin:
+            raise TimeoutError(
+                "端末への接続がタイムアウトしました．Androidで「Macと同期」を開き，"
+                "同じWi-Fiで --host を省いて自動検出するか，表示中の接続先を確認してください"
+            ) from exc
+        except (OSError, ValueError, http.client.HTTPException):
             conn.close()
-            raise ValueError("端末証明書が変更されました")
+            raise
         self.pin = pin
         return conn
 

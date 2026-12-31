@@ -73,6 +73,38 @@ def test_discovery(monkeypatch):
     assert sync.discover() == "phone.local:12345"
 
 
+@pytest.mark.parametrize("case", ["ok", "timeout", "other-device", "no-certificate"])
+def test_connect_separates_address_timeout_from_pairing(monkeypatch, case):
+    from unittest.mock import Mock
+
+    connection = Mock()
+    connection.sock.getpeercert.return_value = (
+        b"" if case == "no-certificate" else b"test-device"
+    )
+    if case == "timeout":
+        connection.connect.side_effect = TimeoutError()
+    factory = Mock(return_value=connection)
+    monkeypatch.setattr(sync.http.client, "HTTPSConnection", factory)
+    client = sync.Client.__new__(sync.Client)
+    client.host = "192.0.2.1:443"
+    client.pin = "b" * 64 if case == "other-device" else ""
+    original_pin = client.pin
+    if case == "ok":
+        assert client.connect() is connection
+        assert client.pin == hashlib.sha256(b"test-device").hexdigest()
+        connection.sock.settimeout.assert_called_once_with(100)
+        connection.close.assert_not_called()
+    else:
+        error = TimeoutError if case == "timeout" else ValueError
+        with pytest.raises(error, match="--host" if case == "timeout" else "証明書"):
+            client.connect()
+        connection.close.assert_called_once()
+        assert client.pin == original_pin
+    connection.request.assert_not_called()
+    assert factory.call_count == 1
+    assert factory.call_args.kwargs["timeout"] == 6
+
+
 def test_resend(monkeypatch, tmp_path):
     data = b'{"text":"ok"}\n'
     calls = []
