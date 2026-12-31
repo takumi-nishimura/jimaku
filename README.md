@@ -16,7 +16,7 @@ Apple Silicon Mac で，再生音声やマイク音声を端末内で認識・�
 | 対面の会話で話者ごとに字幕にラベルを付ける | `jimaku live --mic --speakers --to off` |
 | マイク音声の字幕だけを保存する | `jimaku live --mic --to off --save ./captions` |
 | 対面会議を録音し，終了後に再文字起こしする | `jimaku record ./meeting --mic` |
-| [Androidの録音をWi-Fiで取り込み，Macで再文字起こしする](android/app/README.md#wi-fiで同期) | Androidで「Macと同期」を開き，Macで `./jimaku sync` |
+| [Androidの録音をWi-Fiで取り込み，Macで再文字起こしして返送する](android/app/README.md#wi-fiで同期) | Androidで「Macと同期」を開き，Macで `./jimaku sync` |
 | 再生音声を録音し，ライブ字幕と音声だけを残す | `jimaku record ./lecture --no-reprocess` |
 | 2人の音声を分けて通訳する | `jimaku duplex --help` |
 | 会議の再文字起こしをテキストにする | `jimaku session export ./meeting --reprocessed --output meeting.txt` |

@@ -2,6 +2,8 @@ import hashlib
 import io
 import json
 import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -73,13 +75,12 @@ def test_discovery(monkeypatch):
 
 def test_resend(monkeypatch, tmp_path):
     data = b'{"text":"ok"}\n'
-    monkeypatch.setattr(sync, "result", lambda _: data)
     calls = []
     phone = Phone()
     monkeypatch.setattr(phone, "request", lambda path, body: calls.append(body))
     r = phone.row()
-    assert sync.send(phone, tmp_path, r)
-    assert sync.send(phone, tmp_path, dict(r, result=hashlib.sha256(data).hexdigest()))
+    sync.send(phone, tmp_path, r, data)
+    sync.send(phone, tmp_path, dict(r, result=hashlib.sha256(data).hexdigest()), data)
     assert calls == [data]
 
 
@@ -106,6 +107,7 @@ def test_reprocess_uses_recording_language(mode, tmp_path, monkeypatch):
         if argv[0] != "jimaku":
             return run(argv, **kwargs)
         calls.append((argv, kwargs["env"]["JIMAKU_ANDROID_BILINGUAL"]))
+        complete(Path(argv[3]))
         return subprocess.CompletedProcess(argv, 0)
 
     monkeypatch.setattr(subprocess, "run", record)
@@ -194,3 +196,139 @@ def test_suggestions_are_review_only(monkeypatch, tmp_path, capsys):
         "count": 1,
     }
     assert not list(tmp_path.iterdir())
+
+
+def complete(folder):
+    parent = json.loads((folder / "session.json").read_text())
+    run = folder / "reprocessed" / "run1"
+    run.mkdir(parents=True)
+    (run / "session.json").write_text(
+        json.dumps(dict(schema=1, reprocessOf=parent["id"]))
+    )
+    (run / "end.json").write_text('{"status":"complete"}')
+    turns = [dict(start=0, end=1, speaker=1)]
+    events = [
+        dict(kind="speaker_window", status="ready", turns=turns),
+        dict(kind="speaker_match", status="self", turns=turns),
+        dict(
+            kind="utterance",
+            start=0,
+            end=1,
+            utterance=1,
+            source="えーtest",
+            cleanup=dict(text="test <tag>"),
+        ),
+    ]
+    (run / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+
+
+@pytest.mark.parametrize("mode", ["default", "defer", "disconnect"])
+def test_sync_delivery(tmp_path, monkeypatch, mode):
+    phone = Phone()
+    row = phone.row()
+    calls = []
+    request = phone.request
+
+    def respond(path, body=None, packet=None):
+        calls.append(path.split("/")[1])
+        if path == "/terms":
+            return b"{}"
+        if path == "/list":
+            return json.dumps([row]).encode()
+        if path.startswith("/result/"):
+            if mode == "disconnect" and calls.count("result") == 1:
+                raise ConnectionError()
+            assert body is not None
+            assert json.loads(body) == dict(
+                start=0,
+                end=1,
+                text="test <tag>",
+                turns=[dict(start=0, end=1, speaker=1)],
+            )
+            row["result"] = hashlib.sha256(body).hexdigest()
+        return request(path, body, packet)
+
+    monkeypatch.setattr(phone, "request", respond)
+    monkeypatch.setattr(sync, "Client", lambda *args: phone)
+    monkeypatch.setenv("JIMAKU_SYNC_STATE", str(tmp_path / "state"))
+
+    def process(cli, folder, row, terms):
+        calls.append("process")
+        complete(folder)
+
+    monkeypatch.setattr(sync, "reprocess", process)
+
+    def go(*flags):
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["sync", "jimaku", "--host", "phone", "--root", str(tmp_path), *flags],
+        )
+        sync.main()
+
+    go("--list")
+    assert calls == ["terms", "list"]
+    go(*(["--defer-return"] if mode == "defer" else []))
+    dest = tmp_path / ("android-" + row["id"]) / "sync-export"
+    md = dest / "transcript.md"
+    assert "**自分** test &lt;tag&gt;" in md.read_text()
+    document = json.loads((dest / "transcript.json").read_text())
+    assert document["utterances"] == [
+        dict(start=0, end=1, speaker=1, is_self=True, text="test <tag>")
+    ]
+    if mode == "defer":
+        assert calls[-2:] == ["finish", "process"]
+    else:
+        assert calls[-3:] == ["process", "result", "finish"]
+    assert ("result" in row) == (mode == "default")
+    stamp = md.stat().st_mtime_ns
+    go("--no-reprocess")
+    go()
+    assert row["result"]
+    assert calls.count("result") == (2 if mode == "disconnect" else 1)
+    assert calls.count("process") == phone.downloads == 1
+    assert md.stat().st_mtime_ns == stamp
+
+
+def test_retry_only_failed_recording(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    phone = Phone()
+    rows = [phone.row(), dict(phone.row(), id="1798707587713")]
+    request = phone.request
+    processed = []
+    sent = []
+
+    def respond(path, body=None, packet=None):
+        if path == "/list":
+            return json.dumps(rows).encode()
+        if path.startswith("/result/"):
+            _, _, stamp, _, digest = path.split("/")
+            sent.append(stamp)
+            next(r for r in rows if r["id"] == stamp)["result"] = digest
+        return request(path, body, packet)
+
+    def process(cli, folder, row, terms):
+        processed.append(row["id"])
+        if len(processed) == 1:
+            raise subprocess.CalledProcessError(1, "jimaku")
+        complete(folder)
+
+    monkeypatch.setattr(phone, "request", respond)
+    monkeypatch.setattr(sync, "reprocess", process)
+    args = SimpleNamespace(root=tmp_path, preview=False, no_reprocess=False, wait=True)
+    first, second = [r["id"] for r in rows]
+    with pytest.raises(ValueError, match=first):
+        sync.sync("jimaku", args, phone)
+    assert sent == [second]
+    sync.sync("jimaku", args, phone)
+    assert processed == [first, second, first]
+    assert sent == [second, first]
+    assert phone.downloads == 2
+
+
+def test_export_rejects_link(tmp_path):
+    (tmp_path / "sync-export").symlink_to(tmp_path)
+    with pytest.raises(ValueError, match="リンク"):
+        sync.write_transcripts(tmp_path, tmp_path, [])
+    assert not (tmp_path / "transcript.md").exists()
