@@ -1,0 +1,141 @@
+<!doctype html><html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>jimaku ｜ ライブ表示の再生</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:var(--foreground,#263735);font:14px/1.5 var(--font-sans,system-ui),sans-serif}
+main{max-width:850px;margin:auto;padding:10px 0}button,select{font:inherit;color:inherit;border:1px solid var(--border,#bdcfca);background:transparent;cursor:pointer;border-radius:10px;padding:8px 11px}
+button:disabled{opacity:.45;cursor:default}button:hover{background:#96c0ae33}button.on,#play{background:#16594e;color:white;border-color:#16594e}
+.row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}.gap{justify-content:space-between}
+.layout{display:grid;grid-template-columns:minmax(320px,1.35fr) minmax(250px,1fr);gap:18px}
+.phone{background:#fcfbf7;color:#232e30;border:1px solid #d6e0dc;border-radius:22px;padding:16px 17px;display:flex;flex-direction:column;height:525px}
+.phone strong{font-size:24px;color:#16594e}.state{color:#8a3b34;font-size:13px}
+.phone button{background:#e4eee9;color:#16594e;border:none;border-radius:22px;padding:10px 15px}
+#paper{flex:1;overflow:auto;scrollbar-width:thin;overscroll-behavior:contain;padding-bottom:22px;white-space:pre-wrap;font:17px/1.58 system-ui;overflow-wrap:anywhere}
+.stamp{font-size:13px;color:#617570;display:block;margin-top:18px}.draft{margin-top:16px;color:#647873}.draft span{color:#47665f}
+mark{color:#796036;background:transparent}#notes{background:#f5efdf;color:#796036;align-self:flex-start;margin:6px 0}
+aside{display:flex;flex-direction:column;gap:12px;min-width:0}
+h3{font-size:14px;margin:0 0 6px}#sample{width:100%}#time{font:13px var(--font-mono,monospace);font-variant-numeric:tabular-nums}
+#track{width:100%;accent-color:#16594e;margin:1px 0;cursor:pointer}
+#points{display:flex;flex-wrap:wrap;gap:5px}#points button{font-size:13px;padding:5px 8px}
+#diff{white-space:pre-wrap;overflow:auto;font-size:14px;max-height:165px;line-height:1.65}
+#diff b{color:var(--foreground,#16594e);font-size:12px}small{font-size:12px;color:var(--muted-foreground,#677671)}
+#mode{margin:0 0 12px}#mode button{font-size:13px}#speed{padding:8px 4px}
+#play{min-width:80px}#latest{background:#16594e;color:white}#legend{margin-top:auto}
+@media(max-width:620px){.layout{display:flex;flex-direction:column;gap:12px}.phone{height:365px}aside{gap:9px}#mode button{padding:7px 9px}#diff{max-height:118px}}
+@media(min-width:900px){main{margin:25px auto}}
+</style></head><body>
+<main>
+<div id="mode" class="row"><button data-mode="live">修正版</button><button data-mode="base">再認識なし</button><button data-mode="saved">保存本文</button></div>
+<div class="layout">
+<section class="phone"><div class="row gap"><strong>jimaku</strong><span class="state" id="state"></span></div>
+<div id="paper" tabindex="0"></div>
+<button id="notes" hidden>未確定の候補を見る</button>
+<div class="row gap"><button id="latest" hidden>↓ 最新へ</button><small id="count"></small></div>
+</section>
+<aside>
+<select id="sample" aria-label="録音を選ぶ"></select>
+<div class="row gap"><span id="time"></span><select id="speed" aria-label="再生速度"><option value=".25">0.25倍</option><option value=".5">0.5倍</option><option value="1" selected>1倍</option><option value="2">2倍</option><option value="4">4倍</option></select></div>
+<input id="track" type="range" min="0" step="1" aria-label="再生位置">
+<div class="row"><button id="play">▶ 再生</button><button id="prev">‹ 前</button><button id="next">次 ›</button><button id="reset">先頭</button></div>
+<div><h3>確定した時点へ移動</h3><div id="points"></div></div>
+<div><h3 id="title"></h3><div id="diff"></div></div>
+<small id="legend">緑は認識途中，茶色の〔 〕は未確定の候補．音声なしでMacの処理時間を反映しています．</small>
+</aside></div>
+</main>
+<script>
+document.addEventListener('DOMContentLoaded',()=>{
+const $=id=>document.getElementById(id),data=JSON.parse($('recordings').textContent);
+let s,frames,limit,i,pos,playing=false,last,request,mode='live',notes=false,follow=true,seen=0;
+const clock=t=>String(Math.floor(t/60000)).padStart(2,'0')+':'+String(Math.floor(t/1000)%60).padStart(2,'0');
+const empty={n:0,draft:'',notes:''};
+function view(){return frames[i]?.[mode==='base'?'base':'live']||empty}
+function draw(){
+ const v=view(),paper=$('paper'),frag=document.createDocumentFragment(),scroll=paper.scrollTop;
+ const add=(type,text,cls)=>{const node=document.createElement(type);node.textContent=text;node.className=cls||'';frag.append(node);return node};
+ $('notes').hidden=mode==='saved'||!v.notes;
+ if($('notes').hidden)notes=false;
+ $('notes').textContent=notes?'本文へ戻る':'未確定の候補を見る';
+ if(notes)add('div',v.notes,'draft');
+ else {
+  for(let j=0;j<v.n;j++){
+   const row=s[mode==='saved'?'live':mode][j];
+   add('span',row.split('\n')[0],'stamp');
+   const text=mode==='saved'?s.saved[j]:row.slice(row.indexOf('\n')+1);
+   for(const part of text.split(/(〔[^〕]*〕)/g))add(part.startsWith('〔')?'mark':'span',part);
+  }
+  if(mode!=='saved'&&v.draft){
+   const draft=add('div','','draft');let cursor=0;
+   for(const [a,b] of v.runs||[]){draft.append(v.draft.slice(cursor,a));const run=document.createElement('span');run.textContent=v.draft.slice(a,b);draft.append(run);cursor=b}
+   draft.append(v.draft.slice(cursor));
+  }else if(!v.n)add('div',mode==='saved'?'まだ確定文はありません．':'音声を認識中…','draft');
+ }
+ paper.replaceChildren(frag);paper.scrollTop=notes?0:follow?paper.scrollHeight:scroll;
+ $('count').textContent=notes?'未確定の候補':v.n+'件の確定文';
+ updateFollow();
+ const current=frames[i],next=frames[i+1];
+ const diff=$('diff');diff.replaceChildren();
+ if(current?.commit){
+   $('title').textContent='確定処理　'+current.ms+' ms';
+   const j=v.n-1;
+   const before=s.base[j]?.split('\n').slice(1).join('\n').replace(/〔[^〕]*〕/g,'');
+   const after=s.saved[j];
+   if(before===after||!after)diff.textContent='再認識による本文の変更はありません．';
+   else{
+    const additions=[];
+    // Prefer full unchanged runs to isolated matching characters in the inserted phrase.
+    let rest=before||'',out=after;
+    while(rest.length){
+     let length=rest.length,at=out.indexOf(rest);
+     while(at<0&&length>0){length--;at=out.indexOf(rest.slice(0,length))}
+     if(!length)break;
+     if(at>0)additions.push(out.slice(0,at));
+     rest=rest.slice(length);out=out.slice(at+length);
+    }
+    if(out)additions.push(out);
+    const b=document.createElement('b');b.textContent=rest.length?'変更後の保存本文':'保存本文に加わった部分';
+    diff.append(b,'\n',rest.length?after:additions.join('\n'));
+   }
+ }else{
+   $('title').textContent='認識途中';
+   diff.textContent=next?'次の更新までの文を表示しています．「次」で1回ずつ進められます．':'再生終了';
+ }
+ for(const b of $('points').children)b.classList.toggle('on',Number(b.dataset.index)===i);
+ for(const b of $('mode').children)b.classList.toggle('on',b.dataset.mode===mode);
+}
+function updateFollow(){
+ if(follow)seen=view().n;
+ $('latest').hidden=follow||notes;
+ $('latest').textContent='↓ 最新へ'+(view().n>seen?'  +'+(view().n-seen):'');
+}
+$('paper').onscroll=()=>{if(notes)return;const p=$('paper');follow=p.scrollHeight-p.clientHeight-p.scrollTop<3;updateFollow()};
+$('latest').onclick=()=>{follow=true;draw()};
+$('notes').onclick=()=>{stop();notes=!notes;follow=true;draw()};
+function seek(t,index,reset=false){
+ pos=Math.min(limit,Math.max(0,t));$('track').value=pos;
+ let j=index??-1;if(index===undefined)while(j+1<frames.length&&frames[j+1].time<=pos)j++;
+ if(reset){notes=false;follow=true}
+ if(i!==j||reset){i=j;draw()}
+ $('prev').disabled=i<0;$('next').disabled=i>=frames.length-1;
+ $('time').textContent=clock(pos)+'.'+String(Math.floor(pos%1000/10)).padStart(2,'0')+' / '+clock(limit);
+ $('state').textContent=(pos>=limit?'保存済み':pos>=s.duration?'整形中':'録音中')+'　'+clock(Math.min(pos,s.duration));
+}
+function stop(){playing=false;cancelAnimationFrame(request);$('play').textContent='▶ 再生'}
+function tick(now){if(!playing)return;seek(pos+(now-last)*Number($('speed').value));last=now;if(pos>=limit)stop();else request=requestAnimationFrame(tick)}
+function jump(j){stop();seek(frames[j]?.time||0,j,true)}
+function load(k){
+ s=data[k];frames=s.frames;i=-2;limit=frames.at(-1)?.time||s.duration;$('track').max=limit;
+ $('points').replaceChildren();let first=-1;
+ frames.forEach((f,j)=>{if(f.commit){if(first<0)first=j;const b=document.createElement('button');b.textContent=clock(f.audio);b.dataset.index=j;b.onclick=()=>jump(j);$('points').append(b)}});
+ jump(first);
+}
+$('play').onclick=()=>{if(playing)return stop();if(pos>=limit)seek(0,undefined,true);if(notes){notes=false;draw()}playing=true;$('play').textContent='Ⅱ 停止';last=performance.now();request=requestAnimationFrame(tick)};
+$('prev').onclick=()=>jump(i-1);$('next').onclick=()=>jump(i+1);
+$('reset').onclick=()=>jump(-1);
+$('track').oninput=e=>{stop();seek(+e.target.value,undefined,true)};
+for(const b of $('mode').children)b.onclick=()=>{mode=b.dataset.mode;notes=false;follow=true;draw()};
+data.forEach((item,k)=>$('sample').add(new Option('録音 '+(k+1)+'　'+clock(item.duration),k)));
+$('sample').onchange=()=>load(+$('sample').value);
+load(0);
+});
+</script>
