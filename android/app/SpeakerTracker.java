@@ -8,9 +8,50 @@ final class SpeakerTracker {
     private float[] unknown;
     private int pending, current;
 
+    // Keep display decisions independent of the slower centroid updates.
+    private int displayed, candidate, lookback;
+
+    boolean hasAlternatives() { return centers.size()>=2; }
+    int speaker() { return displayed; }
+    int lookbackSamples() { return lookback; }
+
+    void learn(float[] voice,boolean sustained) {
+        int count=centers.size();
+        int id=observe(voice,sustained);
+        if (displayed==0 || id>count) {
+            displayed=id;
+            candidate=0;
+            lookback=28000;
+        }
+    }
+
+    // Short windows can select an existing label but never modify its centroid.
+    void identify(float[] voice) {
+        if (!hasAlternatives()) return;
+        int match=0;
+        double best=.38, previous=0;
+        for (int i=0;i<centers.size();i++) {
+            double score=cosine(voice,centers.get(i));
+            if (i+1==displayed) previous=score;
+            if (score>=best) { best=score; match=i+1; }
+        }
+        if (match==0 || match==displayed || best-previous<.10) {
+            candidate=0;
+            return;
+        }
+        if (displayed!=0 && best<.50 && candidate!=match) {
+            candidate=match;
+            return;
+        }
+        lookback=candidate==match ? 16000 : 8000;
+        displayed=match;
+        candidate=0;
+    }
+
     void boundary() {
         unknown=null;
         pending=current=0;
+        displayed=candidate=lookback=0;
     }
 
     private static double cosine(float[] a,float[] b) {
