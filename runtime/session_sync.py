@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import resource
 import secrets
 import socket
 import ssl
@@ -18,11 +19,13 @@ import tempfile
 
 if __package__:
     from . import (
+        session_edits as edits,
         session_receive as rx,
         session_export as export,
         session_watch as watch,
     )
 else:
+    import session_edits as edits
     import session_receive as rx
     import session_export as export
     import session_watch as watch
@@ -182,7 +185,12 @@ class Packet:
         self.file.seek(0)
 
 
-def write_transcripts(folder, run, cues):
+def markdown(text):
+    escaped = re.sub(r"([\\`*_{}\[\]~|])", r"\\\1", html.escape(text, quote=False))
+    return escaped.replace("\n", "<br>")
+
+
+def write_transcripts(folder, run, cues, names=None):
     """Keep generated files separate from the immutable session and phone payload."""
     dest = folder / "sync-export"
     if dest.is_symlink():
@@ -201,11 +209,11 @@ def write_transcripts(folder, run, cues):
             )
         )
         stamp = export.format_timestamp(export.to_milliseconds(cue.start), ".")
-        label = f" **{cue.label}**" if cue.label else ""
-        text = re.sub(
-            r"([\\`*_{}\[\]~|])", r"\\\1", html.escape(cue.source, quote=False)
-        )
-        lines.extend([f"`{stamp}`{label} {text}", ""])
+        name = (names or {}).get(str(cue.speaker))
+        if name:
+            rows[-1]["name"] = name
+        label = f" **{markdown(name or cue.label)}**" if name or cue.label else ""
+        lines.extend([f"`{stamp}`{label} {markdown(cue.source)}", ""])
     document = dict(recording=folder.name, run=run.name, utterances=rows)
     for name, content in (
         ("transcript.md", "\n".join(lines)),
@@ -223,14 +231,16 @@ def write_transcripts(folder, run, cues):
         print("書き出し", path, flush=True)
 
 
-def export_result(folder):
+def select_result(folder, phone_result="", *, keep_version=False, history=None):
     _, meta = watch.ordinary_session(folder)
     runs = folder / "reprocessed"
     if runs.is_symlink():
         raise ValueError("不正な再処理フォルダ")
-    if not runs.exists():
-        return None
-    for run in sorted(runs.iterdir(), key=lambda p: p.lstat().st_mtime, reverse=True):
+    events = edits.parse(edits.read(folder) if history is None else history)
+    keep_version = keep_version or bool(edits.active(events, "mac", phone_result))
+    children = runs.iterdir() if runs.exists() else []
+    deferred = False
+    for run in sorted(children, key=lambda p: p.lstat().st_mtime, reverse=True):
         if run.is_symlink():
             raise ValueError("再処理結果のリンクは使用できません")
         if not run.is_dir() or not (run / "end.json").is_file():
@@ -242,7 +252,6 @@ def export_result(folder):
             continue
         utterances, _, turns, matches = export.load_session_records(run)
         cues = export.build_cues(utterances, [], turns, "source", matches)
-        write_transcripts(folder, run, cues)
         lines = []
         for u in cues:
             speaker = u.speaker
@@ -258,8 +267,33 @@ def export_result(folder):
                 )
                 + "\n"
             )
-        return "".join(lines).encode()
+        # The phone overlays its own corrections on the original wire bytes.
+        # Only the local, human-readable exports get the corrected content.
+        data = "".join(lines).encode()
+        base = edits.digest(data)
+        if keep_version and base != phone_result:
+            deferred = True
+            continue
+        if deferred and history is None:
+            print(
+                folder.name,
+                "端末の高精度版を維持し，新しい版を保留しました",
+                file=sys.stderr,
+            )
+        return run, edits.apply(cues, events, base), data
+    if keep_version:
+        raise ValueError("手修正した高精度版と一致する再処理結果が見つかりません")
     return None
+
+
+def export_result(folder, row):
+    names = row.get("macSpeakers", {})
+    selected = select_result(folder, row.get("result", ""), keep_version=bool(names))
+    if selected is None:
+        return None
+    run, cues, data = selected
+    write_transcripts(folder, run, cues, names)
+    return data, cues
 
 
 def pull(client, root, r, preview=False):
@@ -275,6 +309,21 @@ def pull(client, root, r, preview=False):
     ):
         raise ValueError("不正なサイズ")
     folder = root / ("android-" + stamp)
+    names = r.get("macSpeakers", {})
+    base = r.get("result", "")
+    if not isinstance(base, str) or (
+        (base or names) and not re.fullmatch("[a-f0-9]{64}", base)
+    ):
+        raise ValueError("高精度版のハッシュが不正です")
+    if not isinstance(names, dict) or any(
+        not re.fullmatch("[1-9]|1[0-9]|2[0-6]", key)
+        or not isinstance(name, str)
+        or not name.strip()
+        or len(name) > 64
+        or re.search(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]", name)
+        for key, name in names.items()
+    ):
+        raise ValueError("高精度版の話者名が不正です")
     side = folder / "android.json"
     if folder.is_symlink() or (root / ("." + folder.name + ".confidential")).exists():
         raise ValueError("予約済みの保存先")
@@ -300,12 +349,28 @@ def pull(client, root, r, preview=False):
     data = json.dumps(dict(r, device=client.pin), ensure_ascii=False).encode()
     if len(data) > 1 << 20:
         raise ValueError("録音情報が大きすぎます")
+    previous = b"" if new else edits.read(folder)
+    history = edits.download(client, r, previous)
+    if (
+        not new
+        and history != previous
+        and base
+        and any(
+            event["source"] == "mac" and event["base"] == base
+            for event in edits.parse(history)
+        )
+    ):
+        # Check the extension before making it the new append-only prefix.
+        select_result(folder, base, keep_version=True, history=history)
     if new:
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         with tempfile.TemporaryFile(dir=root) as f:
             client.request("/get/" + stamp, packet=Packet(r, f))
             rx.receive(f, root, android_metadata=data)
-    else:
+    if history != previous:
+        atomic(folder / "edits.json", history)
+        print(stamp, "修正履歴を取得", flush=True)
+    if not new:
         atomic(side, data)
     client.request("/ack/" + stamp + "/" + r["hash"], b"")
     return folder
@@ -316,6 +381,39 @@ def send(client, folder, row, data):
     if data and row.get("result") != digest:
         client.request("/result/" + row["id"] + "/" + row["hash"] + "/" + digest, data)
         print("高精度版を返送", folder.name, flush=True)
+
+
+def offer_names(client, folder, row, data, cues):
+    if row.get("speakerSuggestions") != 1:
+        raise ValueError("話者名の候補にはAndroid版の更新が必要です")
+    if __package__:
+        from . import speaker_profiles
+    else:
+        import speaker_profiles
+    names = row.get("macSpeakers", {})
+    suggestions = {}
+    if any(u.speaker and str(u.speaker) not in names and not u.is_self for u in cues):
+        suggestions = speaker_profiles.suggest(
+            Path(os.environ["JIMAKU_STATE"]), folder, cues
+        )
+    pending = {
+        str(i): name
+        for i, name in suggestions.items()
+        if 1 <= i <= 26 and str(i) not in names
+    }
+    body = json.dumps(
+        dict(edits=row.get("edits", ""), names=pending), ensure_ascii=False
+    ).encode()
+    count = int(
+        client.request(
+            f"/candidates/{row['id']}/{row['hash']}/{edits.digest(data)}", body
+        )
+    )
+    print(
+        folder.name,
+        f"話者名の候補 {count}件" + ("．Androidで確認してください" if count else ""),
+        flush=True,
+    )
 
 
 def terms_data(terms):
@@ -399,12 +497,17 @@ def sync_terms(client, store, path, preview):
     return path if merged else None
 
 
-def suggest_terms(directories):
+def suggest_terms(directories, *, manual=False):
     from collections import Counter
     import difflib
 
     candidates = Counter()
     for directory in directories:
+        if manual:
+            directory, _ = watch.ordinary_session(directory)
+            row = watch.read_session_object(directory / "android.json")
+            candidates.update(edits.term_pairs(directory, row.get("result", "")))
+            continue
         raw = export.load_session_records(directory, raw_source=True)[0]
         reviewed = export.load_session_records(
             watch.reprocessed_session(directory), raw_source=True
@@ -443,7 +546,9 @@ def suggest_terms(directories):
 def main():
     cli = sys.argv.pop(1)
     parser = argparse.ArgumentParser(
-        prog="jimaku sync", description="Androidの「Macと同期」を開いて実行"
+        prog="jimaku sync",
+        description="Androidの「Macと同期」を開いて実行",
+        allow_abbrev=False,
     )
     parser.add_argument("--host", help="IP:PORT（省略時はBonjour）")
     parser.add_argument(
@@ -454,6 +559,11 @@ def main():
     )
     parser.add_argument(
         "--no-reprocess", action="store_true", help="新しい再処理を開始しない"
+    )
+    parser.add_argument(
+        "--suggest-speakers",
+        action="store_true",
+        help="登録した声と照合し，確認用の話者名候補をAndroidに送る",
     )
     delivery = parser.add_mutually_exclusive_group()
     delivery.add_argument(
@@ -481,15 +591,24 @@ def main():
     parser.add_argument(
         "--dictionary", type=Path, help="指定した専用JSONを端末と双方向同期"
     )
-    parser.add_argument(
+    terms_mode = parser.add_mutually_exclusive_group()
+    terms_mode.add_argument(
         "--suggest-terms",
         nargs="+",
         type=Path,
         help="収録時と再処理後の表記を比較する（同期・変更なし）",
     )
+    terms_mode.add_argument(
+        "--suggest-edits",
+        nargs="+",
+        type=Path,
+        help="同期済みの手修正から辞書候補を表示する（同期・変更なし）",
+    )
     args = parser.parse_args()
-    if args.suggest_terms:
-        suggest_terms(args.suggest_terms)
+    if args.suggest_terms or args.suggest_edits:
+        suggest_terms(
+            args.suggest_terms or args.suggest_edits, manual=bool(args.suggest_edits)
+        )
         return
     os.umask(0o077)
     store = Path(
@@ -518,12 +637,31 @@ def sync(cli, args, client, terms=None):
         subprocess.SubprocessError,
     )
 
-    def deliver(folder, row, data):
+    def deliver(folder, row, result):
+        data, cues = result
         try:
             send(client, folder, row, data)
         except errors as exc:
             pending.append(folder.name)
             print(folder.name, "返送保留．次回の同期で再送します", exc, file=sys.stderr)
+            return
+        if data and row.get("result") != edits.digest(data):
+            updated = dict(row, device=client.pin, result=edits.digest(data))
+            atomic(
+                folder / "android.json",
+                json.dumps(updated, ensure_ascii=False).encode(),
+            )
+        if data and getattr(args, "suggest_speakers", False):
+            try:
+                offer_names(client, folder, row, data, cues)
+            except (*errors, ImportError, RuntimeError, KeyError) as exc:
+                failed.append(folder.name)
+                print(
+                    folder.name,
+                    "話者候補の処理に失敗しました．本文は同期済みです",
+                    exc,
+                    file=sys.stderr,
+                )
 
     def finish():
         if failed:
@@ -538,9 +676,9 @@ def sync(cli, args, client, terms=None):
             folder = pull(client, args.root, row, args.preview)
             if not folder:
                 continue
-            data = export_result(folder)
-            if data is not None:
-                deliver(folder, row, data)
+            result = export_result(folder, row)
+            if result is not None:
+                deliver(folder, row, result)
             elif not args.no_reprocess:
                 jobs.append((folder, row))
         except errors as exc:
@@ -567,12 +705,12 @@ def sync(cli, args, client, terms=None):
         print(f"再文字起こし中 [{i}/{len(jobs)}]", folder, flush=True)
         try:
             reprocess(cli, folder, row, terms)
-            data = export_result(folder)
-            if data is None:
+            result = export_result(folder, row)
+            if result is None:
                 raise ValueError("完了した再処理結果がありません")
             if args.wait:
-                deliver(folder, row, data)
-            elif data:
+                deliver(folder, row, result)
+            elif result[0]:
                 pending.append(folder.name)
         except errors as exc:
             failed.append(folder.name)
@@ -616,6 +754,7 @@ def reprocess(cli, folder, row, terms):
 
 
 if __name__ == "__main__":
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     try:
         main()
     except (

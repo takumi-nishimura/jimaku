@@ -47,6 +47,7 @@ Live captions and two-way English–Japanese translation for macOS
 
 保存した会話
   jimaku sync                   Androidの録音を差分取得し，再文字起こしして返送
+  jimaku meeting search         同期した高精度版から発話を横断検索
   jimaku session receive        AndroidからUSBで録音を受信
   jimaku session open           保存先をFinderで開く
   jimaku session watch DIR      発話と終了状態をJSONで読む
@@ -56,6 +57,7 @@ Live captions and two-way English–Japanese translation for macOS
 
 設定・診断
   jimaku voice                  自分の声の登録・確認・削除
+  jimaku speaker                会議をまたいだ話者名の候補を管理
   jimaku audio                  機器一覧，入力確認，音声処理
   jimaku doctor [--meeting]     準備状態をJSONで確認
   ./jimaku install              ソースからモデルを準備し，コマンドを導入
@@ -560,7 +562,35 @@ case "${1:-}" in
         esac ;;
     setup-speakers|setup-speech|setup-profile|setup-voice|setup-separation)
         action="setup ${1#setup-}"; shift ;;
-    sync) shift; if [ "$help_requested" = 1 ]; then set -- --help; fi; exec python3 -B "$runtime_dir/session_sync.py" "$script_dir/jimaku" "$@" ;;
+    sync|speaker|meeting)
+        action=$1
+        shift
+        if [ "$help_requested" = 1 ]; then
+            case "$action ${1:-}" in
+                'speaker register'|'speaker suggest'|'speaker list'|'speaker forget'|'meeting search') set -- "$1" --help ;;
+                *) set -- --help ;;
+            esac
+        fi
+        if [ "$action" != sync ] && [ "$#" = 0 ]; then set -- --help; fi
+        if [ "$action" = meeting ]; then
+            exec python3 -B "$runtime_dir/meeting_search.py" "$@"
+        fi
+        python=python3
+        use_voice=0
+        if [ "$action" = speaker ]; then use_voice=1; fi
+        for arg do
+            if [ "$arg" = --suggest-speakers ]; then use_voice=1; fi
+        done
+        if [ "$use_voice" = 1 ]; then
+            export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+            for candidate in "$JIMAKU_STATE/voice-python/bin/python" "$JIMAKU_STATE/python/bin/python"; do
+                if [ -x "$candidate" ]; then python=$candidate; break; fi
+            done
+        fi
+        if [ "$action" = speaker ]; then
+            exec "$python" -B "$runtime_dir/speaker_cli.py" "$@"
+        fi
+        exec "$python" -B "$runtime_dir/session_sync.py" "$script_dir/jimaku" "$@" ;;
     open|watch|export|recover|reprocess) action="session $1"; shift ;;
     turns|separate) action="audio $1"; shift ;;
     build|check|worker) action="dev $1"; shift ;;

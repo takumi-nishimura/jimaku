@@ -201,6 +201,9 @@ expect_log "$speaker_log"
 reset_log
 output=$(run_cli install --with-speakers)
 expect_log "$speaker_log"
+for module in session_edits session_sync speaker_cli speaker_profiles meeting_search; do
+    cmp "$repo/runtime/$module.py" "$state/jimaku.app/Contents/Resources/$module.py"
+done
 printf '%s\n' "$output" | "$JIMAKU_REAL_PYTHON3" -c '
 import sys
 
