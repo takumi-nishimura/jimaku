@@ -54,6 +54,22 @@ final class SpeakerTracker {
         displayed=candidate=lookback=0;
     }
 
+    // A short reply may have only one usable sample. Require a clear winner
+    // over every other voice, without training on it or changing tracker state.
+    int reply(float[] voice,int previous) {
+        int match=0;
+        double best=0,runnerUp=0;
+        for (int i=0;i<centers.size();i++) {
+            double score=cosine(voice,centers.get(i));
+            if (score>best) {
+                runnerUp=best;
+                best=score;
+                match=i+1;
+            } else if (score>runnerUp) runnerUp=score;
+        }
+        return match!=previous && best>=.50 && best-runnerUp>=.15 ? match : 0;
+    }
+
     private static double cosine(float[] a,float[] b) {
         double aa=0,bb=0,ab=0;
         for (int i=0;i<a.length;i++) {

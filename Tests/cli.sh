@@ -110,6 +110,16 @@ reject help unknown
 expect "$("$cli" help)" --help
 expect "$("$cli" help record)" record --mic --help
 expect "$("$cli" help voice)" voice forget --help
+expect "$("$cli" help speaker)" speaker
+expect "$("$cli" help speaker register)" speaker register --help
+expect '{}' speaker list
+[ ! -e "$state/speaker-profiles" ]
+"$cli" sync --help | grep -Fq -- '--suggest-speakers'
+"$cli" sync --help | grep -Fq -- '--suggest-edits'
+expect "$("$cli" help meeting)" meeting
+expect "$("$cli" help meeting search)" meeting search --help
+"$cli" meeting search --help | grep -Fq -- '--speaker'
+reject meeting search
 expect "$("$cli" session --help)" session
 expect "$("$cli" help audio)" audio check --help
 expect "$("$cli" help session reprocess)" session reprocess --help

@@ -14,7 +14,7 @@ fi
 source ./nano-build.sh
 cp ../../Sources/JimakuCore/Resources/ja-cleanup.json "$stage/assets/"
 cp AndroidManifest.xml "$stage/"
-sources=(Terms.java TermRetry.java InputLanguage.java RecordingFiles.java Sync.java Wave.java Library.java Player.java TurnText.java TurnLayout.java SpeakerTracker.java Speakers.java Agreement.java Nano.java Main.java Meeting.java History.java Pause.java Preview.java Review.java Recovery.java Transcript.java ../cleanup/src/main/java/jimaku/cleanup/JapaneseCleanup.java)
+sources=(Terms.java TermRetry.java InputLanguage.java RecordingFiles.java Edits.java TranscriptEditor.java Sync.java Wave.java Library.java Player.java TurnText.java TurnLayout.java SpeakerTracker.java Speakers.java Agreement.java Nano.java Main.java Meeting.java History.java Pause.java Preview.java Review.java Recovery.java Transcript.java ../cleanup/src/main/java/jimaku/cleanup/JapaneseCleanup.java)
 apk="$out/jimaku.apk"
 if [[ ${REPLAY_TEST:-0} == 1 ]]; then
     sources+=(test/ReplayApp.java test/ReplayTrace.java)

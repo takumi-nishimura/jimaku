@@ -230,6 +230,176 @@ final class TranscriptHost {
         }
     }
 
+    private static JSONObject twoTurnRow(String text,double change,double end) throws JSONException {
+        JSONObject row=new JSONObject("{start:0,turns:[{start:0,speaker:2},{speaker:1}]}");
+        row.getJSONArray("turns").getJSONObject(1).put("start",change);
+        return row.put("text",text).put("end",end);
+    }
+
+    private static void replyOpeners() throws Exception {
+        // The nearest preview already includes the reply. A live pin used to
+        // leave it on the question even after the saved row was corrected.
+        String question="次の実験はいつからですか?";
+        String answer="そうですね．来月から始めます．";
+        JSONObject row=twoTurnRow(question+answer,2.51,4.83);
+        TurnLayout.Timeline timeline=new TurnLayout.Timeline();
+        timeline.add(1.95,question);
+        timeline.add(2.88,question+"そうですね．");
+        timeline.add(3.81,question+"そうですね．来月から．");
+        TurnLayout window=new TurnLayout(0,3.81,TurnLayout.read(row).turns);
+        check(timeline.resolve(window,question,true).turns.size()==1,"premature break in capped question");
+        for (String tail:List.of("そうですね．","そうですね．来月から．",answer)) {
+            TurnLayout draft=timeline.resolve(window,question+tail,true);
+            check(draft.turns.size()==2 && draft.turns.get(1).cut==question.length(),"reply pinned to question");
+        }
+        TurnLayout live=timeline.save(row);
+        for (TurnLayout layout:List.of(live,TurnLayout.read(row))) {
+            check(layout.turns.get(1).cut==question.length(),"committed reply moved");
+            check(layout.turns.get(1).speaker==1,"reply speaker changed");
+        }
+
+        // A pause after the first word of the reply is not the speaker change.
+        String request="資料を共有していただけますか?";
+        String reply="もちろん，今すぐ送ります．";
+        row=twoTurnRow(request+reply,3.02,4.54);
+        timeline=new TurnLayout.Timeline();
+        timeline.add(1.95,"資料を共有していただけ．");
+        timeline.add(2.88,request+"もちろん．");
+        timeline.add(3.81,request+"もちろん，今すぐ．");
+        check(timeline.resolve(TurnLayout.read(row),request+"もちろん，今すぐ．",true)
+                .turns.get(1).cut==request.length(),"draft split after comma");
+        check(timeline.save(row).turns.get(1).cut==request.length()
+                && TurnLayout.read(row).turns.get(1).cut==request.length(),"saved split after comma");
+        row.getJSONArray("turns").getJSONObject(1).put("start",3.27);
+        check(timeline.save(row).turns.get(1).cut==request.length()
+                && TurnLayout.read(row).turns.get(1).cut==request.length(),"late decision lost reply opener");
+    }
+
+    private static void provisionalReplies() {
+        check(TurnLayout.replyStart("大丈夫ですか？はい．")=="大丈夫ですか？".length(),"short answer");
+        check(TurnLayout.replyStart("Ready? Yes.")=="Ready? ".length(),"short English answer");
+        check(TurnLayout.replyStart("大丈夫ですか？")<0 && TurnLayout.replyStart("次は，こちらです．")<0
+                && TurnLayout.replyStart("値は3.14です．")<0 && TurnLayout.replyStart("分かりました．確認しておきます．")<0,
+                "unexpected reply probe");
+
+        // A fresh reply can follow an already detected change in the same window.
+        String ask="どの案を採用しますか?",pair=ask+"2番目です．";
+        String returning=pair+"わかりました";
+        TurnLayout two=new TurnLayout(0,3.8,List.of(new TurnLayout.Turn(1,0),
+                new TurnLayout.Turn(2,2.5,ask.length())));
+        TurnLayout.Timeline timeline=new TurnLayout.Timeline();
+        timeline.add(two.end,pair);
+        check(timeline.pendingReply(two,pair)<0,"duplicated existing reply");
+        timeline.add(two.end,returning+"．");
+        check(timeline.pendingReply(two,returning)==pair.length(),"missed returning speaker");
+        check(timeline.pendingReply(new TurnLayout(0,3.8,List.of(new TurnLayout.Turn(1,0),
+                new TurnLayout.Turn(2,3.5,ask.length()))),returning)<0,"overlapping reply windows");
+        timeline.add(two.end,returning+"．もう少し説明します．");
+        check(timeline.pendingReply(two,returning)<0,"tested recent audio against stale text");
+        String ack=ask+"そうですね．";
+        TurnLayout one=new TurnLayout(0,3.8,List.of(new TurnLayout.Turn(1,0)));
+        timeline.add(one.end,ack+"だから次には．");
+        check(timeline.pendingReply(one,ack)==ask.length(),"trailing stop counted as hidden speech");
+    }
+
+    private static void delayedChanges() throws Exception {
+        String intro="前回の実験ではこの設定を変更しなくてもいいわけです";
+        String ack="そうですね．";
+        String first=intro+"ね．";
+        String full=first+ack+"だから次は実際に使ってみてどのくらい違うか調べてみましょう．";
+        for (boolean sameVoice:List.of(false,true)) {
+            JSONObject row=twoTurnRow(full,3.5,6);
+            TurnLayout.Timeline timeline=new TurnLayout.Timeline();
+            // Same words, different evidence about who said the short sentence.
+            timeline.add(2.88,sameVoice?first+ack:intro+"．");
+            timeline.add(3.81,first+ack+"だから．");
+            int expected=first.length()+(sameVoice?ack.length():0);
+            check(timeline.save(row).turns.get(1).cut==expected,"short sentence attributed to wrong turn");
+        }
+
+        // A late preview reaches the end of the answer just before the
+        // tracker switches. Only the new voice can move the cut back.
+        for (int voice:new int[]{0,1,2,3}) {
+            JSONObject row=twoTurnRow(full,3.5,6);
+            TurnLayout.Timeline timeline=new TurnLayout.Timeline();
+            timeline.add(2.46,intro.substring(0,20));
+            timeline.add(3.392,first+ack);
+            check(timeline.needsCheck(3.5) && !timeline.needsCheck(4.1),"wrong reply check window");
+            timeline.checked(3.5,voice);
+            check(!timeline.needsCheck(3.5),"repeated reply check");
+            timeline.add(4.32,first+ack+"だから次は実際に．");
+            int expected=first.length()+(voice==1?0:ack.length());
+            TurnLayout partial=new TurnLayout(0,4.32,TurnLayout.read(row).turns);
+            check(timeline.resolve(partial,first+ack+"だから次は",true).turns.get(1).cut==expected,
+                    "late preview misplaced the reply");
+            check(timeline.save(row).turns.get(1).cut==expected
+                    && TurnLayout.read(row).turns.get(1).cut==expected,"late preview changed on commit");
+            JSONObject revised=twoTurnRow(full.replace(ack,"そうだよね．"),3.5,6);
+            check(timeline.save(revised).turns.get(1).cut==first.length()+ack.length(),
+                    "stale voice hint applied to revised text");
+        }
+    }
+
+    private static void missingPunctuation() throws Exception {
+        // Punctuation between the question and answer disappeared on commit.
+        String left="次の実験を始めるのは来週でしたっけ";
+        String right="そうですね来週からの予定です．";
+        JSONObject row=twoTurnRow(left+right,1.6,4);
+        TurnLayout.Timeline timeline=new TurnLayout.Timeline();
+        timeline.resolve(TurnLayout.read(row),left,true);
+        timeline.segments(new String[]{left+"?",right});
+        check(timeline.save(row).turns.get(1).cut==left.length()
+                && TurnLayout.read(row).turns.get(1).cut==left.length(),"lost question boundary");
+        check(row.getString("text").equals(left+right),"segment text leaked into transcript");
+        timeline=new TurnLayout.Timeline();
+        timeline.segments(new String[]{left+"?","別の発話です．"});
+        check(timeline.save(row).turns.get(1).cut!=left.length(),"one-sided match forced a cut");
+
+        // A final particle disappears. No part of the old sentence should
+        // move to the next speaker while the reply is still hidden.
+        left="あらかじめ予定を決めることがあります";
+        right="先週の予定について確認します．";
+        row=twoTurnRow(left+right,2.8,4.3);
+        timeline=new TurnLayout.Timeline();
+        timeline.add(2.12,left+"ね．");
+        timeline.add(3.25,left+"．");
+        TurnLayout partial=new TurnLayout(0,3.25,TurnLayout.read(row).turns);
+        check(timeline.resolve(partial,left+"．",true).turns.size()==1,"old words appeared as a reply");
+        timeline.add(4.18,left+right);
+        partial=new TurnLayout(0,4.18,partial.turns);
+        check(timeline.resolve(partial,left+"先週の予定",true).turns.get(1).cut==left.length(),
+                "final particle broke the draft boundary");
+        timeline.segments(new String[]{left,right});
+        check(timeline.save(row).turns.get(1).cut==left.length()
+                && TurnLayout.read(row).turns.get(1).cut==left.length(),"unpunctuated boundary moved");
+    }
+
+    private static void consecutiveReplies() throws Exception {
+        // Both sentence ends are plausible. A short lead-in goes with the
+        // answer unless a pre-change observation already includes that answer.
+        String prompt="前回の会議で提出しましたよね．";
+        String opening="はい，届きました．";
+        String middle=opening+"確認済みです．";
+        String rest="続いて来週の予定です．";
+        String exchange=prompt+middle+rest;
+        double change=(prompt.length()+opening.length()*.55)/8;
+        JSONObject three=new JSONObject("{start:0,turns:[{start:0,speaker:1},"
+                +"{speaker:2},{speaker:1}]}").put("text",exchange).put("end",exchange.length()/8.0);
+        three.getJSONArray("turns").getJSONObject(1).put("start",change);
+        three.getJSONArray("turns").getJSONObject(2).put("start",(prompt.length()+middle.length())/8.0);
+        TurnLayout.Timeline timeline=new TurnLayout.Timeline();
+        TurnLayout draft=timeline.resolve(TurnLayout.read(three),exchange,true);
+        for (TurnLayout result:List.of(draft,timeline.save(three),TurnLayout.read(three))) {
+            check(result.turns.get(1).cut==prompt.length()
+                    && result.turns.get(2).cut==prompt.length()+middle.length(),"lead-in lost in A-B-A");
+        }
+        double later=(prompt.length()+middle.length())/8.0;
+        JSONObject row=twoTurnRow(exchange,later,exchange.length()/8.0);
+        timeline=new TurnLayout.Timeline();
+        timeline.add(later-.1,prompt+middle);
+        check(timeline.save(row).turns.get(1).cut==prompt.length()+middle.length(),"old reply moved to next speaker");
+    }
+
     private void speakers() throws Exception {
         String body="予定です．了解です．以上です．";
         JSONObject row=new JSONObject("{start:60,end:72,turns:[{start:60,speaker:1},"
@@ -297,6 +467,11 @@ final class TranscriptHost {
     }
 
     public static void main(String[] args) throws Exception {
+        replyOpeners();
+        provisionalReplies();
+        delayedChanges();
+        missingPunctuation();
+        consecutiveReplies();
         new TranscriptHost(args[0]).speakers();
         new TranscriptHost(args[0]).test(Path.of(args[1]));
         new TranscriptHost(args[0]).reading();

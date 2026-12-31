@@ -20,7 +20,7 @@ final class Library {
     private Button play;
     private TextView clock;
     private String query="";
-    private int generation;
+    TranscriptEditor editor;
 
     Library(Main main) {
         m=main;
@@ -62,7 +62,7 @@ final class Library {
         return b;
     }
 
-    private void input(String title,String initial,java.util.function.Consumer<String> save) {
+    void input(String title,String initial,java.util.function.Consumer<String> save) {
         EditText field=new EditText(m);
         field.setSingleLine();
         field.setText(initial);
@@ -160,7 +160,6 @@ final class Library {
     private void detail(File f,boolean mac) {
         close();
         selected=f;
-        int token=generation;
         LinearLayout panel=m.stack(true),header=m.stack(false);
         header.addView(tool("‹","録音一覧",this::home),m.dp(48),m.dp(48));
         TextView heading=text("録音詳細",15,true);
@@ -191,8 +190,8 @@ final class Library {
         }
         LinearLayout rows=scroll(panel);
         gap(rows,16);
-        TextView body=text("読み込み中…",17,false);
-        rows.addView(body,-1,-2);
+        TranscriptEditor active=new TranscriptEditor(this,f,mac,rows);
+        editor=active;
         gap(rows,24);
         m.divider(panel);
         LinearLayout bar=m.stack(false);
@@ -216,11 +215,7 @@ final class Library {
         m.mount(panel);
         new Thread(()->{
             waveform.load(new File(f,"audio.pcm"));
-            org.json.JSONObject names=null;
-            try { names=new org.json.JSONObject(prefs.getString(f.getName()+".speakers","{}")); }
-            catch(org.json.JSONException ignored) {}
-            CharSequence value=History.read(f,m.dark,mac,mac?null:names);
-            m.runOnUiThread(()->{if (token==generation) body.setText(value);});
+            active.load();
         },"history").start();
         prepare(f);
     }
@@ -278,7 +273,7 @@ final class Library {
     }
 
     void close() {
-        generation++;
+        editor=null;
         selected=null;
         ready=false;
         if (player!=null) {player.release();player=null;}
@@ -297,7 +292,7 @@ final class Library {
         String warning=prefs.getBoolean(key+".sent",false) ? "" : "Macへの転送は確認できていません．\n";
         AlertDialog dialog=new AlertDialog.Builder(m).setTitle("この端末から録音を削除しますか？")
                 .setMessage("「"+title(f)+"」\n"+warning+
-                        "音声，文字起こし，ブックマークを削除します．元に戻せません．Macの保存分は残ります．")
+                        "音声，文字起こし，修正履歴，ブックマークを削除します．元に戻せません．Macの保存分は残ります．")
                 .setNegativeButton("キャンセル",null)
                 .setPositiveButton("削除",(d,i)->{
                     if (!f.equals(selected)) return;
@@ -317,41 +312,23 @@ final class Library {
     }
 
     private void menu(File f) {
-        List<String> options=new ArrayList<>();
-        options.add("録音名を変更");
-        options.add("未確定の候補");
-        options.add("ライブ版の話者名を変更");
+        Map<String,Runnable> options=new LinkedHashMap<>();
+        options.put("録音名を変更",()->input("録音名を変更",title(f),s->{
+            if (!s.isEmpty()) prefs.edit().putString(f.getName(),s).apply();
+            detail(f);
+        }));
+        options.put("未確定の候補",()->{
+            List<String> notes=new ArrayList<>();
+            try { Review.restore(f,notes); } catch(Exception e) { notes.add("候補を読み込めませんでした"); }
+            History.showCandidates(m,notes.isEmpty()?"候補はありません":String.join("\n\n",notes));
+        });
+        editor.options(options);
         List<Integer> marks=new ArrayList<>();
         for (String s:prefs.getStringSet(f.getName()+".marks",Collections.emptySet())) marks.add(Integer.valueOf(s));
         Collections.sort(marks);
-        for (int sec:marks) options.add("☆　"+Transcript.time(sec));
-        options.add("端末から録音を削除");
-        new AlertDialog.Builder(m).setItems(options.toArray(new String[0]),(dialog,i)->{
-            if (i==0) input("録音名を変更",title(f),s->{
-                if (!s.isEmpty()) prefs.edit().putString(f.getName(),s).apply();
-                detail(f);
-            });
-            else if (i==1) {
-                List<String> notes=new ArrayList<>();
-                try { Review.restore(f,notes); } catch(Exception e) { notes.add("候補を読み込めませんでした"); }
-                History.showCandidates(m,notes.isEmpty()?"候補はありません":String.join("\n\n",notes));
-            } else if (i==2) {
-                input("話者の記号（A〜Z）","A",letter->{
-                    if(!letter.matches("[a-zA-Z]"))return;
-                    String id=String.valueOf(Character.toUpperCase(letter.charAt(0))-'A'+1);
-                    String key=f.getName()+".speakers";
-                    try {
-                        org.json.JSONObject names=new org.json.JSONObject(prefs.getString(key,"{}"));
-                        input("話者名",names.optString(id),name->{
-                            try { names.put(id,name.isEmpty()?null:name); }
-                            catch(org.json.JSONException ignored) {return;}
-                            prefs.edit().putString(key,names.toString()).apply();
-                            detail(f,false);
-                        });
-                    } catch(org.json.JSONException ignored) {}
-                });
-            } else if (i==options.size()-1) confirmDelete(f);
-            else if (ready) player.seekTo(marks.get(i-3)*1000);
-        }).show();
+        for (int sec:marks) options.put("☆　"+Transcript.time(sec),()->{if (ready) player.seekTo(sec*1000);});
+        options.put("端末から録音を削除",()->confirmDelete(f));
+        List<Runnable> actions=new ArrayList<>(options.values());
+        new AlertDialog.Builder(m).setItems(options.keySet().toArray(new String[0]),(dialog,i)->actions.get(i).run()).show();
     }
 }

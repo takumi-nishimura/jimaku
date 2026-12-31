@@ -23,6 +23,8 @@ sha=dfb7bae2f404cfe0b72b4d23944698cb716b7665171812a0a4d0f5926c0fac79
 printf '%s  %s\n' "$sha" "$jar" | shasum -a 256 -c - >/dev/null
 javac --release 11 -encoding UTF-8 -cp "$jar" -d "$tmp" \
     "$here/../../cleanup/src/main/java/jimaku/cleanup/JapaneseCleanup.java" \
-    "$here/../TurnLayout.java" "$here/../Transcript.java" "$here/../Review.java" "$here/../Recovery.java" "$here/TranscriptHost.java"
+    "$here/../TurnLayout.java" "$here/../Transcript.java" "$here/../Review.java" "$here/../Recovery.java" "$here/TranscriptHost.java" \
+    "$here/../Edits.java" "$here/EditsTest.java"
+java -Dfile.encoding=UTF-8 -cp "$jar:$tmp" jp.jimaku.mobile.EditsTest "$tmp"
 java -Dfile.encoding=UTF-8 -cp "$jar:$tmp" jp.jimaku.mobile.TranscriptHost \
     "$root/Sources/JimakuCore/Resources/ja-cleanup.json" "$tmp" "$@"

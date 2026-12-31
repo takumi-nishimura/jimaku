@@ -17,6 +17,8 @@ Apple Silicon Mac で，再生音声やマイク音声を端末内で認識・�
 | マイク音声の字幕だけを保存する | `jimaku live --mic --to off --save ./captions` |
 | 対面会議を録音し，終了後に再文字起こしする | `jimaku record ./meeting --mic` |
 | [Androidの録音をWi-Fiで取り込み，Macで再文字起こしして返送する](android/app/README.md#wi-fiで同期) | Androidで「Macと同期」を開き，Macで `./jimaku sync` |
+| [別の録音から話者名の候補を出す](#会議をまたいで話者名を提案する) | `./jimaku speaker register 録音フォルダ A --name 佐藤` で明示登録し，`./jimaku sync --suggest-speakers` |
+| 同期した会議から発言を探す | `./jimaku meeting search 評価実験 --speaker 佐藤` |
 | 再生音声を録音し，ライブ字幕と音声だけを残す | `jimaku record ./lecture --no-reprocess` |
 | 2人の音声を分けて通訳する | `jimaku duplex --help` |
 | 会議の再文字起こしをテキストにする | `jimaku session export ./meeting --reprocessed --output meeting.txt` |
@@ -541,6 +543,46 @@ jimaku session reprocess ./meeting --engine cohere --whole-file --from ja --to o
 - `long-form` は[Nemotron 3.5 Transcribe](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B)を最大1時間ごとに実行する評価用の方式．`--speakers` はこのモデル自身の匿名話者番号を使う．別の認識窓の同じ番号には別のIDを振る．日英混在で言語の一方や時刻が抜ける場合がある．時刻が大きく逆行した場合などは話者情報を `unavailable` にする．
 - `recognition.jsonl` は各窓の元の認識文，対象としたサンプル範囲，時刻付きの行，再試行と採否，境界補正を含む非公開の中間データ．録音と同様に取り扱う．`jimaku session watch` からは採用した `utterance` と `speaker_window` を読む．`recognition_review` は時刻・反復や，対応する文字がない信号を再確認するための目印で，雑音を含み得る．音声の処理範囲は `asr_coverage`，未処理範囲は `input_unprocessed` で確認する．
 - 会議後は新しい子セッションを `watch` で読み，必要な区間だけ `recognition.jsonl` と原音を照合できる．同じ録音の固定窓処理を別のツールでもう一度走らせる必要はない．既存の `--whole-file` はSilero VAD方式のまま利用できる．
+
+### 会議をまたいで話者名を提案する
+
+Macで再処理した録音から，許可を得た人だけを登録できる．通常の `sync` では登録も候補の送信も行わない．名前の候補が本文に反映されるのは，Androidで確認した後だけ．
+
+1. `./jimaku setup profile` で話者分離とECAPAを準備する（導入済みなら不要）．Androidで「Macと同期」を開き，Macで `./jimaku sync` を実行する．
+2. 高精度版の発話と話者を確認する．別人が混ざった場合はAndroidで修正し，もう一度同期する．話者AはMacの `Speaker 1` に対応する．
+3. 登録する本人の同意を得て，Macで元の録音ディレクトリと高精度版の話者を指定する．高精度版で確認した名前が同期済みなら `--name` を省略できる．
+
+```sh
+./jimaku speaker register "$recording" A --name 佐藤
+./jimaku speaker list                   # 名前別の登録件数
+./jimaku speaker suggest "$other"       # 別の録音の候補をMacだけでJSON表示
+./jimaku sync --suggest-speakers        # Androidに確認用の名前候補を送る
+```
+
+4. Androidの録音詳細で「話者名の候補を確認」を開き，発話例を確かめて「名前を反映」または「却下」を選ぶ．次の `./jimaku sync` で承認した名前がMacの `sync-export/` に反映される．
+
+照合用に保存するのは登録名，声の特徴量，モデルと録音を区別するための情報（音声ハッシュ，セッションID，話者番号）．`JIMAKU_STATE/speaker-profiles/` に所有者限定の平文で保存する．特徴量をAndroidへ送らない．`voice register` の本人照合や読み上げ用の参照音声とは別管理．
+
+- 明示的に別録音から同じ名前で追加登録すると，その名前の参照を平均する．同名の別人には異なる登録名を使う．候補を承認しても登録は増えない．`./jimaku speaker forget 佐藤` でその名前の全登録を削除する．過去の書き出し，端末に届いた名前，バックアップは残る．
+- 登録には話者が単独で話している区間が必要．最長6秒の区間を使い，有声部分が3秒以上のものを2つ，または2秒以上のものを3つ確保し，互いの声が一致することを確かめる．録音内で「自分」と判定された話者番号は候補照合から除く．登録した録音自身は照合の参照に使わない．
+- 候補は話者ごとに最大8区間を使う．類似度0.55以上で次点との差が0.15以上の区間が2つ以上かつ全体の3分の2以上あり，他の名前を支持する区間がない場合だけ提案する．短い相づちや似た声は保留になり得る．本人認証には使えない．
+- Macで収録した録音でも，完了済みの再処理結果が1件なら元の録音ディレクトリを使える．登録名を引数で指定するとシェル履歴などに残り得る．
+
+### 同期した会議を横断検索する
+
+```sh
+./jimaku meeting search "評価実験"
+./jimaku meeting search ASR --speaker 佐藤 --limit 5
+./jimaku sync --suggest-edits "$recording"
+```
+
+`meeting search` は，`~/Jimaku/sessions`（または `JIMAKU_SESSIONS_DIR`，`--root`）直下のAndroid録音を新しい順に検索する．本文は部分一致，`--speaker` は確認済みの名前全体に一致する発言に絞る．どちらも全角・半角，英字の大小を区別しない．既定で最大20件，`--limit` で1〜1000件を指定できる．
+
+結果は1発話1行のJSONで，録音フォルダ名 `recording`，再処理ID `run`，開始・終了秒 `start`・`end`，本文 `text` と，あれば確認済みの `name` を返す．各発話の出典は `<保存先>/<recording>/sync-export/transcript.json` で確認できる．エージェントが議事録を作るときは，発言と推測を区別し，録音と時刻に戻って確認できるようにする．
+
+対象は同期済みの高精度版の書き出しだけ．未確認の候補，機密指定された録音，未完了の再処理，修正履歴と一致しない書き出しは使わない．検索用の索引は保存しない．Androidで修正した直後は `./jimaku sync` してから検索する．
+
+`sync --suggest-edits` は録音フォルダを1つ以上指定し，両版に残っている手修正から英字表記への辞書候補を表示する．取り消した修正は数えない．検索と辞書候補の表示はどちらもMacだけで完結し，辞書・録音を変更しない．
 
 ### 自分の声を登録する（実験用）
 

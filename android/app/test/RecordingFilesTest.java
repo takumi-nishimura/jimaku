@@ -16,7 +16,7 @@ public class RecordingFilesTest {
         Path a=Files.createDirectory(root.resolve("meeting-1798719605001"));
         Path b=Files.createDirectory(root.resolve("meeting-1798719605002"));
         Path other=Files.createFile(b.resolve("audio.pcm"));
-        for (String file:new String[]{"audio.pcm","transcript.jsonl","review.jsonl","mac.jsonl"})
+        for (String file:new String[]{"audio.pcm","transcript.jsonl","review.jsonl","mac.jsonl","edits.json"})
             Files.createFile(a.resolve(file));
         reject(root,a,a);
         reject(root.getParent(),a,b);
