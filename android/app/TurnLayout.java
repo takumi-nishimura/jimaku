@@ -87,17 +87,154 @@ final class TurnLayout {
             return new TurnLayout(layout.start,layout.end,result);
         }
 
-        void save(JSONObject row) throws JSONException {
+        // Match a partial to the nearest prefix, tolerating spelling revisions.
+        private static int match(String sample,String body) {
+            int[] a=letters(sample), b=letters(body);
+            if (a.length<3 || a.length>512) return -1;
+            int[] cost=new int[b.length+1];
+            for (int j=0;j<=b.length;j++) cost[j]=j;
+            for (int x:a) {
+                int diag=cost[0]++;
+                for (int j=1;j<=b.length;j++) {
+                    int old=cost[j];
+                    cost[j]=Math.min(Math.min(cost[j-1],old)+1,diag+(x==b[j-1]?0:1));
+                    diag=old;
+                }
+            }
+            // A substitution at the end ties with deleting the final character.
+            // Prefer a prefix of the original length when both are plausible.
+            int best=Math.min(a.length,b.length);
+            for (int j=0;j<=b.length;j++) {
+                if (cost[j]<cost[best] || (cost[j]==cost[best] && Math.abs(j-a.length)<Math.abs(best-a.length)))
+                    best=j;
+            }
+            if (best==0 || cost[best]>.24*a.length) return -1;
+            for (int i=0;i<body.length();) {
+                int c=body.codePointAt(i);
+                i+=Character.charCount(c);
+                if (Character.isLetterOrDigit(c) && --best==0) return i;
+            }
+            return -1;
+        }
+
+        private static int[] letters(String s) {
+            return s.codePoints().filter(Character::isLetterOrDigit).map(Character::toLowerCase).toArray();
+        }
+
+        private NavigableMap<Double,Integer> anchors(TurnLayout layout,String body) {
+            NavigableMap<Double,Integer> marks=new TreeMap<>();
+            marks.put(layout.start,0);
+            for (Map.Entry<Double,String> sample:samples.subMap(layout.start,false,layout.end,false).entrySet()) {
+                int pos=match(sample.getValue(),body);
+                if (pos>marks.lastEntry().getValue() && pos<body.length()) marks.put(sample.getKey(),pos);
+            }
+            marks.put(layout.end,body.length());
+            return marks;
+        }
+
+        private static double estimate(NavigableMap<Double,Integer> marks,double at,double linear) {
+            Map.Entry<Double,Integer> lo=marks.floorEntry(at),hi=marks.ceilingEntry(at);
+            if (lo.getKey().equals(hi.getKey())) return lo.getValue();
+            if (at-lo.getKey()<.15 && lo.getValue()>0) return lo.getValue();
+            if (hi.getKey()-at<.15 && hi.getKey()<marks.lastKey()) return hi.getValue();
+            double f=(at-lo.getKey())/(hi.getKey()-lo.getKey());
+            return .25*linear+.75*(lo.getValue()+f*(hi.getValue()-lo.getValue()));
+        }
+
+        // Optimize all cuts together. A short turn may legitimately be a single character.
+        private int[] align(TurnLayout layout,String body) {
+            int n=body.length(),count=layout.turns.size();
+            if (n<count || n>512 || layout.end<=layout.start) return null;
+            BreakIterator chars=BreakIterator.getCharacterInstance(Locale.JAPANESE);
+            chars.setText(body);
+            List<Integer> positions=new ArrayList<>();
+            positions.add(0);
+            for (int i=chars.next();i<n && i!=BreakIterator.DONE;i=chars.next())
+                if (canStart(body.charAt(i))) positions.add(i);
+            positions.add(n);
+            if (positions.size()<=count) return null;
+            NavigableMap<Double,Integer> marks=anchors(layout,body);
+            double rate=n/(layout.end-layout.start);
+            int[][] back=new int[count][n+1];
+            double[] prev=new double[n+1];
+            Arrays.fill(prev,Double.POSITIVE_INFINITY);
+            prev[0]=0;
+            double start=layout.start;
+            for (int k=0;k<count;k++) {
+                boolean last=k==count-1;
+                double end=last?layout.end:layout.turns.get(k+1).start;
+                if (!(start<end && end<=layout.end) || (!last && end==layout.end)) return null;
+                double target=last?n:estimate(marks,end,(end-layout.start)*rate);
+                double minimum=Math.min(3,(end-start)*rate*.45);
+                double[] next=new double[n+1];
+                Arrays.fill(next,Double.POSITIVE_INFINITY);
+                for (int j:positions) {
+                    if (j==0 || last!=(j==n)) continue;
+                    char c=body.charAt(j-1);
+                    double score=Math.abs(j-target);
+                    if (punctuation(c)) score-="，、,".indexOf(c)>=0?Math.min(2,.3*rate):Math.min(3,.45*rate);
+                    for (int i:positions) {
+                        if (i>=j) break;
+                        double total=prev[i]+score+4*Math.max(0,minimum-(j-i));
+                        if (total<next[j]) { next[j]=total; back[k][j]=i; }
+                    }
+                }
+                prev=next;
+                start=end;
+            }
+            int[] cuts=new int[count-1];
+            int at=n;
+            for (int k=count-1;k>0;k--) {
+                at=back[k][at];
+                cuts[k-1]=at;
+            }
+            return cuts;
+        }
+
+        private static boolean fragmented(int[] cuts,int length) {
+            int from=0;
+            for (int cut:cuts) {
+                if (cut-from<=1) return true;
+                from=cut;
+            }
+            return length-from<=1;
+        }
+
+        // Persist the best alignment; only the in-memory live row retains draft pins.
+        TurnLayout save(JSONObject row) throws JSONException {
             TurnLayout layout=read(row);
-            if (layout.turns.size()<2) return;
-            TurnLayout resolved=resolve(layout,row.getString("text"),false);
-            JSONArray cuts=new JSONArray();
-            for (int i=1;i<resolved.turns.size();i++) cuts.put(resolved.turns.get(i).cut);
-            row.put("displayCuts",cuts);
+            if (layout.turns.size()<2) return layout;
+            String body=row.getString("text");
+            int[] best=align(layout,body);
+            if (best==null) {
+                TurnLayout fallback=resolve(layout,body,false);
+                JSONArray cuts=new JSONArray();
+                for (int i=1;i<fallback.turns.size();i++) cuts.put(fallback.turns.get(i).cut);
+                row.put("displayCuts",cuts);
+                return fallback;
+            }
+            row.put("displayCuts",new JSONArray(best));
+            int[] live=best.clone();
+            for (int i=0;i<live.length;i++) {
+                String prefix=pinned.get(layout.turns.get(i+1).start);
+                if (prefix!=null && body.startsWith(prefix) && Math.abs(prefix.length()-best[i])>4
+                        && prefix.length()<body.length() && canStart(body.charAt(prefix.length())))
+                    live[i]=prefix.length();
+            }
+            if (fragmented(live,body.length())) live=best;
+            List<Turn> turns=new ArrayList<>();
+            turns.add(layout.turns.get(0));
+            for (int i=0;i<live.length;i++) {
+                Turn t=layout.turns.get(i+1);
+                turns.add(new Turn(t.speaker,t.start,live[i]));
+            }
+            return new TurnLayout(layout.start,layout.end,turns);
         }
     }
 
     private static boolean punctuation(char c) { return "，、,。．！？!?".indexOf(c)>=0; }
+
+    private static boolean canStart(char c) { return !punctuation(c) && "」』）".indexOf(c)<0 && !Character.isWhitespace(c); }
 
     // Prefer punctuation, then the nearest safe character boundary.
     private int boundary(String body,int from,double at,int hint) {
@@ -110,7 +247,7 @@ final class TurnLayout {
         chars.setText(body);
         for (int i=chars.following(from);i!=BreakIterator.DONE && i<body.length();i=chars.next()) {
             char next=body.charAt(i);
-            if (punctuation(next) || "」』）".indexOf(next)>=0 || Character.isWhitespace(next)) continue;
+            if (!canStart(next)) continue;
             double d=Math.abs(i-target);
             char c=body.charAt(i-1);
             double score=d;

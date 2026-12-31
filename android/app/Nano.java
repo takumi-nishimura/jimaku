@@ -171,11 +171,11 @@ final class Nano implements AutoCloseable {
                     .put("version",result==null?0:result.version).put("engine","cohere-2-nano-v24");
             line.put("turns",turns);
             if(!corrected.equals(source)) line.getJSONArray("rules").put("term-retry");
-            timeline.save(line);
+            TurnLayout committed=timeline.save(line);
             if (!raw.equals(source)) line.put("firstPass",raw);
             out.write((line.toString()+"\n").getBytes(UTF_8));
             synchronized(live) {
-                live.append(line);
+                live.append(line,committed);
                 live.draft="";
             }
         }

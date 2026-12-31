@@ -168,9 +168,12 @@ final class Transcript {
     }
 
     synchronized void append(JSONObject row) throws JSONException {
+        append(row,TurnLayout.read(row));
+    }
+
+    synchronized void append(JSONObject row,TurnLayout layout) throws JSONException {
         String text = row.getString("text");
         if (text.isEmpty()) return;
-        TurnLayout layout=TurnLayout.read(row);
         if (layout!=TurnLayout.EMPTY) layouts.put(rows.size(),layout);
         rows.add(time((long)row.getDouble("start"))+"\n"+text);
     }
