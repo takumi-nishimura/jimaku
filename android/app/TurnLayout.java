@@ -48,8 +48,54 @@ final class TurnLayout {
     static final class Timeline {
         private final NavigableMap<Double,String> samples=new TreeMap<>();
         private final Map<Double,String> pinned=new HashMap<>();
+        private final Map<Double,Integer> beforeChange=new HashMap<>();
+        private String[] segments;
 
         void add(double time,String text) { samples.put(time,text); }
+
+        // Recognition can include the answer just before a delayed switch.
+        // Check that piece of audio once, even when its voice is inconclusive.
+        boolean needsCheck(double at) {
+            if (beforeChange.containsKey(at)) return false;
+            Map.Entry<Double,String> prior=samples.floorEntry(at);
+            return prior!=null && at-prior.getKey()<.5 && replyStart(prior.getValue())>0;
+        }
+
+        void checked(double at,int speaker) { beforeChange.put(at,speaker); }
+
+        private int replyCut(Turn change,String body) {
+            if (change.speaker<=0 || beforeChange.getOrDefault(change.start,0)!=change.speaker) return -1;
+            String prior=samples.floorEntry(change.start).getValue();
+            return body.regionMatches(0,prior,0,contentEnd(prior)) ? replyStart(prior) : -1;
+        }
+
+        // The acoustic window is at the audio tail. Skip stale visible text,
+        // or a reply that already has a turn of its own.
+        int pendingReply(TurnLayout draft,String body) {
+            if (draft.turns.isEmpty()) return -1;
+            Turn last=draft.turns.get(draft.turns.size()-1);
+            if (draft.end-last.start<1 || (last.cut>0 && !sentenceStart(body,last.cut))) return -1;
+            String full=samples.get(draft.end);
+            if (full==null || !full.startsWith(body) || contentEnd(full)-body.length()>6) return -1;
+            int cut=replyStart(body);
+            return cut>last.cut?cut:-1;
+        }
+
+        // Reuse the language check. Never splice these decodes into the text.
+        void segments(String[] parts) { segments=parts; }
+
+        private boolean supported(String body,int at,int turn) {
+            if (sentenceStart(body,at)) return true;
+            // A full decode can drop punctuation between turns. Require both
+            // independent decodes to match directly across the proposed cut.
+            if (segments==null || turn>=segments.length) return false;
+            String left=segments[turn-1],right=segments[turn];
+            int end=contentEnd(left);
+            // Without a sentence mark, require longer matches on both sides.
+            int count=end==left.length()?8:5;
+            return end>=count && (end==left.length() || "。．！？!?.".indexOf(left.charAt(end))>=0)
+                    && body.regionMatches(at-count,left,end-count,count) && body.regionMatches(at,right,0,count);
+        }
 
         private int anchor(double at,String body) {
             double distance=1.1;
@@ -58,9 +104,14 @@ final class TurnLayout {
                 double d=Math.abs(at-e.getKey());
                 if (d>=distance) continue;
                 String text=e.getValue();
-                int n=text.length();
-                while (n>0 && punctuation(text.charAt(n-1))) n--;
-                if (n<2 || !body.regionMatches(0,text,0,Math.min(n,body.length()))) continue;
+                int n=contentEnd(text);
+                if (n<2) continue;
+                if (!body.regionMatches(0,text,0,Math.min(n,body.length()))) {
+                    // A final particle can disappear on revision. Preserve the
+                    // shared prefix instead of putting its last word on the reply.
+                    if (n<9 || !sentenceStart(text,text.length()) || !body.regionMatches(0,text,0,n-1)) continue;
+                    n--;
+                }
                 best=n;
                 distance=d;
             }
@@ -69,6 +120,11 @@ final class TurnLayout {
 
         TurnLayout resolve(TurnLayout layout,String body,boolean draft) {
             if (layout.turns.size()<2) return layout;
+            // The preview may be capped in the middle of a word. Locate sentence
+            // breaks on the whole hypothesis, but never display its hidden tail.
+            String full=samples.get(layout.end);
+            if (full==null || !full.startsWith(body)) full=body;
+            int[] aligned=draft?align(layout,full):null;
             List<Turn> result=new ArrayList<>();
             result.add(layout.turns.get(0));
             int from=0;
@@ -77,8 +133,14 @@ final class TurnLayout {
                 String prefix=pinned.get(t.start);
                 boolean keep=prefix!=null && body.startsWith(prefix);
                 int hint=keep?prefix.length():anchor(t.start,body);
-                if (draft && hint>=body.length()) break;
-                int cut=keep?hint:layout.boundary(body,from,t.start,hint);
+                int sentence=aligned==null?-1:aligned[i-1];
+                int cut;
+                if (sentence>from && sentenceStart(full,sentence) && !(keep && sentenceStart(body,hint))) {
+                    cut=sentence;
+                } else {
+                    if (draft && hint>=contentEnd(body)) break;
+                    cut=keep?hint:layout.boundary(body,from,t.start,hint);
+                }
                 if (cut<=from || cut>=body.length()) break;
                 pinned.put(t.start,body.substring(0,cut));
                 result.add(new Turn(t.speaker,t.start,cut));
@@ -164,7 +226,9 @@ final class TurnLayout {
                 boolean last=k==count-1;
                 double end=last?layout.end:layout.turns.get(k+1).start;
                 if (!(start<end && end<=layout.end) || (!last && end==layout.end)) return null;
-                double target=last?n:estimate(marks,end,(end-layout.start)*rate);
+                int reply=last?-1:replyCut(layout.turns.get(k+1),body);
+                double target=last?n:reply>0?reply:estimate(marks,end,(end-layout.start)*rate);
+                Map.Entry<Double,Integer> prior=marks.floorEntry(end);
                 double minimum=Math.min(3,(end-start)*rate*.45);
                 double[] next=new double[n+1];
                 Arrays.fill(next,Double.POSITIVE_INFINITY);
@@ -172,7 +236,19 @@ final class TurnLayout {
                     if (j==0 || last!=(j==n)) continue;
                     char c=body.charAt(j-1);
                     double score=Math.abs(j-target);
-                    if (punctuation(c)) score-="，、,".indexOf(c)>=0?Math.min(2,.3*rate):Math.min(3,.45*rate);
+                    // The next preview can already contain a short response.
+                    // A nearby sentence end outweighs a comma inside that response.
+                    if (!last && supported(body,j,k+1)) {
+                        score-=Math.min(9,Math.max(3,1.2*rate));
+                        int gap=j-prior.getValue();
+                        // Keep a short lead-in and its comma with the answer
+                        // unless the preceding speaker already said it.
+                        if (gap>0 && j<target && target-j<=8 && leadIn(body,j)) score-=Math.min(2.5,.3*rate);
+                        // A pre-change preview ending here corroborates this
+                        // break even if a final particle appeared later.
+                        if (reply<0 && prior.getValue()>0 && end-prior.getKey()<.8 && gap>=1 && gap<=2
+                                && Math.abs(j-target)<=8) score-=Math.min(6,.6*rate);
+                    } else if ("，、,".indexOf(c)>=0) score-=Math.min(2,.3*rate);
                     for (int i:positions) {
                         if (i>=j) break;
                         double total=prev[i]+score+4*Math.max(0,minimum-(j-i));
@@ -217,7 +293,8 @@ final class TurnLayout {
             int[] live=best.clone();
             for (int i=0;i<live.length;i++) {
                 String prefix=pinned.get(layout.turns.get(i+1).start);
-                if (prefix!=null && body.startsWith(prefix) && Math.abs(prefix.length()-best[i])>4
+                if (prefix!=null && body.startsWith(prefix) && !supported(body,best[i],i+1)
+                        && Math.abs(prefix.length()-best[i])>4
                         && prefix.length()<body.length() && canStart(body.charAt(prefix.length())))
                     live[i]=prefix.length();
             }
@@ -233,6 +310,33 @@ final class TurnLayout {
     }
 
     private static boolean punctuation(char c) { return "，、,。．！？!?".indexOf(c)>=0; }
+
+    private static int contentEnd(String body) {
+        int i=body.length();
+        while (i>0 && (punctuation(body.charAt(i-1)) || body.charAt(i-1)=='.')) i--;
+        return i;
+    }
+
+    static int replyStart(String body) {
+        int end=contentEnd(body);
+        for (int i=end-1;i>0 && end-i<=6;i--)
+            if (canStart(body.charAt(i)) && sentenceStart(body,i)) return i;
+        return -1;
+    }
+
+    private static boolean leadIn(String body,int at) {
+        for (int i=at+1;i<body.length() && i<=at+4;i++)
+            if (punctuation(body.charAt(i))) return "，、,".indexOf(body.charAt(i))>=0;
+        return false;
+    }
+
+    private static boolean sentenceStart(String body,int at) {
+        int i=at;
+        while (i>0 && Character.isWhitespace(body.charAt(i-1))) i--;
+        if (i==0) return false;
+        char c=body.charAt(i-1);
+        return "。．！？!?".indexOf(c)>=0 || (c=='.' && i<at);
+    }
 
     private static boolean canStart(char c) { return !punctuation(c) && "」』）".indexOf(c)<0 && !Character.isWhitespace(c); }
 

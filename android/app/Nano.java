@@ -83,7 +83,7 @@ final class Nano implements AutoCloseable {
     private Agreement agreement=new Agreement();
     private TurnLayout.Timeline timeline=new TurnLayout.Timeline();
 
-    private void preview(float[] data,int size,long start,Transcript live,JapaneseCleanup cleanup) {
+    private void preview(float[] data,int size,long start,Transcript live,JapaneseCleanup cleanup) throws Exception {
         int from=Math.max(0,size-window*RATE);
         long before=SystemClock.elapsedRealtime();
         String raw=decode(Arrays.copyOfRange(data,from,size));
@@ -95,24 +95,28 @@ final class Nano implements AutoCloseable {
             text=agreement.update(decode(Arrays.copyOf(data,size)),false);
         if (text==null) return;
         timeline.add((start+size)/(double)RATE,display(cleanup,agreement.hypothesis()));
+        // Render from raw text on every pass so a filler at the start
+        // does not shift the entire row when this view becomes final.
+        String body=display(cleanup,text);
+        String prefix=display(cleanup,agreement.fixed);
+        TurnLayout layout=speakers==null?TurnLayout.EMPTY:speakers.preview(start,size,data,body,timeline);
         synchronized(live) {
             live.draftTime=Transcript.time(start/RATE);
-            // Render from raw text on every pass so a filler at the start
-            // does not shift the entire row when this view becomes final.
-            String body=display(cleanup,text);
-            String prefix=display(cleanup,agreement.fixed);
-            live.draftLayout=speakers==null?TurnLayout.EMPTY:timeline.resolve(speakers.layout(start,size),body,true);
+            live.draftLayout=layout;
             live.draft=Preview.nano(body,body.startsWith(prefix) ? prefix.length() : 0);
         }
     }
 
-    private void commit(float[] data,int size,long start,Transcript live,
+    private void commit(float[] data,int size,int speechEnd,long start,Transcript live,
                         JapaneseCleanup cleanup,OutputStream out) throws Exception {
         if (speakers!=null) speakers.flush(data,size);
-        JSONArray turns=speakers==null?new JSONArray():speakers.finish(start,size);
+        JSONArray turns=speakers==null?new JSONArray():speakers.finish(start,size,data,timeline);
         if (!splitTurns(data,size,start,turns,live,cleanup,out)) {
             String raw=decode(Arrays.copyOf(data,size));
-            publish(start,start+size,turns,raw,agreement.finish(raw),data,0,live,cleanup,out);
+            String source=agreement.finish(raw);
+            if (speakers!=null && speechEnd>0 && turns.length()==1 && TurnLayout.replyStart(source)>0)
+                speakers.checkReply(data,speechEnd,start,turns);
+            publish(start,start+size,turns,raw,source,data,0,live,cleanup,out);
         }
         agreement=new Agreement();
         timeline=new TurnLayout.Timeline();
@@ -141,7 +145,10 @@ final class Nano implements AutoCloseable {
             if(lang.equals("auto")) return false;
             if(i>0 && !lang.equals(mode.detected(parts[i-1]))) changed=true;
         }
-        if(!changed) return false;
+        if(!changed) {
+            timeline.segments(parts);
+            return false;
+        }
         for(int i=0;i<count;i++) {
             JSONObject turn=turns.getJSONObject(i);
             turn.put("start",(start+cuts[i])/(double)RATE).put("end",(start+cuts[i+1])/(double)RATE);
@@ -212,8 +219,9 @@ final class Nano implements AutoCloseable {
                 size=10*FRAME;
             }
             if (speakers!=null && speech>=3*FRAME) speakers.feed(data,size,n/2,talking);
-            if (speech>0 && (quiet>=mode.silenceSamples(speech) || size>=12*RATE)) {
-                if (speech>=3*FRAME) commit(data,size,pos-size,live,cleanup,out);
+            boolean silence=quiet>=mode.silenceSamples(speech);
+            if (speech>0 && (silence || size>=12*RATE)) {
+                if (speech>=3*FRAME) commit(data,size,silence?size-quiet:0,pos-size,live,cleanup,out);
                 size=quiet=speech=0;
                 next=RATE;
             } else if (!stopped && speech>=3*FRAME && size>=next && quiet<4*FRAME
@@ -223,6 +231,6 @@ final class Nano implements AutoCloseable {
                 next=size+RATE*9/10;
             }
         }
-        if (speech>0) commit(data,size,pos-size,live,cleanup,out);
+        if (speech>0) commit(data,size,0,pos-size,live,cleanup,out);
     }
 }

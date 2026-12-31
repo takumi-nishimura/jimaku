@@ -34,6 +34,15 @@ public final class SpeakerTest {
         check(1,live.speaker());
         check(8000,live.lookbackSamples());
 
+        // An isolated reply needs a clear match to an existing alternative.
+        check(2,live.reply(b,1));
+        check(0,live.reply(a,1));
+        check(0,live.reply(c,1));
+        check(0,live.reply(new float[]{.67f,.74f,0},1));
+        check(0,live.reply(new float[]{0,.45f,.893f},1));
+        check(1,live.speaker());
+        check(8000,live.lookbackSamples());
+
         // A close runner-up cancels an unconfirmed switch.
         float[] weakB={0,.45f,.893f};
         live.identify(weakB);
@@ -53,7 +62,14 @@ public final class SpeakerTest {
         check(0,live.speaker());
         live.identify(c);
         check(0,live.speaker());
+        check(2,live.reply(b,1));
+        check(0,live.speaker());
         live.identify(a);
         check(1,live.speaker());
+        live.learn(c,true);
+        live.learn(c,true);
+        check(3,live.speaker());
+        check(0,live.reply(new float[]{0,.71f,.70f},1));
+        check(3,live.speaker());
     }
 }

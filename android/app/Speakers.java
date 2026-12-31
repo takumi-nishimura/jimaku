@@ -7,6 +7,7 @@ import org.json.*;
 
 /** Only the serial worker touches the native extractor and session centroids. */
 final class Speakers implements AutoCloseable {
+    private static final int REPLY_SAMPLES=8000;
     private final SpeakerEmbeddingExtractor extractor;
     private final SpeakerTracker tracker=new SpeakerTracker();
     private final ExecutorService worker=Executors.newSingleThreadExecutor();
@@ -88,8 +89,59 @@ final class Speakers implements AutoCloseable {
         if (size>=8000 && (size>last || voiced>0)) submit(data,size,true);
     }
 
-    JSONArray finish(long start,int size) throws Exception {
+    // The regular one-second window may still be dominated by the old voice.
+    private int reply(float[] data,int speechEnd,int previous) throws Exception {
+        int at=speechEnd-REPLY_SAMPLES;
+        if (failed || at<16000) return 0;
+        return worker.submit(()->{
+            if (!tracker.hasAlternatives()) return 0;
+            try {
+                float[] voice=embedding(Arrays.copyOfRange(data,at,speechEnd));
+                return voice==null?0:tracker.reply(voice,previous);
+            } catch (RuntimeException | LinkageError error) {
+                android.util.Log.w("Jimaku","Skipping short reply",error);
+                return 0;
+            }
+        }).get();
+    }
+
+    private void checkChanges(List<Change> changes,long start,float[] data,TurnLayout.Timeline timeline) throws Exception {
+        for (int i=1;i<changes.size();i++) {
+            Change change=changes.get(i),prior=changes.get(i-1);
+            double at=(start+change.sample)/16000.0;
+            if (change.sample-prior.sample>=16000 && timeline.needsCheck(at))
+                timeline.checked(at,reply(data,change.sample,prior.speaker));
+        }
+    }
+
+    // Keep this hint out of the tracker and the timeline's pinned boundaries.
+    TurnLayout preview(long start,int size,float[] data,String body,TurnLayout.Timeline timeline) throws Exception {
+        List<Change> changes=snapshot;
+        checkChanges(changes,start,data,timeline);
+        TurnLayout draft=timeline.resolve(layout(start,size),body,true);
+        if (draft.turns.size()!=changes.size()) return draft;
+        int cut=timeline.pendingReply(draft,body);
+        if (cut<0) return draft;
+        int id=reply(data,size,draft.turns.get(draft.turns.size()-1).speaker);
+        // Prefer any regular change published while waiting for the worker.
+        if (changes!=snapshot) return timeline.resolve(layout(start,size),body,true);
+        if (id!=0) draft.turns.add(new TurnLayout.Turn(id,(start+size-REPLY_SAMPLES)/16000.0,cut));
+        return draft;
+    }
+
+    // A pause just after a short answer can end the block before a switch.
+    void checkReply(float[] data,int speechEnd,long start,JSONArray turns) throws Exception {
+        JSONObject first=turns.getJSONObject(0);
+        int id=reply(data,speechEnd,first.getInt("speaker"));
+        if (id==0) return;
+        double time=(start+speechEnd-REPLY_SAMPLES)/16000.0;
+        turns.put(new JSONObject().put("speaker",id).put("start",time).put("end",first.getDouble("end")));
+        first.put("end",time);
+    }
+
+    JSONArray finish(long start,int size,float[] data,TurnLayout.Timeline timeline) throws Exception {
         worker.submit(tracker::boundary).get();
+        checkChanges(snapshot,start,data,timeline);
         JSONArray turns=new JSONArray();
         for (int i=0;i<snapshot.size();i++) {
             Change t=snapshot.get(i);
