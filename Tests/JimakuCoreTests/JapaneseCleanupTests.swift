@@ -5,38 +5,31 @@ import XCTest
 final class JapaneseCleanupTests: XCTestCase {
     let processor = JapaneseCleanup()
 
-    func testFillersAndPunctuation() {
-        for (input, expected) in [
-            ("えっと、確認します。", "確認します．"),
-            ("えーっと…", ""), ("うんと。", ""), ("えっと。はい。", "はい．"),
-            ("で、あの、次です。", "で，次です．"),
-            ("次は… えっと…", "次は…"),
-            ("ええと、えっと、1.5です。", "1.5です．"),
-            ("まず、えっと。", "まず．"),
-            ("ただテクニカルに、テクニカルに、確認する", "ただテクニカルに，確認する"),
-            ("つかむ入力をしたら、つかむ入力をしたら、次へ", "つかむ入力をしたら，次へ"),
-        ] {
-            XCTAssertEqual(processor.apply(input)?.text, expected, input)
-            XCTAssertNil(processor.apply(expected), expected)
+    func testSharedJapaneseFixtures() throws {
+        struct Example: Decodable {
+            let source: String
+            let text: String
+            let rules: [String]
+            let dictionary: [String: String]?
+        }
+        let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Fixtures/ja-cleanup.json")
+        let examples = try JSONDecoder().decode([Example].self, from: Data(contentsOf: fixtures))
+        XCTAssertFalse(examples.isEmpty)
+        for example in examples {
+            let cleaner = try example.dictionary.map {
+                try JapaneseCleanup(dictionary: JSONEncoder().encode($0))
+            } ?? processor
+            let result = cleaner.apply(example.source)
+            XCTAssertEqual(result?.text ?? example.source, example.text, example.source)
+            XCTAssertEqual(result?.rules ?? [], example.rules, example.source)
+            if example.dictionary == nil {
+                XCTAssertNil(cleaner.apply(example.text), example.source)
+            }
         }
     }
 
-    func testPreservesMeaningAndEmphasis() {
-        for phrase in [
-            "あの内容そのもの", "いや，違う", "うんと大きい", "まあまあ", "えと", "ええところ",
-            "「えっと」と言った", "『あの，えっと』", "えっと言う", "付け足して，付け足して，付け足してって",
-            "付け足して，付け足して，付け足して，付け足して，続ける", "そのあの",
-        ] {
-            XCTAssertNil(processor.apply(phrase), phrase)
-        }
-    }
-
-    func testLiteralDictionaryUsesLongestMatchOnce() throws {
-        let dictionary = Data(#"{"共有":"別","共有捜査":"共有操作","共有操作":"次","a.b":"$1"}"#.utf8)
-        let cleaner = try JapaneseCleanup(dictionary: dictionary)
-        let result = try XCTUnwrap(cleaner.apply("共有捜査，a.b，axb，「共有」"))
-        XCTAssertEqual(result.text, "共有操作，$1，axb，「共有」")
-        XCTAssertEqual(result.rules, ["dictionary"])
+    func testInvalidDictionary() {
         XCTAssertThrowsError(try JapaneseCleanup(dictionary: Data(#"{"":"a"}"#.utf8)))
     }
 
