@@ -102,9 +102,10 @@ class SpeakerIndex:
         cursor = start
         for i in range(bisect_right(self.ends, start), len(self.turns)):
             left, right, speaker = self.turns[i]
-            if left >= end:
+            # Converting sample offsets to seconds can shift a shared edge by one ULP.
+            if left >= end - 1e-9:
                 break
-            if right <= start:
+            if right <= start + 1e-9:
                 continue
             if speaker is None or (candidate is not None and candidate != speaker):
                 return None, 0.0

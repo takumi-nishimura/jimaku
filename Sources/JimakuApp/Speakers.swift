@@ -14,7 +14,7 @@ private final class SpeakerWorker {
     private let input: FileHandle
     private var lines: AsyncLineSequence<FileHandle.AsyncBytes>.AsyncIterator
 
-    init(state: URL, errorOutput: FileHandle = .standardError) throws {
+    init(state: URL, offline: Bool, errorOutput: FileHandle = .standardError) throws {
         let python = state.appendingPathComponent("speaker-python/bin/python")
         let model = state.appendingPathComponent("models/diarization")
         guard FileManager.default.isExecutableFile(atPath: python.path),
@@ -26,7 +26,7 @@ private final class SpeakerWorker {
         let replies = Pipe()
         child = Process()
         child.executableURL = python
-        child.arguments = ["-u", script.path, model.path]
+        child.arguments = ["-u", script.path, model.path] + (offline ? ["--offline"] : [])
         child.standardInput = requests
         child.standardOutput = replies
         child.standardError = errorOutput
@@ -96,6 +96,9 @@ final class SpeakerAnalysis {
         let samples: [Float]
     }
 
+    private let offlineMode: Bool
+    private var finished = false
+    private(set) var recordingTurns: [SpeakerTurn] = []
     private let windowSize: Int
     private let state: URL
     private let storage: SessionStorage?
@@ -113,7 +116,8 @@ final class SpeakerAnalysis {
     private var pending: Task<Void, Never>?
 
     init(state: URL, storage: SessionStorage?, diagnostics: BackendDiagnostics? = nil,
-         onLiveUpdate: ((LiveSpeakerUpdate) -> Void)? = nil, voiceMode: LiveVoiceMode? = nil) {
+         offlineMode: Bool = false, onLiveUpdate: ((LiveSpeakerUpdate) -> Void)? = nil, voiceMode: LiveVoiceMode? = nil) {
+        self.offlineMode = offlineMode
         self.state = state
         self.storage = storage
         self.diagnostics = diagnostics
@@ -146,6 +150,8 @@ final class SpeakerAnalysis {
     }
 
     func finish(interrupted: Bool = false) async throws {
+        guard !finished else { return }
+        finished = true
         if interrupted {
             liveVoice?.stop()
             // A display-only session has no journal to finish. Do not wait
@@ -201,7 +207,7 @@ final class SpeakerAnalysis {
         guard !unavailable else { return }
         if worker == nil {
             do {
-                let launched = try SpeakerWorker(state: state, errorOutput: diagnostics?.processStandardError ?? .standardError)
+                let launched = try SpeakerWorker(state: state, offline: offlineMode, errorOutput: diagnostics?.processStandardError ?? .standardError)
                 worker = launched
                 try await launched.waitUntilReady()
             } catch {
@@ -223,6 +229,7 @@ final class SpeakerAnalysis {
             guard !unavailable else { return }
             let turns = response.turns ?? []
             if let end = response.end, end > processedThrough {
+                if offlineMode { recordingTurns.append(contentsOf: turns) }
                 annotate(start: processedThrough, end: end, status: "ready", turns: turns)
                 processedThrough = end
                 onLiveUpdate?(.window(through: end, turns: turns))

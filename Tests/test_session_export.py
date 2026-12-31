@@ -11,7 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from runtime.session_export import export_session  # noqa: E402
+from runtime.session_export import SpeakerIndex, export_session  # noqa: E402
 from runtime.session_watch import reprocessed_session  # noqa: E402
 
 SCRIPT_PATH = Path(__file__).resolve().parents[1] / "runtime" / "session_export.py"
@@ -348,6 +348,11 @@ class SessionExportTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(ValueError, "reserved for local minutes"):
                 export_session(provider_session)
+
+    def test_shared_edge_roundoff_does_not_hide_a_speaker(self):
+        index = SpeakerIndex([(0, 0.1 + 0.2, 1), (0.1 + 0.2, 1, 2)])
+        self.assertEqual(index.evidence(0.3, 1)[0], 2)
+        self.assertIsNone(index.evidence(0.299, 1)[0])
 
     def test_group_never_assigns_one_speaker_to_a_change_overlap_or_sparse_match(self):
         with tempfile.TemporaryDirectory() as scratch:

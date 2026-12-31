@@ -885,10 +885,15 @@ private final class LiveSession {
         mlx = nil
     }
 
+    private var alignedReplay: Bool {
+        options.recordingPlan != nil || (options.wholeFile && options.speakers && options.source == "auto"
+            && ProcessInfo.processInfo.environment["JIMAKU_ANDROID_BILINGUAL"] == "1")
+    }
+
     private func matchProfile(storage: SessionStorage, audio: URL) async throws {
-        // Release ASR and translation before running either speaker model.
-        if options.recordingPlan != .longForm {
-            let analysis = SpeakerAnalysis(state: stateDirectory, storage: storage, diagnostics: diagnostics)
+        // Fixed and long-form passes have already populated the voice timeline.
+        if !alignedReplay {
+            let analysis = SpeakerAnalysis(state: stateDirectory, storage: storage, diagnostics: diagnostics, offlineMode: true)
             do {
                 let reader = try FileAudio(url: audio, realtime: false)
                 input = reader
@@ -1213,7 +1218,7 @@ private final class LiveSession {
             )
         }
         let speakers: SpeakerAnalysis?
-        if options.speakers, !options.matchProfile, options.recordingPlan != .longForm {
+        if options.speakers, !options.matchProfile || alignedReplay, options.recordingPlan != .longForm {
             let update: ((LiveSpeakerUpdate) -> Void)?
             if options.showsLiveSpeakers, let overlay {
                 update = { overlay.updateSpeakers($0) }
@@ -1222,7 +1227,7 @@ private final class LiveSession {
             }
             speakers = SpeakerAnalysis(
                 state: state, storage: storage, diagnostics: diagnostics,
-                onLiveUpdate: update,
+                offlineMode: options.reprocessOf != nil, onLiveUpdate: update,
                 voiceMode: options.liveVoiceMode(in: state)
             )
         } else {
@@ -1344,10 +1349,13 @@ private final class LiveSession {
         }
         guard !interrupted else { return }
         let started = ContinuousClock.now
-        if let plan = options.recordingPlan, let storage {
+        if alignedReplay, let storage {
+            let plan = options.recordingPlan
+            // Flush the right context before assigning words in the final window.
+            try await speakers?.finish()
             let pass = try RecordingPass(
                 audio: audio, recognizer: recognizer, storage: storage, plan: plan,
-                speakers: plan == .longForm && options.speakers
+                speakers: plan == .longForm && options.speakers, turns: speakers?.recordingTurns ?? []
             )
             let encoder = JSONEncoder()
             do {
@@ -1368,7 +1376,7 @@ private final class LiveSession {
                 throw error
             }
             if options.timing {
-                diagnostic("[timing] segmentation \(plan.name) elapsed=\(started.duration(to: .now))")
+                diagnostic("[timing] segmentation \(plan?.name ?? "whole-file") elapsed=\(started.duration(to: .now))")
             }
             return
         }

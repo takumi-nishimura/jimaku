@@ -65,6 +65,7 @@ class CohereWorkerTests(unittest.TestCase):
             ],
         )
         self.assertTrue(calls[0][2])
+        self.assertEqual(events[1]["pieces"][0]["tokens"], [word("はい", 0.7, 1.0)])
         self.assertEqual(events[1]["raw_text"], "はい。次の発話We")
         self.assertEqual(events[1]["untrimmed"], "前。はい。次の発話We 後。")
         self.assertEqual(

@@ -5,6 +5,30 @@ import JimakuCore
 final class RecordingPassTests: XCTestCase {
     private let rate = AudioWindows.sampleRate
 
+    func testSpeakerCutsUseAbsoluteTokenTimesAndPreservePunctuation() {
+        let line = RecordingAttempt.Line(start: 10*rate, stop: 13*rate, text: "確認。 Yes! 次です", speaker: nil)
+        let turns = [SpeakerTurn(start: 10, end: 11, speaker: 1),
+                     SpeakerTurn(start: 11, end: 12, speaker: nil),
+                     SpeakerTurn(start: 12, end: 13, speaker: 2)]
+        let tokens = [RecordingPiece.Token(word: "確認", start: 2, end: 2.5),
+                      RecordingPiece.Token(word: " Yes", start: 3, end: 3.5),
+                      RecordingPiece.Token(word: "次です", start: 4, end: 4.5)]
+        let parts = line.split(tokens: tokens, offset: 8*rate, turns: turns)
+        XCTAssertEqual(parts.map(\.text), ["確認。 ", "Yes! ", "次です"])
+        XCTAssertEqual(parts.map(\.start), [10*rate, 11*rate, 12*rate])
+        XCTAssertEqual(parts.last?.stop, line.stop)
+        XCTAssertEqual(line.split(tokens: tokens.reversed(), offset: 8*rate, turns: turns).map(\.text), [line.text])
+        XCTAssertEqual(line.split(tokens: tokens, offset: 8*rate, turns: []).count, 1)
+    }
+
+    func testSingleCharacterAtHandoffDoesNotBecomeAnIsolatedLine() {
+        let line = RecordingAttempt.Line(start: 0, stop: 2*rate, text: "あ次です", speaker: nil)
+        let turns = [SpeakerTurn(start: 0, end: 1, speaker: 1), SpeakerTurn(start: 1, end: 2, speaker: 2)]
+        let tokens = [RecordingPiece.Token(word: "あ", start: 0, end: 0.5),
+                      RecordingPiece.Token(word: "次です", start: 1, end: 2)]
+        XCTAssertEqual(line.split(tokens: tokens, offset: 0, turns: turns).map(\.text), [line.text])
+    }
+
     func testOnlyContextOverlapsAndFinalSampleIsAccountedFor() throws {
         let plan = try RecordingPlan(window: 24, context: 3)
         let length = 48 * rate + 1

@@ -46,7 +46,9 @@ def main() -> None:
 
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     model = load(sys.argv[1], strict=True)
-    model.set_streaming_config("ultra_low")
+    model.set_streaming_config(
+        "offline" if "--offline" in sys.argv[2:] else "ultra_low"
+    )
     mx.eval(model.parameters())
     state = model.init_streaming_state()
     stride = model._processor_config.hop_length / model.sample_rate
