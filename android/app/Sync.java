@@ -59,7 +59,7 @@ final class Sync implements AutoCloseable {
         updateSummary();
         panel.addView(qr,m.dp(180),m.dp(180));
         panel.addView(address);
-        panel.addView(m.label("Macで ./jimaku sync を実行\n録音と個人辞書を同期します",14,m.ink));
+        panel.addView(m.label("Macで ./jimaku sync を実行\n録音・修正履歴・個人辞書を同期します",14,m.ink));
         panel.addView(state);
         ScrollView scroll=new ScrollView(m);
         scroll.addView(panel);
@@ -209,7 +209,7 @@ final class Sync implements AutoCloseable {
         m.runOnUiThread(()->{
             if(closed)return;
             prompt=new AlertDialog.Builder(m).setTitle("Macを登録")
-                    .setMessage(name+" に保存済みの全録音へのアクセスと個人辞書の同期を許可しますか？\n"+(scanned?"QRコード確認済み":"Macと同じ番号か確認してください\n"+code))
+                    .setMessage(name+" に保存済みの全録音と修正履歴へのアクセス，個人辞書の同期を許可しますか？\n"+(scanned?"QRコード確認済み":"Macと同じ番号か確認してください\n"+code))
                     .setNegativeButton("拒否",null).setPositiveButton("許可",(d,i)->approved[0]=true)
                     .setOnDismissListener(d->latch.countDown()).show();
         });
@@ -225,6 +225,45 @@ final class Sync implements AutoCloseable {
         m.runOnUiThread(this::updatePeer);
         reply(out,200,token);
     }
+    private static byte[] edits(File f) throws IOException {
+        File file=new File(f,"edits.json");
+        if(Files.notExists(file.toPath(),LinkOption.NOFOLLOW_LINKS)) return new byte[0];
+        if(!Files.isRegularFile(file.toPath(),LinkOption.NOFOLLOW_LINKS)
+                || file.length()==0 || file.length()>Edits.LIMIT) throw new IOException();
+        return Files.readAllBytes(file.toPath());
+    }
+
+    private JSONObject names(String key,String suffix,String base) throws JSONException {
+        return Edits.macNames(prefs.getString(key+suffix,"{}"),base);
+    }
+
+    // A suggestion is never written to the confirmed names map.
+    private void candidates(File folder,String base,JSONObject request,OutputStream out) throws Exception {
+        String key=folder.getName();
+        byte[] history=edits(folder);
+        String hash=history.length==0?"":hex(MessageDigest.getInstance("SHA-256").digest(history));
+        if(!base.matches("[0-9a-f]{64}") || !base.equals(Edits.macHash(folder))
+                || !hash.equals(request.getString("edits"))) {
+            reply(out,409,"");
+            return;
+        }
+        JSONObject confirmed=names(key,".macSpeakers",base), dismissed=names(key,".macDismissed",base);
+        JSONObject proposed=request.getJSONObject("names"), pending=new JSONObject();
+        for(Iterator<String> it=proposed.keys();it.hasNext();) {
+            String id=it.next();
+            String name=proposed.getString(id);
+            if(!id.matches("[1-9]|1[0-9]|2[0-6]") || name.isBlank() || name.codePointCount(0,name.length())>64
+                    || name.codePoints().anyMatch(Character::isISOControl)) {
+                reply(out,400,"");
+                return;
+            }
+            if(!confirmed.has(id) && !Edits.isDismissed(dismissed,id,name)) pending.put(id,name);
+        }
+        String value=new JSONObject().put("base",base).put("names",pending).toString();
+        if(!prefs.edit().putString(key+".macCandidates",value).commit()) throw new IOException();
+        reply(out,200,Integer.toString(pending.length()));
+    }
+
     private JSONObject describe(File f) throws Exception {
         String id=f.getName().substring(8);
         File pcm=new File(f,"audio.pcm"),log=new File(f,"transcript.jsonl");
@@ -245,12 +284,17 @@ final class Sync implements AutoCloseable {
         }
         files.put(id,f);
         String key=f.getName();
+        byte[] history=edits(f);
+        String result=Edits.macHash(f);
         return new JSONObject().put("id",id).put("hash",hash).put("size",pcm.length()).put("log",log.length())
+                .put("edits",history.length==0?"":hex(MessageDigest.getInstance("SHA-256").digest(history)))
                 .put("language",prefs.getString(key+".language","ja"))
                 .put("title",prefs.getString(key,Library.name(f)))
                 .put("marks",new JSONArray(prefs.getStringSet(key+".marks",Collections.emptySet())))
                 .put("speakers",new JSONObject(prefs.getString(key+".speakers","{}")))
-                .put("result",new File(f,"mac.jsonl").isFile()?prefs.getString(key+".result",""):"");
+                .put("macSpeakers",names(key,".macSpeakers",result))
+                .put("speakerSuggestions",1)
+                .put("result",result);
     }
 
     private void handle(InputStream in,OutputStream out) throws Exception {
@@ -328,7 +372,24 @@ final class Sync implements AutoCloseable {
             return;
         }
         if(parts.length<4 || !parts[3].equals(hashes.get(parts[2]))) {reply(out,409,"");return;}
-        if(parts[1].equals("ack")) {
+        if(parts[1].equals("candidates") && parts.length==5 && first[0].equals("POST") && size>0 && size<=16384) {
+            byte[] data=new byte[size];
+            new DataInputStream(in).readFully(data);
+            synchronized(Edits.class) {
+                candidates(f,parts[4],new JSONObject(new String(data,UTF_8)),out);
+            }
+            return;
+        }
+        if(parts[1].equals("edits") && parts.length==5 && first[0].equals("GET")) {
+            byte[] history=edits(f);
+            if(history.length==0 || !hex(MessageDigest.getInstance("SHA-256").digest(history)).equals(parts[4])) {
+                reply(out,409,"");
+                return;
+            }
+            headers(out,200,history.length);
+            out.write(history);
+            return;
+        } else if(parts[1].equals("ack")) {
             prefs.edit().putBoolean(f.getName()+".sent",true).apply();
             status("Macに保存済み　"+Library.name(f));
         } else if(parts[1].equals("result") && parts.length==5 && size>0 && size<=32*1024*1024) {
@@ -354,8 +415,21 @@ final class Sync implements AutoCloseable {
                         TurnLayout.read(row);
                     }
                 }
-                Files.move(tmp.toPath(),new File(f,"mac.jsonl").toPath(),StandardCopyOption.ATOMIC_MOVE);
-                prefs.edit().putString(f.getName()+".result",parts[4]).apply();
+                // Older Mac clients also need to respect the user's corrections.
+                synchronized(Edits.class) {
+                    String key=f.getName();
+                    // A crash can leave the preference cache behind the atomic file replacement.
+                    String current=Edits.macHash(f);
+                    if(parts[4].equals(current)) { reply(out,200,"ok"); return; }
+                    if(Edits.hasActiveMac(f) || names(key,".macSpeakers",current).length()>0) {
+                        status("高精度版に手修正があるため更新を保留しました");
+                        reply(out,409,"");
+                        return;
+                    }
+                    Files.move(tmp.toPath(),new File(f,"mac.jsonl").toPath(),StandardCopyOption.ATOMIC_MOVE);
+                    prefs.edit().remove(key+".result").remove(key+".macCandidates")
+                            .remove(key+".macSpeakers").remove(key+".macDismissed").apply();
+                }
                 m.runOnUiThread(()->{received++;updateSummary();});
                 status("高精度版を受信しました");
             } finally {tmp.delete();}
