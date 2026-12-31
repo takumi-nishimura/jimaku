@@ -19,5 +19,41 @@ public final class SpeakerTest {
         t.boundary();
         check(0,t.observe(c,true));
         check(2,t.observe(b,false));
+
+        SpeakerTracker live=new SpeakerTracker();
+        live.learn(a,true);
+        live.learn(a,true);
+        live.identify(b);
+        live.identify(b);
+        check(1,live.speaker());
+        live.learn(b,true);
+        live.learn(b,true);
+        check(2,live.speaker());
+        check(28000,live.lookbackSamples());
+        live.identify(a);
+        check(1,live.speaker());
+        check(8000,live.lookbackSamples());
+
+        // A close runner-up cancels an unconfirmed switch.
+        float[] weakB={0,.45f,.893f};
+        live.identify(weakB);
+        check(1,live.speaker());
+        live.identify(new float[]{.67f,.74f,0});
+        live.identify(weakB);
+        check(1,live.speaker());
+        live.identify(weakB);
+        check(2,live.speaker());
+        check(16000,live.lookbackSamples());
+
+        // Short samples cannot create a third speaker or leak across blocks.
+        live.identify(c);
+        live.identify(c);
+        check(2,live.speaker());
+        live.boundary();
+        check(0,live.speaker());
+        live.identify(c);
+        check(0,live.speaker());
+        live.identify(a);
+        check(1,live.speaker());
     }
 }

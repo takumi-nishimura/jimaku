@@ -257,6 +257,36 @@ final class TranscriptHost {
         parts=TurnLayout.read(pair).parts(plain,"00:00");
         check(parts.get(1).from==3 && parts.get(0).name.equals("話者 B")
                 && parts.get(1).name.equals("話者 A"),"persisted cut");
+        // Preserve a stable draft on screen, but recompute the persisted cut.
+        TurnLayout.Timeline revised=new TurnLayout.Timeline();
+        String longBody="あいうえおかきくけこさしすせそたちつてと";
+        revised.resolve(original,"あいうえおか",true);
+        revised.add(5,"あいうえおかきくけこさしすせぞ");
+        JSONObject history=new JSONObject(pair.toString()).put("text",longBody);
+        TurnLayout committed=revised.save(history);
+        check(committed.turns.get(1).cut==3,"live pin lost");
+        check(TurnLayout.read(history).turns.get(1).cut==15,"fuzzy prefix not aligned");
+        Transcript current=new Transcript((old,next) -> next);
+        current.append(history,committed);
+        check(current.layouts.get(0).turns.get(1).cut==3 && current.rows.get(0).endsWith(longBody),"live history mix");
+        TurnLayout.Timeline shortReply=new TurnLayout.Timeline();
+        JSONObject triple=new JSONObject("{start:0,end:10,turns:[{start:0,speaker:1},{start:4,speaker:2},{start:6,speaker:1}]}")
+                .put("text",longBody);
+        shortReply.add(4,"あいうえおかきくけこ");
+        shortReply.add(6,"あいうえおかきくけこさ");
+        shortReply.resolve(TurnLayout.read(triple),longBody,true);
+        TurnLayout adjusted=shortReply.save(triple);
+        for (TurnLayout result:List.of(adjusted,TurnLayout.read(triple))) {
+            check(result.turns.size()==3 && result.turns.get(2).cut-result.turns.get(1).cut>=2,"one-character reply");
+        }
+        TurnLayout.Timeline sparse=new TurnLayout.Timeline();
+        triple.put("text","はい");
+        sparse.save(triple);
+        parts=TurnLayout.read(triple).parts("はい","00:00");
+        check(parts.size()==2 && parts.get(1).from==1,"insufficient text for three turns");
+        pair.put("text","あ😀い");
+        sparse.save(pair);
+        check(TurnLayout.read(pair).turns.get(1).cut!=2,"saved surrogate pair");
         check(original.parts("あ😀い","00:00").get(1).from!=2,"surrogate pair");
         check(original.parts("はい．次です","00:00").get(1).from==3,"punctuation");
         check(original.parts("あ","00:00").size()==1,"single character");
